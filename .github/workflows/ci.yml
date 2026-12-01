@@ -1,8 +1,10 @@
-# The checks GitHub runs on every push and pull request: the
-# build, the linters and the tests (make check), the key holder's failure
-# tests against a disposable homeserver (make test-matrix), and a build of
-# the Debian and Fedora packages. The tools are the versions the project is
-# developed with.
+# The checks GitHub runs on every push and pull request, in two jobs side
+# by side: the linters and the tests (make lint test), and the static build
+# with the key holder's failure tests against a disposable homeserver and a
+# build of the Debian and Fedora packages (make build test-matrix packages).
+# Compiled dependencies and tools are cached between runs; the tools are the
+# versions the project is developed with, and each action is pinned to a
+# release at least two weeks old.
 name: checks
 
 on:
@@ -13,40 +15,71 @@ permissions:
   contents: read
 
 env:
+  # One version for every build in a run, so that the packages do not
+  # rebuild the key holder only to stamp another.
+  VERSION: 0.0.0
   ZIG_VERSION: 0.17.1
-  CARGO_ZIGBUILD_VERSION: 0.24.1
-  CARGO_AUDIT_VERSION: 0.23.0
   STATICCHECK_VERSION: 2026.2.2
   NFPM_VERSION: v2.48.0
 
 jobs:
-  check:
+  lint-and-test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
       - name: Rust
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
-      - uses: mlugg/setup-zig@v2
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: matrix -> target
+      - uses: taiki-e/install-action@v2.90.5
+        with:
+          tool: cargo-audit@0.23.0
+      - name: staticcheck
+        run: |
+          go install "honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Lint and test
+        run: make lint test
+
+  build-and-failure-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: matrix -> target
+      - uses: mlugg/setup-zig@v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
-      - uses: astral-sh/setup-uv@v6
-      - name: Tools
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          enable-cache: false
+      - uses: taiki-e/install-action@v2.90.5
+        with:
+          tool: cargo-zigbuild@0.24.1
+      - name: nfpm
         run: |
-          cargo install --locked cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
-          cargo install --locked cargo-audit --version "$CARGO_AUDIT_VERSION"
-          go install "honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION"
           go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@$NFPM_VERSION"
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-          rustup target add x86_64-unknown-linux-musl
-      - name: Build, lint and test
-        run: make check
+      - name: Build
+        run: make build
       - name: The key holder's failure tests
         run: make test-matrix
       - name: Packages
-        run: make packages VERSION=0.0.0 MAINTAINER="Continuous integration <ci@example.org>"
+        run: make packages MAINTAINER="Continuous integration <ci@example.org>"
