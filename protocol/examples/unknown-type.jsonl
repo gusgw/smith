@@ -1,0 +1,7 @@
+{"note": "A message of an unknown type is answered with an error, and the connection carries on."}
+{"from": "bridge", "line": {"type": "hello", "versions": [1]}}
+{"from": "keyholder", "line": {"type": "welcome", "version": 1, "user_id": "@agent:example.org", "device_id": "KEYHOLDER1", "owner": "@owner:example.org"}}
+{"from": "bridge", "line": {"type": "frobnicate", "request": "x1"}}
+{"from": "keyholder", "line": {"type": "error", "code": "unknown_type", "message": "unknown message type frobnicate", "request": "x1"}}
+{"from": "bridge", "line": {"type": "get_status", "request": "q3"}}
+{"from": "keyholder", "line": {"type": "status", "request": "q3", "synced": false, "rooms": [], "held": 2}}

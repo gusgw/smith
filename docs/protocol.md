@@ -1,0 +1,142 @@
+# The protocol between the bridge and the key holder
+
+*Version 1. The JSON Schema in `protocol/schema.json` defines the same
+messages, and the conversations in `protocol/examples/` are replayed by the Go
+tests (`internal/khproto`) and the Rust tests
+(`matrix/keyholder/src/protocol.rs`). If this page, the schema and the
+examples ever disagree, the tests fail.*
+
+Each agent has one key holder, which holds its Matrix keys, and one bridge,
+which connects its rooms to OpenCode. They talk over a
+local socket that only that agent's bridge may open. The key holder offers
+nothing that joins a room, invites anyone or changes a room's settings.
+
+## Lines
+
+Every message is one JSON object on one line, in UTF-8, ending with a newline.
+A line is at most 1 MiB (1,048,576 bytes) without its newline; a longer line
+is answered with the error `line_too_long` and the connection is closed. Every
+message has a `type`.
+
+## Opening
+
+The bridge speaks first, with `hello` and the versions it speaks. The key
+holder answers `welcome` with the version it chose, the agent's Matrix id, its
+own device and the owner's Matrix id. If it speaks none of the versions it
+answers `unsupported_version`, and anything other than `hello` first is
+answered `hello_first`; in both cases it then closes the connection. The key
+holder takes one bridge at a time: a second connection is answered `busy` and
+closed. A bridge that has just lost its connection may be told `busy` until
+the key holder notices the loss, so a bridge told `busy` tries again after a
+moment.
+
+## Messages
+
+| Type        | From   | Fields              | Meaning                         |
+|-------------|--------|---------------------|---------------------------------|
+| hello       | bridge | versions            | Opens the connection.           |
+|             |        |                     |                                 |
+| welcome     | key    | version, user_id,   | The handshake succeeded.        |
+|             | holder | device_id, owner    |                                 |
+|             |        |                     |                                 |
+| message     | key    | room, event_id,     | A message from the owner,       |
+|             | holder | sender, device,     | decrypted and checked.          |
+|             |        | trust, ts, content  | `content` is the event content  |
+|             |        |                     | as Matrix gives it.             |
+|             |        |                     |                                 |
+| ack         | bridge | event_id            | The bridge has durably handed   |
+|             |        |                     | the message on.                 |
+|             |        |                     |                                 |
+| held        | key    | room, event_id,     | A message cannot be decrypted   |
+|             | holder | reason              | yet, or its device is not       |
+|             |        |                     | trusted yet. Sent once.         |
+|             |        |                     |                                 |
+| lost        | key    | room, event_id,     | A held message has been given   |
+|             | holder | reason              | up.                             |
+|             |        |                     |                                 |
+| refused     | key    | room, event_id,     | A message will never be         |
+|             | holder | reason              | delivered, for example a replay |
+|             |        |                     | or an unencrypted message.      |
+|             |        |                     |                                 |
+| send        | bridge | request, room,      | Post a message to a granted     |
+|             |        | body; html and      | room, or edit an earlier        |
+|             |        | replaces if wanted  | message of the agent's.         |
+|             |        |                     |                                 |
+| sent        | key    | request, event_id   | The send succeeded, now or      |
+|             | holder |                     | earlier under the same request  |
+|             |        |                     | id.                             |
+|             |        |                     |                                 |
+| send_failed | key    | request, reason,    | The send did not succeed;       |
+|             | holder | retry               | `retry` says whether trying     |
+|             |        |                     | again under the same id may     |
+|             |        |                     | succeed.                        |
+|             |        |                     |                                 |
+| get_status  | bridge | request             | Ask for the key holder's state. |
+|             |        |                     |                                 |
+| status      | key    | request, synced,    | The key holder's state.         |
+|             | holder | rooms, held         |                                 |
+|             |        |                     |                                 |
+| error       | key    | code, message;      | A message could not be handled. |
+|             | holder | request if the      |                                 |
+|             |        | message that caused |                                 |
+|             |        | it had one          |                                 |
+
+No field ever carries message text except `content` in `message` and `body`
+and `html` in `send`. Reasons are written so that they can be logged.
+
+## Delivery
+
+The key holder sends one `message` at a time and sends the next only after the
+bridge has acknowledged it with `ack` and the same event id. It moves its
+record of where it has got to in the room only then. If either side stops
+before the acknowledgement, the same message comes again, with the same event
+id, when the connection is made again; the bridge recognises it by its event
+id, so the agent receives it once. Messages come in the order of the
+room's history, except that a held message comes when it can be delivered,
+after newer ones. `held`, `lost`, `refused`, `sent`, `send_failed`, `status`
+and `error` need no acknowledgement.
+
+While a message waits for its acknowledgement, the bridge may still send
+`send` and `get_status`, and the key holder answers them at once. An `ack`
+that names no waiting message is ignored.
+
+## Sending
+
+The request id is the bridge's own, at most 200 characters, and becomes the
+Matrix transaction id. A `send` repeated under the same request id posts once
+and is answered with the same event id. A request first tried more than
+24 hours ago is refused with `retry` false, because the homeserver may have
+forgotten the transaction id by then. A send to a room that is not granted is
+refused with `retry` false.
+
+## Errors
+
+| Code                | After it       | Meaning                               |
+|---------------------|----------------|---------------------------------------|
+| unsupported_version | the connection | The key holder speaks none of the     |
+|                     | is closed      | versions in `hello`.                  |
+|                     |                |                                       |
+| hello_first         | the connection | Something other than `hello` came     |
+|                     | is closed      | first.                                |
+|                     |                |                                       |
+| busy                | the connection | Another bridge is already connected.  |
+|                     | is closed      |                                       |
+|                     |                |                                       |
+| line_too_long       | the connection | A line was longer than 1 MiB.         |
+|                     | is closed      |                                       |
+|                     |                |                                       |
+| bad_json            | the connection | A line was not a JSON object.         |
+|                     | carries on     |                                       |
+|                     |                |                                       |
+| bad_message         | the connection | A message lacked a required field, or |
+|                     | carries on     | a field had the wrong type.           |
+|                     |                |                                       |
+| unknown_type        | the connection | The message's type is not one the key |
+|                     | carries on     | holder knows.                         |
+
+## Versions
+
+The version is a whole number, now 1. Within a version, new optional fields
+and new message types may be added, and a receiver ignores fields it does not
+know and answers a type it does not know with `unknown_type`. Removing or
+renaming a field, or changing what a message means, needs a new version.

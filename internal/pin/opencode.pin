@@ -1,0 +1,5 @@
+# The OpenCode release the bridge is built and tested against.
+# Change only after the contract tests in internal/opencode pass on the new one.
+VERSION=2.2.6
+URL=https://github.com/anomalyco/opencode/releases/download/v2.2.6/opencode-linux-x64.tar.gz
+SHA256=08bb21d6326ce740d91cce7ebe88a6536933f6e1e30353b91a06b01f25da306c

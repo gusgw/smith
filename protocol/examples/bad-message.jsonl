@@ -1,0 +1,7 @@
+{"note": "A message missing a required field is answered with an error, and the connection carries on."}
+{"from": "bridge", "line": {"type": "hello", "versions": [1]}}
+{"from": "keyholder", "line": {"type": "welcome", "version": 1, "user_id": "@agent:example.org", "device_id": "KEYHOLDER1", "owner": "@owner:example.org"}}
+{"from": "bridge", "line": {"type": "send", "request": "r7", "room": "!room:example.org"}}
+{"from": "keyholder", "line": {"type": "error", "code": "bad_message", "message": "send needs body", "request": "r7"}}
+{"from": "bridge", "line": {"type": "get_status", "request": "q4"}}
+{"from": "keyholder", "line": {"type": "status", "request": "q4", "synced": true, "rooms": ["!room:example.org"], "held": 0}}

@@ -1,0 +1,17 @@
+#!/bin/sh
+# After the programs are in place: dpkg gives "configure", rpm gives 1 for
+# an installation and 2 for an upgrade. As the Arch package's arch.install:
+# a configuration kept from before is used again at once, by set-up keeping
+# its answers, which writes the services for the new programs; running
+# agents keep the old programs until they are restarted.
+case "$1" in
+configure | 1 | 2) ;;
+*) exit 0 ;;
+esac
+if [ -f /etc/@NAME@/@NAME@.toml ]; then
+    /usr/bin/@NAME@ setup --keep || echo "Set-up failed; run: sudo @NAME@ setup"
+    echo "Restart each running agent when it suits you: @NAME@ restart AGENT."
+else
+    echo "Now run: sudo @NAME@ setup"
+    echo "Then follow /usr/share/doc/@NAME@/GUIDE.md from section 2."
+fi

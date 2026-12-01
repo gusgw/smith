@@ -1,0 +1,83 @@
+package bridge
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+// Agent is what the bridge needs from a coding agent. OpenCode
+// is the first; pi, for the trial, can be another behind the same
+// interface.
+type Agent interface {
+	// Prompt admits a message. The Matrix event id makes admission
+	// idempotent: the same event admitted twice is one message.
+	// steer joins the running turn instead of waiting for it to end.
+	Prompt(ctx context.Context, eventID, text string, steer bool) error
+	Interrupt(ctx context.Context) error
+	// Pending lists the permission requests and questions waiting for an
+	// answer.
+	Pending(ctx context.Context) ([]Request, error)
+	// Allow answers a permission request once; Refuse refuses it, with a
+	// reason the agent sees.
+	Allow(ctx context.Context, requestID string) error
+	Refuse(ctx context.Context, requestID, reason string) error
+	// Answer answers a question; Cancel cancels it with a message.
+	Answer(ctx context.Context, requestID string, answers map[string]any) error
+	Cancel(ctx context.Context, requestID, message string) error
+	// SetRules replaces the session's permission rules: the defaults, the
+	// owner's standing permissions (allow grants, each ACTION:PATTERN), and
+	// the commands allowed for now with "run CODE".
+	SetRules(ctx context.Context, standing, commands []string) error
+	Status(ctx context.Context) (Status, error)
+	// LastText returns the newest assistant message with text, and its id.
+	LastText(ctx context.Context) (id, text string, err error)
+	// FromRoom reports whether the newest message to the agent came from a
+	// room, through the bridge, rather than from the owner at the terminal.
+	FromRoom(ctx context.Context) (bool, error)
+	// LastTurn describes the last turn, if it has ended: its newest text,
+	// and whether it sent the owner a reply.
+	LastTurn(ctx context.Context) (id, text string, replied bool, err error)
+	// Unstarted returns the id of the newest message to the agent if it
+	// came from a room and no turn has begun on it, or "".
+	Unstarted(ctx context.Context) (string, error)
+	// CurrentTurn returns the id of the message the running turn answers:
+	// the newest one the agent has begun on, since messages that wait their
+	// turn are not yet in the session.
+	CurrentTurn(ctx context.Context) (string, error)
+}
+
+// ErrNotPending means a request was already answered or no longer exists.
+var ErrNotPending = errors.New("not pending")
+
+// Request is a permission request or a question from the agent.
+type Request struct {
+	ID        string
+	Kind      string // "permission" or "question"
+	Action    string // for a permission: shell, read, edit and so on
+	Resources []string
+	Detail    string // for an edit, its diff, if the agent gives one
+	Questions []Question
+}
+
+// Question is one question in a form, with its set answers.
+type Question struct {
+	Key      string   `json:"key"`
+	Text     string   `json:"text"`
+	Options  []string `json:"options"`
+	Multiple bool     `json:"multiple,omitempty"`
+}
+
+// Status is the agent's state, for !status.
+type Status struct {
+	Busy         bool
+	Running      string // the tool running now, if any
+	LastActivity time.Time
+	LastOutcome  string // how the last turn ended
+}
+
+// Event is something the agent tells the bridge.
+type Event struct {
+	Kind    string // "turn_ended", "requests_changed" or "reconnected"
+	Outcome string // for turn_ended
+}

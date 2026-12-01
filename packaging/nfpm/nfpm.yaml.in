@@ -1,0 +1,75 @@
+# The Debian and Fedora packages, built by nfpm from a release's programs
+# (make packages). The Makefile fills in @NAME@, @VERSION@, @RELEASE@ (the
+# release's folder under dist), @MAINTAINER@, @LIBDIR@ and @PKG@ (the
+# folder of this packager's scripts). The layout and the scripts are the
+# Arch package's: the programs in /usr/lib/NAME, the command in /usr/bin.
+# Fedora's programs go in /usr/libexec/NAME instead, where SELinux labels
+# them as programs, so that their services run as unconfined services; from
+# /usr/lib they would run as init_t, which may not connect to most ports.
+name: "@NAME@"
+arch: amd64
+platform: linux
+version: "@VERSION@"
+release: 1
+section: admin
+priority: optional
+maintainer: "@MAINTAINER@"
+description: Coding agents in containers, controlled from Element through end-to-end encrypted Matrix
+license: MIT
+# systemd-nspawn is in systemd-container on Debian, Ubuntu and Fedora.
+overrides:
+  deb:
+    depends:
+      - systemd (>= 254)
+      - systemd-container
+  rpm:
+    depends:
+      - systemd >= 254
+      - systemd-container
+# The folders are the package's own, so that rpm, which removes only the
+# folders a package lists, removes them with it.
+contents:
+  - dst: @LIBDIR@
+    type: dir
+    file_info: {mode: 0755}
+  - dst: /usr/share/doc/@NAME@
+    type: dir
+    file_info: {mode: 0755}
+  - src: dist/@RELEASE@/bin/@NAME@
+    dst: @LIBDIR@/@NAME@
+    file_info: {mode: 0755}
+  - src: dist/@RELEASE@/bin/@NAME@d
+    dst: @LIBDIR@/@NAME@d
+    file_info: {mode: 0755}
+  - src: dist/@RELEASE@/bin/@NAME@-bridge
+    dst: @LIBDIR@/@NAME@-bridge
+    file_info: {mode: 0755}
+  - src: dist/@RELEASE@/bin/@NAME@-matrix
+    dst: @LIBDIR@/@NAME@-matrix
+    file_info: {mode: 0755}
+  - src: dist/@RELEASE@/bin/@NAME@-supervisor
+    dst: @LIBDIR@/@NAME@-supervisor
+    file_info: {mode: 0755}
+  - src: dist/@RELEASE@/bin/@NAME@-ssh
+    dst: @LIBDIR@/@NAME@-ssh
+    file_info: {mode: 0755}
+  - src: dist/@RELEASE@/uninstall.sh
+    dst: @LIBDIR@/uninstall.sh
+    file_info: {mode: 0755}
+  - src: @LIBDIR@/@NAME@
+    dst: /usr/bin/@NAME@
+    type: symlink
+  - src: dist/@RELEASE@/GUIDE.md
+    dst: /usr/share/doc/@NAME@/GUIDE.md
+  - src: dist/@RELEASE@/README.md
+    dst: /usr/share/doc/@NAME@/README.md
+  - src: dist/@RELEASE@/SECURITY-MODEL.md
+    dst: /usr/share/doc/@NAME@/SECURITY-MODEL.md
+  - src: dist/@RELEASE@/CONFIGURATION.md
+    dst: /usr/share/doc/@NAME@/CONFIGURATION.md
+  - src: dist/@RELEASE@/LICENSE
+    dst: /usr/share/doc/@NAME@/LICENSE
+scripts:
+  postinstall: @PKG@/postinstall.sh
+  preremove: @PKG@/preremove.sh
+  postremove: @PKG@/postremove.sh

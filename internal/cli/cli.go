@@ -1,0 +1,621 @@
+// Package cli is the command line: setting up the machine,
+// making an agent, starting, stopping and inspecting it, and its grants.
+// Every error names what failed and the command or setting that fixes it.
+package cli
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"smith/internal/config"
+	"smith/internal/doctor"
+	"smith/internal/name"
+	"smith/internal/rootd"
+	"smith/internal/sshfilter"
+	"smith/internal/units"
+	"smith/internal/version"
+)
+
+// Env is what a command reads and writes; tests replace it.
+type Env struct {
+	In     *bufio.Reader
+	Out    io.Writer
+	Err    io.Writer
+	Socket string // the root service's socket
+	Config string // the configuration file
+	// Password reads a password without showing it.
+	Password func(prompt string) (string, error)
+	// Root reports whether the command runs as root.
+	Root func() bool
+	// UserCtl runs systemctl --user with these arguments, for the owner's
+	// ssh filter; nil runs it for real.
+	UserCtl func(args ...string) ([]byte, error)
+	// Machine checks the machine; nil checks this one.
+	Machine func() []doctor.Finding
+	// Get fetches a web address and returns its status code; nil fetches it.
+	Get func(url string) (int, error)
+}
+
+// userCtl runs systemctl --user. A unit file installed since the owner's
+// service manager started is not known to it until it reloads, so a
+// failure is retried once after a reload.
+func (e *Env) userCtl(args ...string) error {
+	run := e.UserCtl
+	if run == nil {
+		run = systemctlUser
+	}
+	if _, err := run(args...); err == nil {
+		return nil
+	}
+	run("daemon-reload")
+	if out, err := run(args...); err != nil {
+		return fmt.Errorf("systemctl --user %s: %s", strings.Join(args, " "), strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// systemctlUser runs systemctl --user. Without a desktop or login session,
+// as under sudo or in a script, XDG_RUNTIME_DIR may be unset; the owner's
+// service manager is still found in its usual place.
+func systemctlUser(args ...string) ([]byte, error) {
+	cmd := exec.Command("systemctl", append([]string{"--user"}, args...)...)
+	if os.Getenv("XDG_RUNTIME_DIR") == "" {
+		dir := fmt.Sprintf("/run/user/%d", os.Getuid())
+		if _, err := os.Stat(dir); err == nil {
+			cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+dir)
+		}
+	}
+	return cmd.CombinedOutput()
+}
+
+// sshFilter starts, stops, enables or disables the agent's ssh filter, a
+// user service of the owner's. Run as root, as at boot, there is no owner's
+// service manager to ask; the filter then starts when the owner logs in, if
+// enabled.
+func sshFilter(e *Env, agent string, args ...string) {
+	if e.Root() {
+		return
+	}
+	// setup may have rewritten the unit file since the owner's service
+	// manager last read it.
+	if args[0] == "start" || args[0] == "enable" {
+		run := e.UserCtl
+		if run == nil {
+			run = systemctlUser
+		}
+		run("daemon-reload")
+	}
+	if err := e.userCtl(append(args, units.SSHUnit(agent))...); err != nil {
+		fmt.Fprintf(e.Err, "warning: %v; ssh keys will not reach %s until the filter runs: systemctl --user start %s\n", err, agent, units.SSHUnit(agent))
+	}
+}
+
+// Fail is an error that says what to do.
+type Fail struct{ What, Fix string }
+
+func (f *Fail) Error() string {
+	if f.Fix == "" {
+		return f.What
+	}
+	return f.What + "\n  To fix it: " + f.Fix
+}
+
+func fail(what, fix string) error { return &Fail{What: what, Fix: fix} }
+
+// Run runs one command and returns the exit code.
+func Run(args []string, e *Env) int {
+	if len(args) == 0 {
+		usage(e.Err)
+		return 2
+	}
+	var err error
+	switch args[0] {
+	case "--version", "version":
+		fmt.Fprintf(e.Out, "%s %s\n", name.Command(), version.Version)
+	case "setup":
+		err = setup(args[1:], e)
+	case "new":
+		err = newAgent(args[1:], e)
+	case "start", "stop", "enable", "disable", "remove":
+		err = simple(args[0], args[1:], e)
+	case "restart":
+		if err = simple("stop", args[1:], e); err == nil {
+			err = simple("start", args[1:], e)
+		}
+	case "status":
+		err = status(e)
+	case "grant", "revoke":
+		err = grant(args[0], args[1:], e)
+	case "grants":
+		err = grants(args[1:], e)
+	case "creds":
+		err = credsCmd(args[1:], e)
+	case "bundles":
+		err = bundles(e)
+	case "model":
+		err = modelCmd(args[1:], e)
+	case "doctor":
+		err = doctorCmd(e)
+	case "profile":
+		err = profile(args[1:], e)
+	case "logs":
+		err = logs(args[1:], e)
+	case "attach":
+		err = attachTo(args[1:], e)
+	case "verify":
+		err = verify(args[1:], e)
+	case "accept":
+		err = acceptChanges(args[1:], e)
+	case "help", "--help", "-h":
+		usage(e.Out)
+	default:
+		usage(e.Err)
+		return 2
+	}
+	if err != nil {
+		fmt.Fprintf(e.Err, "%s: %v\n", name.Command(), err)
+		return 1
+	}
+	return 0
+}
+
+func usage(w io.Writer) {
+	c := name.Command()
+	fmt.Fprintf(w, `usage:
+  sudo %[1]s setup --homeserver URL --owner @you:server --endpoint URL [--model NAME] [--token-file PATH]
+  %[1]s new AGENT --folder PATH --account @agent:server --model NAME [--owner @you:server] [--model-token NAME]
+                                          [--registration-secret FILE], to make the account as well
+  %[1]s model AGENT [NAME]                the agent's model, or change it from its next start
+  %[1]s start AGENT | stop AGENT | restart AGENT | status | logs AGENT
+  %[1]s attach AGENT                      OpenCode's own interface on the agent's session
+  %[1]s verify AGENT                      compare emoji with the agent again, as after resetting your identity
+  %[1]s accept AGENT                      accept a change to the agent's room, which stops it acting there
+  %[1]s enable AGENT | disable AGENT     start an agent at boot, or stop doing so
+  %[1]s grant AGENT KIND VALUE | revoke AGENT KIND VALUE | grants AGENT
+  %[1]s grant AGENT bundle WORD | revoke AGENT bundle WORD | bundles
+                                          a named group of grants, ~/.config/%[1]s/bundles/WORD
+  %[1]s profile AGENT [FILE] [--replace]  every grant in ~/.config/%[1]s/profiles/AGENT, or FILE;
+                                          --replace also revokes the rest but the agent's folder and rooms
+  %[1]s creds [AGENT]                     what an agent may use, and whether each grant is in order
+  %[1]s doctor                            check the machine, the installation and every agent
+  %[1]s remove AGENT
+
+grants (KIND VALUE):
+  bind PATH[:ro]            a folder, at the same place in the box
+  room !ID:SERVER           a Matrix room
+  allow ACTION:PATTERN      a standing permission, such as 'shell:make *'
+  ssh-key NAME              a key in your ssh agent, named by ~/.ssh/id_ed25519-NAME.pub
+                            (or id_rsa-NAME, id_NAME, NAME); the private half never enters the box
+  token NAME                ~/.config/%[1]s/tokens/NAME, read-only in the box
+  env VAR=token:NAME        VAR set to that token in the agent's shells
+  aws PROFILE               that profile from ~/.aws, and AWS_PROFILE
+  gcp NAME                  the service-account key ~/.config/%[1]s/gcp/NAME.json
+  gh true | glab true       the GitHub or GitLab command line's settings
+  memory SIZE | cpus N      a limit on the box's memory (8G, 512M, 50%%) or processors (2, 1.5);
+                            a new value replaces the old
+`, c)
+}
+
+// call sends one request to the root service.
+func call(e *Env, r rootd.Request) (rootd.Response, error) {
+	r.Version = version.Version
+	resp, err := rootd.Call(e.Socket, r)
+	if err != nil {
+		return resp, unreachable(e, err)
+	}
+	if !resp.OK {
+		return resp, errors.New(resp.Error)
+	}
+	for _, w := range resp.Warnings {
+		fmt.Fprintf(e.Err, "warning: %s\n", w)
+	}
+	return resp, nil
+}
+
+func unreachable(e *Env, err error) error {
+	var op *net.OpError
+	if errors.As(err, &op) && errors.Is(err, os.ErrPermission) {
+		return fail(fmt.Sprintf("you may not use the root service at %s", e.Socket),
+			fmt.Sprintf("join the group: sudo usermod -aG %s $USER, then log in again", name.Group()))
+	}
+	return fail(fmt.Sprintf("the root service is not reachable at %s (%v)", e.Socket, err),
+		fmt.Sprintf("run sudo %s setup, or check it with systemctl status %s.socket", name.Command(), name.RootService()))
+}
+
+func need(args []string, n int, what string) error {
+	if len(args) < n {
+		return fail("missing "+what, "see "+name.Command()+" help")
+	}
+	return nil
+}
+
+func simple(op string, args []string, e *Env) error {
+	if err := need(args, 1, "the agent's name"); err != nil {
+		return err
+	}
+	signedOut := false
+	if op == "remove" {
+		var err error
+		if signedOut, err = removeDevice(e, args[0]); err != nil {
+			return err
+		}
+		sshFilter(e, args[0], "disable", "--now")
+	}
+	resp, err := call(e, rootd.Request{Op: op, Agent: args[0]})
+	if err != nil {
+		if op == "start" && strings.Contains(err.Error(), "already running") {
+			// Its filter may still need starting, as after the owner logs in.
+			sshFilter(e, args[0], "start")
+		}
+		return err
+	}
+	switch op {
+	case "start", "enable", "disable":
+		sshFilter(e, args[0], op)
+	case "stop":
+		sshFilter(e, args[0], "stop")
+	}
+	switch {
+	case op == "start" && resp.Changed:
+		fmt.Fprintf(e.Out, "%s started.\n", args[0])
+	case op == "stop" && !resp.Changed:
+		fmt.Fprintf(e.Out, "%s was not running.\n", args[0])
+	case op == "stop":
+		fmt.Fprintf(e.Out, "%s stopped.\n", args[0])
+	case op == "enable":
+		fmt.Fprintf(e.Out, "%s will start at boot.\n", args[0])
+	case op == "disable":
+		fmt.Fprintf(e.Out, "%s will no longer start at boot.\n", args[0])
+	case op == "remove":
+		device := "Its device could not be signed out of Matrix; sign it out in Element, under Settings, Sessions."
+		if signedOut {
+			device = "Its device is signed out of Matrix."
+		}
+		fmt.Fprintf(e.Out, "%s is removed. %s Its account remains on the homeserver; to make the agent again with it, keep its password and recovery key.\n", args[0], device)
+	}
+	return nil
+}
+
+func status(e *Env) error {
+	resp, err := call(e, rootd.Request{Op: "status"})
+	if err != nil {
+		return err
+	}
+	if len(resp.Agents) == 0 {
+		fmt.Fprintf(e.Out, "No agents yet. Make one with %s new.\n", name.Command())
+		return nil
+	}
+	for _, a := range resp.Agents {
+		state := "stopped"
+		if a.Running {
+			state = "running"
+		}
+		parts := fmt.Sprintf("key holder %s, bridge %s", orDash(a.KeyHolder), orDash(a.Bridge))
+		if a.Running && a.KeyHolder != "" && (a.KeyHolder != "active" || a.Bridge != "active") {
+			state = "not ready"
+		}
+		boot := ""
+		if a.Enabled {
+			boot = ", starts at boot"
+		}
+		if a.Running && !e.Root() {
+			if why := sshProblem(e, a.Name); why != "" {
+				parts += ", " + why
+			}
+		}
+		if a.Stopped > 0 {
+			parts += fmt.Sprintf(", %d room changed: see %s accept %s", a.Stopped, name.Command(), a.Name)
+		}
+		parts += selfCheckText(a)
+		if a.Running {
+			if old := olderParts(a); old != "" {
+				parts += ", runs " + old + ": restart it"
+			}
+		}
+		fmt.Fprintf(e.Out, "%-20s %-9s %s (%s, %s%s)\n", a.Name, state, a.Folder, a.Model, parts, boot)
+	}
+	return nil
+}
+
+// selfCheckText says what the key holder's self-check found, if anything
+// is wrong, for the status line.
+func selfCheckText(a rootd.AgentStatus) string {
+	c := a.SelfCheck
+	if c == nil {
+		return ""
+	}
+	var t string
+	switch {
+	case c.Late:
+		t = fmt.Sprintf(", self-check has not run since %s: see %s logs %s",
+			time.UnixMilli(c.CheckedAtMS).Format("2 Jan 15:04"), name.Command(), a.Name)
+	case len(c.Stuck) > 0:
+		longest := int64(0)
+		for _, f := range c.Stuck {
+			longest = max(longest, f.WaitedSecs)
+		}
+		t = fmt.Sprintf(", %d message(s) not yet delivered after %d min: see %s logs %s", len(c.Stuck), longest/60, name.Command(), a.Name)
+	case c.Error != "":
+		t = ", self-check failed: " + c.Error
+	}
+	if c.MissingTotal > 0 {
+		t += fmt.Sprintf(", self-check has found %d missing message(s) in all, each passed on", c.MissingTotal)
+	}
+	return t
+}
+
+// sshProblem says why an agent with ssh keys granted cannot use them, or
+// returns "".
+func sshProblem(e *Env, agent string) string {
+	resp, err := rootd.Call(e.Socket, rootd.Request{Op: "grants", Agent: agent})
+	if err != nil || !slices.ContainsFunc(resp.Grants, func(g string) bool { return strings.HasPrefix(g, "ssh-key=") }) {
+		return ""
+	}
+	run := e.UserCtl
+	if run == nil {
+		run = systemctlUser
+	}
+	if out, _ := run("is-active", units.SSHUnit(agent)); strings.TrimSpace(string(out)) != "active" {
+		return "its ssh filter is not running: systemctl --user start " + units.SSHUnit(agent)
+	}
+	if _, err := sshfilter.OwnerAgent(); err != nil {
+		return "no ssh keys: " + err.Error()
+	}
+	return ""
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func grant(op string, args []string, e *Env) error {
+	if err := need(args, 3, "AGENT KIND VALUE"); err != nil {
+		return err
+	}
+	if args[1] == "bundle" {
+		return grantBundle(op, args[0], args[2], e)
+	}
+	value := args[2]
+	if args[1] == "bind" {
+		path, mode, _ := strings.Cut(value, ":")
+		if abs, err := filepath.Abs(path); err == nil {
+			value = abs
+			if mode != "" {
+				value += ":" + mode
+			}
+		}
+	}
+	resp, err := call(e, rootd.Request{Op: op, Agent: args[0], Kind: args[1], Value: value})
+	if err != nil {
+		return err
+	}
+	switch {
+	case !resp.Changed && op == "grant":
+		fmt.Fprintf(e.Out, "%s already has %s=%s; nothing changed.\n", args[0], args[1], value)
+	case !resp.Changed:
+		fmt.Fprintf(e.Out, "%s does not have %s=%s; nothing changed.\n", args[0], args[1], value)
+	case resp.Live:
+		fmt.Fprintf(e.Out, "Done; it applies now.\n")
+	default:
+		fmt.Fprintf(e.Out, "Done; it applies from the agent's next start.\n")
+	}
+	return nil
+}
+
+func grants(args []string, e *Env) error {
+	if err := need(args, 1, "the agent's name"); err != nil {
+		return err
+	}
+	resp, err := call(e, rootd.Request{Op: "grants", Agent: args[0]})
+	if err != nil {
+		return err
+	}
+	for _, g := range resp.Grants {
+		fmt.Fprintln(e.Out, g)
+	}
+	return nil
+}
+
+func logs(args []string, e *Env) error {
+	if err := need(args, 1, "the agent's name"); err != nil {
+		return err
+	}
+	a := args[0]
+	cmd := exec.Command("journalctl", "--no-pager", "-n", "200", "-o", "short-iso",
+		"-u", name.KeyHolder()+"@"+a+".service", "-u", name.Bridge()+"@"+a+".service", "-u", name.BoxUnit(a))
+	cmd.Stdout, cmd.Stderr = e.Out, e.Err
+	if err := cmd.Run(); err != nil {
+		return fail("reading the logs failed: "+err.Error(), "join the group systemd-journal to read system logs, or run it with sudo")
+	}
+	return nil
+}
+
+func loadConfig(e *Env) (*config.Config, error) {
+	c, err := config.Load(e.Config)
+	if err != nil {
+		return nil, fail(err.Error(), "run sudo "+name.Command()+" setup")
+	}
+	return c, nil
+}
+
+// keyholder runs a key holder command through the root service. Lines from
+// it go to onLine, which may answer with a line to send back.
+func keyholder(e *Env, agent string, args []string, input string, onLine func(map[string]any) string) (int, error) {
+	conn, err := net.Dial("unix", e.Socket)
+	if err != nil {
+		return 0, unreachable(e, err)
+	}
+	defer conn.Close()
+	req, _ := json.Marshal(rootd.Request{Op: "keyholder", Agent: agent, Args: args, Version: version.Version})
+	if _, err := conn.Write(append(req, '\n')); err != nil {
+		return 0, err
+	}
+	if input != "" {
+		if _, err := conn.Write([]byte(input + "\n")); err != nil {
+			return 0, err
+		}
+	}
+	sc := bufio.NewScanner(conn)
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	for sc.Scan() {
+		var m map[string]any
+		if json.Unmarshal(sc.Bytes(), &m) != nil {
+			continue
+		}
+		switch m["type"] {
+		case "exit":
+			code, _ := m["code"].(float64)
+			if msg, ok := m["error"].(string); ok {
+				return int(code), errors.New(msg)
+			}
+			return int(code), nil
+		case "log":
+			if text, ok := m["text"].(string); ok {
+				m["log"] = text
+			}
+		}
+		if reply := onLine(m); reply != "" {
+			conn.Write([]byte(reply + "\n"))
+		}
+	}
+	return -1, errors.New("the root service closed the connection")
+}
+
+func ask(e *Env, prompt string) string {
+	fmt.Fprint(e.Out, prompt)
+	line, _ := e.In.ReadString('\n')
+	return strings.TrimSpace(line)
+}
+
+// waitFor polls until done returns true or the time runs out.
+func waitFor(d time.Duration, every time.Duration, done func() (bool, error)) error {
+	deadline := time.Now().Add(d)
+	for {
+		ok, err := done()
+		if err != nil || ok {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return errors.New("timed out")
+		}
+		time.Sleep(every)
+	}
+}
+
+// DefaultEnv is the environment of a real run.
+func DefaultEnv() *Env {
+	return &Env{In: bufio.NewReader(os.Stdin), Out: os.Stdout, Err: os.Stderr,
+		Socket: units.RootSocket(), Config: name.ConfigFile(), Root: func() bool { return os.Getuid() == 0 }}
+}
+
+// acceptChanges shows each room the agent has stopped acting on, and how it
+// changed, and accepts the change if the owner agrees.
+func acceptChanges(args []string, e *Env) error {
+	if err := need(args, 1, "the agent's name"); err != nil {
+		return err
+	}
+	agent := args[0]
+	resp, err := call(e, rootd.Request{Op: "changes", Agent: agent})
+	if err != nil {
+		return err
+	}
+	if len(resp.Changes) == 0 {
+		fmt.Fprintf(e.Out, "No room of %s has changed.\n", agent)
+		return nil
+	}
+	for _, c := range resp.Changes {
+		fmt.Fprintf(e.Out, "The room %s has changed: %s.\n", c.Room, c.Changes)
+		fmt.Fprintf(e.Out, "%s holds your messages there and sends nothing there until you accept this.\n", agent)
+		if !strings.HasPrefix(strings.ToLower(ask(e, "Accept it? [y/N] ")), "y") {
+			fmt.Fprintln(e.Out, "Not accepted. To leave the room instead, revoke it: "+name.Command()+" revoke "+agent+" room "+c.Room)
+			continue
+		}
+		if _, err := call(e, rootd.Request{Op: "accept", Agent: agent, Value: c.Digest}); err != nil {
+			return err
+		}
+		fmt.Fprintln(e.Out, "Accepted; held messages are passed on.")
+	}
+	return nil
+}
+
+// modelCmd shows an agent's model, or changes it from its next start: each
+// agent has its own, since a gateway's model names decide which project pays.
+func modelCmd(args []string, e *Env) error {
+	if len(args) == 0 || len(args) > 2 {
+		return fail("give the agent's name, and a model to change it", "run "+name.Command()+" model AGENT [NAME]")
+	}
+	r := rootd.Request{Op: "model", Agent: args[0]}
+	if len(args) == 2 {
+		r.Value = args[1]
+	}
+	resp, err := call(e, r)
+	if err != nil {
+		return err
+	}
+	switch {
+	case !resp.Changed:
+		fmt.Fprintf(e.Out, "%s uses %s.\n", args[0], resp.Model)
+	default:
+		fmt.Fprintf(e.Out, "%s will use %s from its next start: %s restart %s.\n",
+			args[0], resp.Model, name.Command(), args[0])
+	}
+	return nil
+}
+
+// olderParts names the parts of a running agent whose version is not this
+// command's, as after an upgrade before the agent was restarted, or "".
+func olderParts(a rootd.AgentStatus) string {
+	var old []string
+	for _, part := range []string{"key holder", "bridge"} {
+		if v, ok := a.Versions[part]; ok && v != version.Version {
+			old = append(old, part+" "+v)
+		}
+	}
+	return strings.Join(old, " and ")
+}
+
+// removeDevice signs a stopped agent's device out of Matrix before the
+// agent is removed, so that no dead device is left on its account, and
+// reports whether it did. If the homeserver cannot be reached, the removal
+// goes on, and says what to do.
+func removeDevice(e *Env, agent string) (bool, error) {
+	st, err := call(e, rootd.Request{Op: "status"})
+	if err != nil {
+		return false, err
+	}
+	for _, a := range st.Agents {
+		if a.Name == agent && a.Running {
+			return false, fail(agent+" is running", "stop it first: "+name.Command()+" stop "+agent)
+		}
+	}
+	var logged []string
+	out := false
+	code, err := keyholder(e, agent, []string{"logout"}, "", func(m map[string]any) string {
+		if l, ok := m["log"].(string); ok {
+			logged = append(logged, l)
+		} else if _, ok := m["logged_out"]; ok {
+			out = true
+		}
+		return ""
+	})
+	if err != nil || code != 0 || !out {
+		if len(logged) > 0 {
+			fmt.Fprintf(e.Err, "warning: signing the agent's device out: %s\n", strings.Join(logged, "; "))
+		}
+		return false, nil
+	}
+	return true, nil
+}

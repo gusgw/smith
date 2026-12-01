@@ -1,0 +1,5 @@
+{"note": "Fields a receiver does not know are ignored, so later versions can add them."}
+{"from": "bridge", "line": {"type": "hello", "versions": [1, 2], "client": "a later bridge"}}
+{"from": "keyholder", "line": {"type": "welcome", "version": 1, "user_id": "@agent:example.org", "device_id": "KEYHOLDER1", "owner": "@owner:example.org"}}
+{"from": "keyholder", "line": {"type": "message", "room": "!room:example.org", "event_id": "$m1", "sender": "@owner:example.org", "device": "OWNERPHONE", "trust": "verified", "ts": 1794100000000, "content": {"msgtype": "m.text", "body": "first"}, "thread": "$root"}}
+{"from": "bridge", "line": {"type": "ack", "event_id": "$m1", "note": "ignored"}}

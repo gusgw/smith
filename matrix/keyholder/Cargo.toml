@@ -1,0 +1,25 @@
+[package]
+name = "keyholder"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+description = "Holds one agent's Matrix identity and keys, outside the agent's container."
+
+[dependencies]
+# Pinned exactly: neither moves until the failure tests pass on the new
+# version.
+matrix-sdk = { version = "=0.19.1", features = ["bundled-sqlite"] }
+matrix-sdk-base = "=0.19.1"
+vodozemac = "=0.11.2"
+# The same SQLite binding as matrix-sdk-sqlite, so that one SQLite is linked.
+rusqlite = "0.40"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "io-util", "io-std", "sync"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["process"] }

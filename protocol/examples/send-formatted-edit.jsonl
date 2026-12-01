@@ -1,0 +1,7 @@
+{"note": "A send may carry HTML, and may edit an earlier message of the agent's."}
+{"from": "bridge", "line": {"type": "hello", "versions": [1]}}
+{"from": "keyholder", "line": {"type": "welcome", "version": 1, "user_id": "@agent:example.org", "device_id": "KEYHOLDER1", "owner": "@owner:example.org"}}
+{"from": "bridge", "line": {"type": "send", "request": "r2", "room": "!room:example.org", "body": "Permission needed: rm -rf build", "html": "Permission needed: <code>rm -rf build</code>"}}
+{"from": "keyholder", "line": {"type": "sent", "request": "r2", "event_id": "$s2"}}
+{"from": "bridge", "line": {"type": "send", "request": "r3", "room": "!room:example.org", "body": "Answered at the terminal: allowed once.", "replaces": "$s2"}}
+{"from": "keyholder", "line": {"type": "sent", "request": "r3", "event_id": "$s3"}}

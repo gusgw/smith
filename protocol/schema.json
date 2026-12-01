@@ -1,0 +1,470 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "protocol/schema.json",
+  "title": "The protocol between the bridge and the key holder, version 1",
+  "description": "One JSON object per line, at most 1 MiB, over a local socket. docs/protocol.md explains the rules.",
+  "$defs": {
+    "from_bridge": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/hello"
+        },
+        {
+          "$ref": "#/$defs/ack"
+        },
+        {
+          "$ref": "#/$defs/send"
+        },
+        {
+          "$ref": "#/$defs/get_status"
+        }
+      ]
+    },
+    "from_keyholder": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/welcome"
+        },
+        {
+          "$ref": "#/$defs/message"
+        },
+        {
+          "$ref": "#/$defs/held"
+        },
+        {
+          "$ref": "#/$defs/lost"
+        },
+        {
+          "$ref": "#/$defs/refused"
+        },
+        {
+          "$ref": "#/$defs/sent"
+        },
+        {
+          "$ref": "#/$defs/send_failed"
+        },
+        {
+          "$ref": "#/$defs/status"
+        },
+        {
+          "$ref": "#/$defs/error"
+        }
+      ]
+    },
+    "hello": {
+      "title": "hello",
+      "description": "Opens the connection: the protocol versions the bridge speaks.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "hello"
+        },
+        "versions": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "type",
+        "versions"
+      ],
+      "additionalProperties": true
+    },
+    "ack": {
+      "title": "ack",
+      "description": "The bridge has durably handed the message on; the key holder may move its mark.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "ack"
+        },
+        "event_id": {
+          "type": "string",
+          "description": "The Matrix event id."
+        }
+      },
+      "required": [
+        "type",
+        "event_id"
+      ],
+      "additionalProperties": true
+    },
+    "send": {
+      "title": "send",
+      "description": "Post a message to a granted room. Sent once per request id, however often it is asked.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "send"
+        },
+        "request": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "The bridge's id for this request; the key holder echoes it."
+        },
+        "room": {
+          "type": "string",
+          "description": "The room id, such as !abc:example.org."
+        },
+        "body": {
+          "type": "string",
+          "description": "The plain text."
+        },
+        "html": {
+          "type": "string",
+          "description": "The same message as HTML, if it has formatting."
+        },
+        "replaces": {
+          "type": "string",
+          "description": "The event id of an earlier message of the agent's that this one edits."
+        }
+      },
+      "required": [
+        "type",
+        "request",
+        "room",
+        "body"
+      ],
+      "additionalProperties": true
+    },
+    "get_status": {
+      "title": "get_status",
+      "description": "Ask for the key holder's state.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "get_status"
+        },
+        "request": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "The bridge's id for this request; the key holder echoes it."
+        }
+      },
+      "required": [
+        "type",
+        "request"
+      ],
+      "additionalProperties": true
+    },
+    "welcome": {
+      "title": "welcome",
+      "description": "The handshake succeeded.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "welcome"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "user_id": {
+          "type": "string",
+          "description": "The agent's Matrix id."
+        },
+        "device_id": {
+          "type": "string",
+          "description": "The key holder's device."
+        },
+        "owner": {
+          "type": "string",
+          "description": "The owner's Matrix id."
+        }
+      },
+      "required": [
+        "type",
+        "version",
+        "user_id",
+        "device_id",
+        "owner"
+      ],
+      "additionalProperties": true
+    },
+    "message": {
+      "title": "message",
+      "description": "A message from the owner, decrypted and checked. The next one comes only after its ack.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "message"
+        },
+        "room": {
+          "type": "string",
+          "description": "The room id, such as !abc:example.org."
+        },
+        "event_id": {
+          "type": "string",
+          "description": "The Matrix event id."
+        },
+        "sender": {
+          "type": "string",
+          "description": "The sender's Matrix id: the owner."
+        },
+        "device": {
+          "type": "string",
+          "description": "The sending device, cross-signed by the owner."
+        },
+        "trust": {
+          "enum": [
+            "verified"
+          ],
+          "description": "How far the sender is trusted. Only verified messages are delivered."
+        },
+        "ts": {
+          "type": "integer",
+          "description": "The homeserver's time for the event, in milliseconds since 1970."
+        },
+        "content": {
+          "type": "object",
+          "description": "The decrypted event content, as Matrix gives it (msgtype, body and so on)."
+        }
+      },
+      "required": [
+        "type",
+        "room",
+        "event_id",
+        "sender",
+        "device",
+        "trust",
+        "ts",
+        "content"
+      ],
+      "additionalProperties": true
+    },
+    "held": {
+      "title": "held",
+      "description": "A message is being held: it cannot be decrypted yet, or its device is not trusted yet. Sent once, after a short while.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "held"
+        },
+        "room": {
+          "type": "string",
+          "description": "The room id, such as !abc:example.org."
+        },
+        "event_id": {
+          "type": "string",
+          "description": "The Matrix event id."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why, in plain words, without message text."
+        }
+      },
+      "required": [
+        "type",
+        "room",
+        "event_id",
+        "reason"
+      ],
+      "additionalProperties": true
+    },
+    "lost": {
+      "title": "lost",
+      "description": "A held message has been given up.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "lost"
+        },
+        "room": {
+          "type": "string",
+          "description": "The room id, such as !abc:example.org."
+        },
+        "event_id": {
+          "type": "string",
+          "description": "The Matrix event id."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why, in plain words, without message text."
+        }
+      },
+      "required": [
+        "type",
+        "room",
+        "event_id",
+        "reason"
+      ],
+      "additionalProperties": true
+    },
+    "refused": {
+      "title": "refused",
+      "description": "A message was refused and will never be delivered, for example a replay or an unencrypted message.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "refused"
+        },
+        "room": {
+          "type": "string",
+          "description": "The room id, such as !abc:example.org."
+        },
+        "event_id": {
+          "type": "string",
+          "description": "The Matrix event id."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why, in plain words, without message text."
+        }
+      },
+      "required": [
+        "type",
+        "room",
+        "event_id",
+        "reason"
+      ],
+      "additionalProperties": true
+    },
+    "sent": {
+      "title": "sent",
+      "description": "A send succeeded, now or earlier for the same request id.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sent"
+        },
+        "request": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "The bridge's id for this request; the key holder echoes it."
+        },
+        "event_id": {
+          "type": "string",
+          "description": "The Matrix event id."
+        }
+      },
+      "required": [
+        "type",
+        "request",
+        "event_id"
+      ],
+      "additionalProperties": true
+    },
+    "send_failed": {
+      "title": "send_failed",
+      "description": "A send did not succeed.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "send_failed"
+        },
+        "request": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "The bridge's id for this request; the key holder echoes it."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why, in plain words, without message text."
+        },
+        "retry": {
+          "type": "boolean",
+          "description": "Whether sending again with the same request id may succeed."
+        }
+      },
+      "required": [
+        "type",
+        "request",
+        "reason",
+        "retry"
+      ],
+      "additionalProperties": true
+    },
+    "status": {
+      "title": "status",
+      "description": "The key holder's state, answering get_status.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "status"
+        },
+        "request": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "The bridge's id for this request; the key holder echoes it."
+        },
+        "synced": {
+          "type": "boolean",
+          "description": "Whether the last request to the homeserver for new events succeeded."
+        },
+        "rooms": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The granted rooms the agent has joined."
+        },
+        "held": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many messages are being held."
+        }
+      },
+      "required": [
+        "type",
+        "request",
+        "synced",
+        "rooms",
+        "held"
+      ],
+      "additionalProperties": true
+    },
+    "error": {
+      "title": "error",
+      "description": "A request could not be handled. After the codes marked fatal the key holder closes the connection.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "error"
+        },
+        "code": {
+          "enum": [
+            "unsupported_version",
+            "hello_first",
+            "busy",
+            "line_too_long",
+            "bad_json",
+            "bad_message",
+            "unknown_type"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "request": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "The bridge's id for this request; the key holder echoes it."
+        }
+      },
+      "required": [
+        "type",
+        "code",
+        "message"
+      ],
+      "additionalProperties": true
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/from_bridge"
+    },
+    {
+      "$ref": "#/$defs/from_keyholder"
+    }
+  ]
+}

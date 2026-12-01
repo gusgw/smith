@@ -1,0 +1,52 @@
+# The checks GitHub runs on every push and pull request: the
+# build, the linters and the tests (make check), the key holder's failure
+# tests against a disposable homeserver (make test-matrix), and a build of
+# the Debian and Fedora packages. The tools are the versions the project is
+# developed with.
+name: checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.17.1
+  CARGO_ZIGBUILD_VERSION: 0.24.1
+  CARGO_AUDIT_VERSION: 0.23.0
+  STATICCHECK_VERSION: 2026.2.2
+  NFPM_VERSION: v2.48.0
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: astral-sh/setup-uv@v6
+      - name: Tools
+        run: |
+          cargo install --locked cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
+          cargo install --locked cargo-audit --version "$CARGO_AUDIT_VERSION"
+          go install "honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION"
+          go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@$NFPM_VERSION"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          rustup target add x86_64-unknown-linux-musl
+      - name: Build, lint and test
+        run: make check
+      - name: The key holder's failure tests
+        run: make test-matrix
+      - name: Packages
+        run: make packages VERSION=0.0.0 MAINTAINER="Continuous integration <ci@example.org>"

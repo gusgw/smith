@@ -1,0 +1,7 @@
+{"note": "A send the homeserver did not take can be retried under the same request id."}
+{"from": "bridge", "line": {"type": "hello", "versions": [1]}}
+{"from": "keyholder", "line": {"type": "welcome", "version": 1, "user_id": "@agent:example.org", "device_id": "KEYHOLDER1", "owner": "@owner:example.org"}}
+{"from": "bridge", "line": {"type": "send", "request": "r5", "room": "!room:example.org", "body": "hello"}}
+{"from": "keyholder", "line": {"type": "send_failed", "request": "r5", "reason": "the homeserver did not answer", "retry": true}}
+{"from": "bridge", "line": {"type": "send", "request": "r5", "room": "!room:example.org", "body": "hello"}}
+{"from": "keyholder", "line": {"type": "sent", "request": "r5", "event_id": "$s5"}}

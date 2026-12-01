@@ -1,0 +1,8 @@
+#!/bin/sh
+# Before removal, not before an upgrade: dpkg gives "remove", rpm gives 0.
+# Every agent is stopped and the services set-up wrote are removed; the
+# package manager removes the programs. The records and the configuration
+# are kept.
+case "$1" in
+remove | 0) @LIBDIR@/uninstall.sh @NAME@ /usr --keep-programs ;;
+esac

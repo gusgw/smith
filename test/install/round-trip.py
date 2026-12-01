@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Proves an installation on a clean machine.
+
+Run on the host of the test machines, from a clone of the repository:
+
+    test/install/round-trip.py DISTRO PACKAGE --owner OWNER --standin STANDIN [--upgrade-to NEWER]
+
+DISTRO is arch, debian, ubuntu or fedora (test/packages/vm.sh). PACKAGE is a
+release's .deb, .rpm or tarball. OWNER is the scripted owner, built from
+matrix/keyholder/examples/owner.rs, which stands in for Element; STANDIN is
+the stand-in model, built from test/standin/cmd. The disposable homeserver
+(test/homeserver) and the stand-in run on this host, on 127.0.0.1, which the
+machine reaches at QEMU's address for the host, 10.0.2.2.
+
+On a fresh machine it takes the steps a person takes: install the package,
+set up, join the group, make an agent with the program's new command (its account
+made with the homeserver's registration secret), start a direct chat with
+it and compare emoji. Then the owner's message must be answered in the
+room. It fails if the steps grow beyond MAX_STEPS. With --upgrade-to, it then
+gives the agent two more grants, installs the newer package as the guide
+says, restarts the agent, and checks that it kept its grants, its Matrix
+device and its room, and answers again. Last, it uninstalls with --purge,
+removes the package, and checks that nothing is left behind. The machine is
+destroyed afterwards unless KEEP=1.
+"""
+import argparse
+import json
+import os
+import queue
+import re
+import secrets
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+VM = ROOT / "test" / "packages" / "vm.sh"
+HOMESERVER = ROOT / "test" / "homeserver"
+# The steps a person takes, from nothing to a first answer: install, set up,
+# join the group, make the agent, start the chat, compare emoji. Raise it
+# only on purpose.
+MAX_STEPS = 6
+ANSWER = "Installed, and answering."
+AGENT, AGENT_ID = "probe", "@probe:localhost"
+HOST = "10.0.2.2"
+
+results = []
+steps = []
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def check(what, ok, detail=""):
+    results.append(bool(ok))
+    print(("PASS " if ok else "FAIL ") + what, flush=True)
+    if not ok and detail:
+        for line in str(detail).strip().splitlines()[-8:]:
+            print("     " + line, flush=True)
+    return ok
+
+
+def step(what):
+    steps.append(what)
+    log(f"step {len(steps)}: {what}")
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class Server:
+    """The homeserver's own record of an account's devices, through
+    Synapse's administration interface, rather than the owner's view."""
+
+    def __init__(self, hs, env):
+        # A password that begins with "-" would be read as an option.
+        pw = "pw" + secrets.token_urlsafe(18)
+        subprocess.run([str(HOMESERVER / "register.sh"), "admin", pw, "--admin"], env=env, check=True, capture_output=True)
+        self.hs = hs
+        self.token = self.call("POST", "/_matrix/client/v3/login", {
+            "type": "m.login.password", "identifier": {"type": "m.id.user", "user": "admin"}, "password": pw})["access_token"]
+
+    def call(self, method, path, body=None):
+        req = urllib.request.Request(self.hs + path, method=method, data=json.dumps(body).encode() if body else None,
+                                     headers={"Content-Type": "application/json"})
+        if getattr(self, "token", None):
+            req.add_header("Authorization", "Bearer " + self.token)
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read())
+
+    def devices(self, user):
+        return sorted(d["device_id"] for d in self.call("GET", "/_synapse/admin/v2/users/" + urllib.parse.quote(user) + "/devices")["devices"])
+
+
+class Machine:
+    def __init__(self, distro):
+        self.distro = distro
+
+    def run(self, *args, timeout=1800):
+        return subprocess.run([str(VM), self.distro, *args], capture_output=True, text=True, timeout=timeout)
+
+    def sh(self, command, timeout=1800):
+        """Runs a command in the machine, returning its status and output."""
+        p = self.run("ssh", command, timeout=timeout)
+        return p.returncode == 0, p.stdout + p.stderr
+
+    def popen(self, command):
+        return subprocess.Popen([str(VM), self.distro, "ssh", command], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+
+
+class Owner:
+    """The scripted owner, on the disposable homeserver."""
+
+    def __init__(self, binary, hs, user, store, pwfile):
+        env = dict(os.environ, OWNER_RECOVERY_KEY_FILE=str(Path(store).parent / "owner-recovery-key"))
+        self.log = open(Path(store).parent / "owner.log", "w")
+        self.p = subprocess.Popen([binary, hs, user, store, pwfile], env=env, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=self.log, text=True)
+        self.lock = threading.Lock()
+        log("owner:", self.p.stdout.readline().strip())
+
+    def cmd(self, **kw):
+        with self.lock:
+            self.p.stdin.write(json.dumps(kw) + "\n")
+            self.p.stdin.flush()
+            ans = json.loads(self.p.stdout.readline())
+        if "error" in ans:
+            log("owner error:", kw.get("cmd"), ans["error"])
+        return ans
+
+    def close(self):
+        try:
+            self.p.stdin.write('{"cmd":"quit"}\n')
+            self.p.stdin.flush()
+            self.p.wait(10)
+        except Exception:
+            self.p.kill()
+
+
+def make_agent(m, owner, command, answers=None, counted=True):
+    """Runs the new command, answering as a person would, with the owner
+    starting the chat and comparing emoji. answers maps the text of a prompt
+    to the line typed at it, once. Returns the room and the output."""
+    proc = m.popen(command)
+    buf, shown, room = "", 0, None
+    answers = dict(answers or {})
+    count = step if counted else (lambda what: log("not counted:", what))
+    dm = granted = verifying = answered = False
+    emoji = queue.Queue()
+    deadline = time.time() + 1200
+    while time.time() < deadline:
+        r, _, _ = select.select([proc.stdout], [], [], 1)
+        if r:
+            chunk = os.read(proc.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            buf += chunk.decode(errors="replace")
+        nl = buf.rfind("\n") + 1
+        for line in buf[shown:nl].splitlines():
+            log("new:", line)
+        shown = max(shown, nl)
+        for prompt in list(answers):
+            if prompt in buf:
+                proc.stdin.write(answers.pop(prompt).encode() + b"\n")
+        if "start a direct chat with" in buf and not dm:
+            dm = True
+            count("start a direct chat with the agent in Element")
+            room = owner.cmd(cmd="dm", user=AGENT_ID).get("room")
+        if "[y/N]" in buf and not granted:
+            granted = True
+            proc.stdin.write(b"y\n")
+        if "choose Verify" in buf and not verifying:
+            verifying = True
+            count("compare emoji in Element")
+
+            # As in Element, the agent has joined the chat before the person
+            # asks to verify it; asked sooner, the owner's library may make
+            # another direct chat, which the agent was not granted.
+            def verify():
+                log("owner:", owner.cmd(cmd="wait_joined", room=room, user=AGENT_ID))
+                emoji.put(owner.cmd(cmd="verify", user=AGENT_ID))
+            threading.Thread(target=verify, daemon=True).start()
+        if "Type yes or no" in buf and not answered:
+            answered = True
+            mine = [e["description"] for e in emoji.get(timeout=300).get("emoji", [])]
+            shown_at = buf.rfind("shows these emoji:")
+            theirs = [d.strip() for _, d in re.findall(r"^\s{6}(\S+)\s{2}(.+)$", buf[shown_at:], re.M)]
+            same = bool(mine) and mine == theirs
+            log("the owner's emoji:", mine, "| the agent's:", theirs, "| the same:", same)
+            proc.stdin.write(b"yes\n" if same else b"no\n")
+            log("owner:", owner.cmd(cmd="confirm" if same else "cancel"))
+    try:
+        proc.wait(60)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    return room, buf, proc.returncode
+
+
+def ask(owner, room, text, what):
+    """Sends a message and checks that the agent answers it, after taking
+    any reply still waiting from before, so that an old one is not counted."""
+    while not owner.cmd(cmd="wait_message", room=room, **{"from": AGENT_ID}, timeout=3).get("timeout"):
+        pass
+    owner.cmd(cmd="send", room=room, text=text)
+    ans = owner.cmd(cmd="wait_message", room=room, **{"from": AGENT_ID}, timeout=300)
+    check(what, ANSWER in ans.get("body", ""), ans)
+
+
+def remake(m, owner, server, name, made):
+    """Removes the agent and makes it again with the same name, folder and
+    Matrix account, as after removing it by mistake, typing the password and
+    the recovery key that its first making showed."""
+    password = re.search(r"Its password, shown only now[^\n]*\n\s*\n\s*(\S+)", made)
+    recovery = re.search(r"recovery key, shown only now[^\n]*\n\s*\n\s*([^\n]+)", made)
+    if not check("the first making showed the password and recovery key", password and recovery, made[-400:]):
+        return
+    ok, out = m.sh(f"{name} stop {AGENT}; {name} remove {AGENT}")
+    check("the agent is removed, its device signed out", ok and "is removed. Its device is signed out" in out, out)
+    check("the account has no device left", server.devices(AGENT_ID) == [], server.devices(AGENT_ID))
+    ok, out = m.sh(f"sudo test ! -e /var/lib/{name}/agents/{AGENT} && ! getent passwd {name}-k-{AGENT} {name}-b-{AGENT}")
+    check("its record and its system accounts are gone", ok, out)
+    room, out, status = make_agent(m, owner, f"{name} new {AGENT} --folder ~/work --account {AGENT_ID} --model standin",
+                                   answers={"password (used once": password.group(1), "Its recovery key, shown then": recovery.group(1).strip()},
+                                   counted=False)
+    if not check("the agent is made again with its old account", status == 0 and f"{AGENT} is ready" in out, out):
+        return
+    check("its identity was recovered, not set up again", "Recovered the identity" in out, out)
+    devices = server.devices(AGENT_ID)
+    check("the account has the one new device", len(devices) == 1, devices)
+    room = room or owner.cmd(cmd="dm", user=AGENT_ID).get("room")
+    ask(owner, room, "hello once more", "the remade agent answers in the room")
+
+
+def upgrade(m, owner, server, room, name, kind, new):
+    """Upgrades to the newer package as the guide says, and checks that the
+    agent kept its grants, its device and its room. Returns the package
+    file's name, which uninstalling needs for a tarball."""
+    nbase, nver = new.name, version_of(new.name)
+    records = f"/var/lib/{name}/agents/{AGENT}"
+    ok, out = m.sh(f"{name} grant {AGENT} allow 'shell:make *' && {name} grant {AGENT} memory 1G")
+    check("two more grants before the upgrade", ok, out)
+    _, before = m.sh(f"{name} grants {AGENT}")
+    devices = server.devices(AGENT_ID)
+    recorded, _ = m.sh(f"sudo test -f {records}/keyholder/version")
+    p = m.run("copy", str(new))
+    check("the newer package is copied in", p.returncode == 0, p.stderr)
+    install = {"deb": f"sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./{nbase}",
+               "rpm": f"sudo dnf install -y ./{nbase}",
+               "tar": f"tar -xzf {nbase} && cd {nbase[:-7]} && sudo ./install.sh && sudo {name} setup --keep"}[kind]
+    ok, out = m.sh(install)
+    check(f"the upgrade to {nver} installs", ok, out)
+    ok, out = m.sh(f"{name} --version")
+    check(f"the command reports {nver}", out.strip() == f"{name} {nver}", out)
+    if recorded:
+        # An older release that records its parts' versions is named.
+        _, out = m.sh(f"{name} doctor")
+        check("the doctor names the agent as running older programs", f"{AGENT}: runs key holder" in out, out)
+    ok, out = m.sh(f"{name} restart {AGENT}")
+    check("the agent restarts", ok, out)
+    _, after = m.sh(f"{name} grants {AGENT}")
+    check("the agent kept its grants", sorted(after.split()) == sorted(before.split()) and "memory=1G" in after,
+          f"before:\n{before}\nafter:\n{after}")
+    again = server.devices(AGENT_ID)
+    check("the agent kept its one Matrix device", again == devices and len(again) == 1, f"{devices} then {again}")
+    ask(owner, room, "hello again", "the owner's message is answered after the upgrade")
+    ok, out = m.sh(f"sudo cat {records}/keyholder/version {records}/bridge/version")
+    check(f"the agent's key holder and bridge run {nver}", out.split() == [nver, nver], out)
+    return nbase
+
+
+def version_of(base):
+    """The release's version, from a package's file name."""
+    if base.endswith(".deb"):
+        return base.split("_")[1].split("-")[0]
+    return re.sub(r"^[^0-9]*-(\d[^-]*)-.*$", r"\1", base)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("distro")
+    ap.add_argument("package")
+    ap.add_argument("--owner", required=True)
+    ap.add_argument("--standin", required=True)
+    ap.add_argument("--upgrade-to", help="a newer package of the same kind, to upgrade to")
+    ap.add_argument("--remake", action="store_true", help="remove the agent and make it again")
+    a = ap.parse_args()
+    pkg = Path(a.package).resolve()
+    base = pkg.name
+    if base.endswith(".deb"):
+        kind, name = "deb", base.split("_")[0]
+    elif base.endswith(".rpm"):
+        kind, name = "rpm", re.sub(r"-\d.*", "", base)
+    elif base.endswith(".tar.gz"):
+        kind, name = "tar", re.sub(r"-\d.*", "", base)
+    else:
+        sys.exit("a package is a .deb, a .rpm or a release tarball")
+    work = Path(tempfile.mkdtemp(prefix="install-test-"))
+    m = Machine(a.distro)
+    standin = owner = None
+    hs_env = dict(os.environ)
+    try:
+        # The disposable homeserver, the owner's account and the stand-in.
+        out = subprocess.run([str(HOMESERVER / "start.sh")], capture_output=True, text=True, check=True).stdout
+        for k, v in re.findall(r"^export (\w+)=(\S+)$", out, re.M):
+            hs_env[k] = v
+        hs = hs_env["TEST_HOMESERVER_URL"]
+        hs_port = hs.rsplit(":", 1)[1]
+        # A password that begins with "-" would be read as an option.
+        pw = "pw" + secrets.token_urlsafe(18)
+        subprocess.run([str(HOMESERVER / "register.sh"), "owner", pw], env=hs_env, check=True, capture_output=True)
+        (work / "pw").write_text(f"owner {pw}\n")
+        os.chmod(work / "pw", 0o600)
+        cfg = (Path(hs_env["TEST_HOMESERVER_DIR"]) / "homeserver.yaml").read_text()
+        line = next(l for l in cfg.splitlines() if l.startswith("registration_shared_secret:"))
+        secret = work / "registration-secret"
+        secret.write_text(line + "\n")
+        os.chmod(secret, 0o600)
+        (work / "script.json").write_text(json.dumps({"fallback": ANSWER}))
+        mport = free_port()
+        standin = subprocess.Popen([a.standin, "-listen", f"127.0.0.1:{mport}", "-model", "standin",
+                                    "-script", str(work / "script.json")], stdout=subprocess.PIPE, text=True)
+        log("stand-in model:", standin.stdout.readline().strip())
+        owner = Owner(a.owner, hs, "@owner:localhost", str(work / "owner"), str(work / "pw"))
+        server = Server(hs, hs_env)
+
+        # A fresh machine, with the package and the secret in its home.
+        m.run("destroy")
+        p = m.run("start")
+        if not check(f"a fresh {a.distro} machine starts", p.returncode == 0, p.stdout + p.stderr):
+            return 1
+        m.sh("cloud-init status --wait >/dev/null 2>&1; true")
+        if kind == "deb":
+            m.sh("sudo apt-get update -q")
+        p = m.run("copy", str(pkg), str(secret))
+        check("the package is copied in", p.returncode == 0, p.stderr)
+
+        # The steps a person takes.
+        step("install the package")
+        install = {"deb": f"sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./{base}",
+                   "rpm": f"sudo dnf install -y ./{base}",
+                   "tar": f"tar -xzf {base} && cd {base[:-7]} && sudo ./install.sh"}[kind]
+        ok, out = m.sh(install)
+        check("the package installs", ok and f"Now run: sudo {name} setup" in out, out)
+        step("set up")
+        ok, out = m.sh(f"sudo {name} setup --homeserver http://{HOST}:{hs_port} --owner @owner:localhost "
+                       f"--endpoint http://{HOST}:{mport}/v1")
+        check("set-up passes its checks", ok and "All checks passed" in out, out)
+        step("join the group")
+        ok, out = m.sh(f"sudo usermod -aG {name} tester")
+        check("joining the group", ok, out)
+        step("make the agent")
+        # Each command is a new login, so it has the group, as a person has
+        # after logging in again.
+        room, out, status = make_agent(m, owner, f"mkdir -p ~/work && {name} new {AGENT} --folder ~/work "
+                                       f"--account {AGENT_ID} --model standin --registration-secret "
+                                       f"~/registration-secret")
+        made = out
+        check("the agent is made and ready", status == 0 and f"{AGENT} is ready" in out and room, out)
+        check("its account was made with the secret", f"Made the account {AGENT_ID}" in out, out)
+
+        # The round trip.
+        if room:
+            owner.cmd(cmd="send", room=room, text="hello")
+            ans = owner.cmd(cmd="wait_message", room=room, **{"from": AGENT_ID}, timeout=300)
+            check("the owner's message is answered in the room", ANSWER in ans.get("body", ""), ans)
+        check(f"a person takes {len(steps)} steps, no more than {MAX_STEPS}", len(steps) <= MAX_STEPS,
+              "\n".join(steps))
+        if a.upgrade_to and room:
+            base = upgrade(m, owner, server, room, name, kind, Path(a.upgrade_to).resolve())
+        if a.remake and room:
+            remake(m, owner, server, name, made)
+
+        # Uninstalling leaves nothing behind.
+        purge = {"deb": f"sudo /usr/lib/{name}/uninstall.sh {name} /usr --purge --keep-programs && "
+                        f"sudo apt-get remove -y {name}",
+                 "rpm": f"sudo /usr/libexec/{name}/uninstall.sh {name} /usr --purge --keep-programs && "
+                        f"sudo dnf remove -y {name}",
+                 "tar": f"cd {base[:-7]} && sudo ./uninstall.sh --purge"}[kind]
+        ok, out = m.sh(purge)
+        check("uninstalling with --purge", ok, out)
+        ok, out = m.sh(
+            f"for p in /etc/{name} /var/lib/{name} /run/{name} /usr/lib/{name} /usr/libexec/{name} /usr/bin/{name} "
+            f"/usr/local/lib/{name} /usr/local/bin/{name}; do test -e $p && echo $p; done; "
+            f"getent group {name}; getent passwd | grep '^{name}-'; "
+            f"ls /etc/systemd/system /usr/lib/systemd/system /run/systemd/system 2>/dev/null | grep '^{name}'; true")
+        check("nothing is left behind", ok and out.strip() == "", out)
+        return 0 if all(results) else 1
+    finally:
+        if owner:
+            owner.close()
+        if standin:
+            standin.kill()
+        subprocess.run([str(HOMESERVER / "stop.sh")], env=hs_env, capture_output=True)
+        if os.environ.get("KEEP") != "1":
+            m.run("destroy")
+        passed = sum(results)
+        print(f"{a.distro}: {passed} passed, {len(results) - passed} failed", flush=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

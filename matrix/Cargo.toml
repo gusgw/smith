@@ -1,0 +1,6 @@
+[workspace]
+members = ["keyholder"]
+resolver = "3"
+
+[profile.release]
+panic = "abort"

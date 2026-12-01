@@ -1,0 +1,5 @@
+{"note": "A send to a room that is not granted fails, and retrying will not help."}
+{"from": "bridge", "line": {"type": "hello", "versions": [1]}}
+{"from": "keyholder", "line": {"type": "welcome", "version": 1, "user_id": "@agent:example.org", "device_id": "KEYHOLDER1", "owner": "@owner:example.org"}}
+{"from": "bridge", "line": {"type": "send", "request": "r4", "room": "!other:example.org", "body": "hello"}}
+{"from": "keyholder", "line": {"type": "send_failed", "request": "r4", "reason": "the room is not granted", "retry": false}}

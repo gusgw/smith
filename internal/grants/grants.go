@@ -1,0 +1,298 @@
+// Package grants keeps each agent's grant record: one grant per line,
+// written under a lock and atomically, with every change logged with what
+// changed, when and which command made it. Only the root service
+// writes it. It also writes the agent's room list, which only the root
+// service writes and the key holder reads.
+package grants
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// Grant is one line of the record: KIND=VALUE.
+type Grant struct {
+	Kind  string
+	Value string
+}
+
+func (g Grant) String() string { return g.Kind + "=" + g.Value }
+
+// Kinds are the grant kinds of the first version.
+// aws=PROFILE and gcp=NAME give one login each; gh=true and glab=true give
+// the whole of those tools' settings, which hold their logins.
+// memory and cpus limit the box, one of each to an agent: a new value
+// replaces the old.
+var Kinds = []string{"bind", "token", "env", "ssh-key", "room", "allow", "aws", "gcp", "gh", "glab", "memory", "cpus"}
+
+// Single are the kinds an agent holds at most one of.
+var Single = []string{"memory", "cpus"}
+
+var (
+	// A room id is !opaque:server, or, from room version 12, ! and the
+	// create event's hash in unpadded URL-safe base64, with no server.
+	roomRe  = regexp.MustCompile(`^!([A-Za-z0-9._~=-]+:[A-Za-z0-9.-]+(:[0-9]+)?|[A-Za-z0-9_-]{43})$`)
+	nameRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	envRe   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=token:[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	allowRe = regexp.MustCompile(`^[a-z_]+:.+$`)
+	// What systemd's MemoryMax= takes, and a number of processors above 0.
+	memoryRe = regexp.MustCompile(`^([0-9]+[KMGT]?|[0-9]+%|infinity)$`)
+	cpusRe   = regexp.MustCompile(`^[0-9]+(\.[0-9]{1,2})?$`)
+	zeroRe   = regexp.MustCompile(`^0+(\.0+)?$`)
+)
+
+// Parse checks a grant and returns it in its one written form, so that the
+// same grant written two ways is one grant.
+func Parse(kind, value string) (Grant, error) {
+	if strings.ContainsAny(value, "\n\r\x00") {
+		return Grant{}, errors.New("a grant must be on one line")
+	}
+	if strings.TrimSpace(value) == "" {
+		return Grant{}, errors.New("the value is empty")
+	}
+	switch kind {
+	case "bind":
+		path, mode, _ := strings.Cut(value, ":")
+		if mode != "" && mode != "ro" {
+			return Grant{}, fmt.Errorf("bind takes PATH or PATH:ro, not %q", value)
+		}
+		if !filepath.IsAbs(path) {
+			return Grant{}, fmt.Errorf("bind needs an absolute path, not %q", path)
+		}
+		path = filepath.Clean(path)
+		if path == "/" {
+			return Grant{}, errors.New("the whole machine cannot be granted")
+		}
+		if mode == "ro" {
+			path += ":ro"
+		}
+		return Grant{"bind", path}, nil
+	case "room":
+		if !roomRe.MatchString(value) {
+			return Grant{}, fmt.Errorf("%q is not a room id such as !abc:example.org", value)
+		}
+	case "token", "ssh-key", "aws", "gcp":
+		if !nameRe.MatchString(value) {
+			return Grant{}, fmt.Errorf("%q is not a name for %s: use letters, digits, dots, dashes and underscores", value, kind)
+		}
+	case "env":
+		if !envRe.MatchString(value) {
+			return Grant{}, fmt.Errorf("env takes VAR=token:NAME, not %q", value)
+		}
+	case "allow":
+		if !allowRe.MatchString(value) {
+			return Grant{}, fmt.Errorf("allow takes ACTION:PATTERN, such as shell:make *, not %q", value)
+		}
+	case "gh", "glab":
+		if value != "true" {
+			return Grant{}, fmt.Errorf("%s takes the value true, not %q", kind, value)
+		}
+	case "memory":
+		if !memoryRe.MatchString(value) {
+			return Grant{}, fmt.Errorf("memory takes a size such as 8G, 512M, 50%% or infinity, not %q", value)
+		}
+	case "cpus":
+		if !cpusRe.MatchString(value) || zeroRe.MatchString(value) {
+			return Grant{}, fmt.Errorf("cpus takes a number of processors above 0, such as 2 or 1.5, not %q", value)
+		}
+	default:
+		return Grant{}, fmt.Errorf("unknown kind %q; the kinds are %s", kind, strings.Join(Kinds, ", "))
+	}
+	return Grant{kind, value}, nil
+}
+
+// Record is one agent's record, in its folder. Beside it are three lists
+// that other parts read: the rooms, for the key holder, the standing
+// permissions, for the bridge, and the ssh keys, for the owner's ssh filter.
+type Record struct {
+	Dir string
+	Now func() time.Time
+	// RoomsGroup, AllowsGroup and SSHKeysGroup are the groups that may read
+	// those lists: the key holder's, the bridge's and the owner's. Zero
+	// leaves them to root.
+	RoomsGroup, AllowsGroup, SSHKeysGroup int
+}
+
+func (r *Record) path() string       { return filepath.Join(r.Dir, "grants") }
+func (r *Record) logPath() string    { return filepath.Join(r.Dir, "grants.log") }
+func (r *Record) roomsPath() string  { return filepath.Join(r.Dir, "rooms") }
+func (r *Record) allowsPath() string { return filepath.Join(r.Dir, "allows") }
+func (r *Record) keysPath() string   { return filepath.Join(r.Dir, "ssh-keys") }
+
+// Read returns the grants, in the order they were made.
+func (r *Record) Read() ([]Grant, error) {
+	f, err := os.Open(r.path())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var out []Grant
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		kind, value, _ := strings.Cut(line, "=")
+		g, err := Parse(kind, value)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %q: %w", r.path(), line, err)
+		}
+		out = append(out, g)
+	}
+	return out, sc.Err()
+}
+
+// Change adds or removes one grant, under the record's lock. It reports
+// whether anything changed: adding a grant already there, or removing one
+// that is not, changes nothing. command names what asked for it.
+func (r *Record) Change(add bool, g Grant, command string) (bool, error) {
+	if err := os.MkdirAll(r.Dir, 0o700); err != nil {
+		return false, err
+	}
+	lock, err := os.OpenFile(filepath.Join(r.Dir, "grants.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return false, err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return false, err
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+
+	all, err := r.Read()
+	if err != nil {
+		return false, err
+	}
+	has := slices.Contains(all, g)
+	sameFolder := slices.IndexFunc(all, func(x Grant) bool { return SameFolder(x, g) })
+	switch {
+	case add && has:
+		return false, nil
+	case add && sameFolder >= 0:
+		// The same folder with the other mode: the new mode replaces it.
+		all[sameFolder] = g
+	case add:
+		all = append(all, g)
+	case sameFolder < 0 && !has:
+		return false, nil
+	default:
+		all = slices.DeleteFunc(all, func(x Grant) bool { return x == g || SameFolder(x, g) })
+	}
+	var b strings.Builder
+	b.WriteString("# One grant per line, written only by the root service.\n")
+	for _, x := range all {
+		b.WriteString(x.String() + "\n")
+	}
+	if err := writeAtomic(r.path(), b.String(), 0o600, 0); err != nil {
+		return false, err
+	}
+	if err := r.WriteLists(all); err != nil {
+		return false, err
+	}
+	sign := "+"
+	if !add {
+		sign = "-"
+	}
+	now := time.Now
+	if r.Now != nil {
+		now = r.Now
+	}
+	entry := fmt.Sprintf("%s %s%s by %s\n", now().UTC().Format(time.RFC3339), sign, g, strings.ReplaceAll(command, "\n", " "))
+	f, err := os.OpenFile(r.logPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return true, err
+	}
+	defer f.Close()
+	_, err = f.WriteString(entry)
+	return true, err
+}
+
+// Folder is a bind grant's folder, without its mode.
+func (g Grant) Folder() string {
+	path, _, _ := strings.Cut(g.Value, ":")
+	return path
+}
+
+// SameFolder reports whether two grants bind the same folder, whatever
+// their modes.
+func SameFolder(a, b Grant) bool {
+	return a.Kind == "bind" && b.Kind == "bind" && a.Folder() == b.Folder()
+}
+
+// WriteLists writes the room list the key holder reads and the standing
+// permissions the bridge reads, one value per line, each readable only by
+// root and its reader's group.
+func (r *Record) WriteLists(all []Grant) error {
+	var rooms, allows, keys strings.Builder
+	for _, g := range all {
+		switch g.Kind {
+		case "room":
+			rooms.WriteString(g.Value + "\n")
+		case "allow":
+			allows.WriteString(g.Value + "\n")
+		case "ssh-key":
+			keys.WriteString(g.Value + "\n")
+		}
+	}
+	if err := writeAtomic(r.roomsPath(), rooms.String(), 0o640, r.RoomsGroup); err != nil {
+		return err
+	}
+	if err := writeAtomic(r.keysPath(), keys.String(), 0o640, r.SSHKeysGroup); err != nil {
+		return err
+	}
+	return writeAtomic(r.allowsPath(), allows.String(), 0o640, r.AllowsGroup)
+}
+
+// RoomsFile is the room list's path, for the key holder.
+func (r *Record) RoomsFile() string { return r.roomsPath() }
+
+// SSHKeysFile is the ssh keys' path, for the owner's ssh filter.
+func (r *Record) SSHKeysFile() string { return r.keysPath() }
+
+// AllowsFile is the standing permissions' path, for the bridge.
+func (r *Record) AllowsFile() string { return r.allowsPath() }
+
+// writeAtomic replaces a file by renaming a new one over it. As root, the
+// new file is given to root and the group gid.
+func writeAtomic(path, content string, mode os.FileMode, gid int) error {
+	tmp := path + ".new"
+	os.Remove(tmp)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	if os.Getuid() == 0 {
+		if err := f.Chown(0, gid); err != nil {
+			f.Close()
+			return err
+		}
+	}
+	if err := f.Chmod(mode); err != nil { // the umask may have narrowed it
+		f.Close()
+		return err
+	}
+	if _, err := f.WriteString(content); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}

@@ -1,0 +1,482 @@
+//! The key holder's end of the protocol between the bridge and the key
+//! holder, version 1 (docs/protocol.md, protocol/schema.json). The bridge's
+//! end is internal/khproto in the Go code; both are tested against the
+//! conversations in protocol/examples.
+//!
+//! A [`Session`] serves one bridge connection. It knows nothing of Matrix:
+//! sending and status go through a [`Backend`], so the same session runs
+//! over the real key holder and over the fake used in tests.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+
+/// The protocol version this end speaks.
+pub const VERSION: u32 = 1;
+/// The longest line either side accepts, without its newline.
+pub const MAX_LINE: usize = 1 << 20;
+
+/// Messages from the bridge.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FromBridge {
+    Hello {
+        versions: Vec<u32>,
+    },
+    Ack {
+        event_id: String,
+    },
+    Send {
+        request: String,
+        room: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        html: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<String>,
+    },
+    GetStatus {
+        request: String,
+    },
+}
+
+/// Messages from the key holder.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FromKeyholder {
+    Welcome {
+        version: u32,
+        user_id: String,
+        device_id: String,
+        owner: String,
+    },
+    Message(Message),
+    Held {
+        room: String,
+        event_id: String,
+        reason: String,
+    },
+    Lost {
+        room: String,
+        event_id: String,
+        reason: String,
+    },
+    Refused {
+        room: String,
+        event_id: String,
+        reason: String,
+    },
+    Sent {
+        request: String,
+        event_id: String,
+    },
+    SendFailed {
+        request: String,
+        reason: String,
+        retry: bool,
+    },
+    Status {
+        request: String,
+        synced: bool,
+        rooms: Vec<String>,
+        held: u64,
+    },
+    Error {
+        code: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<String>,
+    },
+}
+
+/// A message from the owner, decrypted and checked.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub room: String,
+    pub event_id: String,
+    pub sender: String,
+    pub device: String,
+    pub trust: String,
+    pub ts: i64,
+    pub content: Value,
+}
+
+/// The fields each bridge message must have, for the bad_message error.
+const REQUIRED: &[(&str, &[&str])] = &[
+    ("hello", &["versions"]),
+    ("ack", &["event_id"]),
+    ("send", &["request", "room", "body"]),
+    ("get_status", &["request"]),
+];
+
+/// Who the key holder is, for the welcome.
+#[derive(Clone, Debug)]
+pub struct Identity {
+    pub user_id: String,
+    pub device_id: String,
+    pub owner: String,
+}
+
+/// What a send came to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SendOutcome {
+    Sent { event_id: String },
+    Failed { reason: String, retry: bool },
+}
+
+/// The key holder's state, for get_status.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatusInfo {
+    pub synced: bool,
+    pub rooms: Vec<String>,
+    pub held: u64,
+}
+
+/// A request to post a message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SendRequest {
+    pub request: String,
+    pub room: String,
+    pub body: String,
+    pub html: Option<String>,
+    pub replaces: Option<String>,
+}
+
+/// What the session needs from the rest of the key holder.
+#[allow(async_fn_in_trait)]
+pub trait Backend {
+    fn identity(&self) -> Identity;
+    async fn send(&mut self, request: SendRequest) -> SendOutcome;
+    async fn status(&mut self) -> StatusInfo;
+}
+
+/// Why a session ended.
+#[derive(Debug)]
+pub enum Closed {
+    /// The bridge closed the connection.
+    Eof,
+    /// The key holder closed it after a fatal error, which it has sent.
+    Refused(&'static str),
+    /// Reading or writing failed.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for Closed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Closed::Eof => write!(f, "the bridge closed the connection"),
+            Closed::Refused(code) => write!(f, "the connection was closed after {code}"),
+            Closed::Io(e) => write!(f, "the connection failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Closed {}
+
+impl From<std::io::Error> for Closed {
+    fn from(e: std::io::Error) -> Self {
+        Closed::Io(e)
+    }
+}
+
+/// What one request from the bridge came to.
+#[derive(Debug, PartialEq)]
+pub enum Served {
+    Ack(String),
+    Answered,
+}
+
+/// A request from the bridge, read but not yet handled. Reading one is safe
+/// to cancel, so a caller can wait for it alongside other work.
+#[derive(Debug)]
+pub enum Incoming {
+    Ack(String),
+    Send(SendRequest),
+    GetStatus(String),
+    /// A line that is answered with an error and otherwise ignored.
+    Invalid {
+        code: &'static str,
+        message: String,
+        request: Option<String>,
+    },
+    /// A line longer than the limit, after which the connection closes.
+    TooLong,
+}
+
+enum Line {
+    Text(Vec<u8>),
+    TooLong,
+}
+
+/// One bridge connection. A task reads whole lines into a queue, so that
+/// waiting for the next request can be cancelled without losing a line.
+pub struct Session<W> {
+    lines: tokio::sync::mpsc::Receiver<std::io::Result<Line>>,
+    writer: W,
+}
+
+impl<W: AsyncWrite + Unpin> Session<W> {
+    /// Reads the bridge's hello and answers it. On a fatal error the error
+    /// has been sent and the caller should drop the connection.
+    pub async fn accept<R, B>(reader: R, writer: W, backend: &B) -> Result<Self, Closed>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        B: Backend,
+    {
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(read_lines(BufReader::with_capacity(64 * 1024, reader), tx));
+        let mut s = Session { lines: rx, writer };
+        let line = match s.lines.recv().await {
+            None => return Err(Closed::Eof),
+            Some(Err(e)) => return Err(Closed::Io(e)),
+            Some(Ok(Line::TooLong)) => {
+                s.fatal("line_too_long", "a line was longer than 1 MiB")
+                    .await?;
+                return Err(Closed::Refused("line_too_long"));
+            }
+            Some(Ok(Line::Text(l))) => l,
+        };
+        let hello = serde_json::from_slice::<Value>(&line)
+            .ok()
+            .and_then(|v| serde_json::from_value::<FromBridge>(v).ok());
+        let Some(FromBridge::Hello { versions }) = hello else {
+            s.fatal("hello_first", "send hello first").await?;
+            return Err(Closed::Refused("hello_first"));
+        };
+        if !versions.contains(&VERSION) {
+            s.fatal("unsupported_version", "this key holder speaks version 1")
+                .await?;
+            return Err(Closed::Refused("unsupported_version"));
+        }
+        let id = backend.identity();
+        s.write(&FromKeyholder::Welcome {
+            version: VERSION,
+            user_id: id.user_id,
+            device_id: id.device_id,
+            owner: id.owner,
+        })
+        .await?;
+        Ok(s)
+    }
+
+    /// Sends a message that needs no acknowledgement.
+    pub async fn notify(&mut self, msg: &FromKeyholder) -> Result<(), Closed> {
+        self.write(msg).await
+    }
+
+    /// Sends a message from the owner and waits for its acknowledgement,
+    /// answering whatever else the bridge asks meanwhile. An ack naming any
+    /// other event is ignored.
+    pub async fn deliver<B: Backend>(
+        &mut self,
+        backend: &mut B,
+        msg: Message,
+    ) -> Result<(), Closed> {
+        let id = msg.event_id.clone();
+        self.write(&FromKeyholder::Message(msg)).await?;
+        loop {
+            match self.next_request().await? {
+                Incoming::Ack(acked) if acked == id => return Ok(()),
+                other => {
+                    self.handle(other, backend).await?;
+                }
+            }
+        }
+    }
+
+    /// Reads and handles one request from the bridge.
+    pub async fn serve_one<B: Backend>(&mut self, backend: &mut B) -> Result<Served, Closed> {
+        let incoming = self.next_request().await?;
+        self.handle(incoming, backend).await
+    }
+
+    /// Waits for the next request. Safe to cancel: no line is lost.
+    pub async fn next_request(&mut self) -> Result<Incoming, Closed> {
+        let line = match self.lines.recv().await {
+            None => return Err(Closed::Eof),
+            Some(Err(e)) => return Err(Closed::Io(e)),
+            Some(Ok(Line::TooLong)) => return Ok(Incoming::TooLong),
+            Some(Ok(Line::Text(l))) => l,
+        };
+        Ok(parse(&line))
+    }
+
+    /// Answers one request.
+    pub async fn handle<B: Backend>(
+        &mut self,
+        incoming: Incoming,
+        backend: &mut B,
+    ) -> Result<Served, Closed> {
+        match incoming {
+            Incoming::Ack(event_id) => return Ok(Served::Ack(event_id)),
+            Incoming::TooLong => {
+                self.fatal("line_too_long", "a line was longer than 1 MiB")
+                    .await?;
+                return Err(Closed::Refused("line_too_long"));
+            }
+            Incoming::Invalid {
+                code,
+                message,
+                request,
+            } => self.error(code, &message, request).await?,
+            Incoming::Send(r) => {
+                let request = r.request.clone();
+                let reply = match backend.send(r).await {
+                    SendOutcome::Sent { event_id } => FromKeyholder::Sent { request, event_id },
+                    SendOutcome::Failed { reason, retry } => FromKeyholder::SendFailed {
+                        request,
+                        reason,
+                        retry,
+                    },
+                };
+                self.write(&reply).await?;
+            }
+            Incoming::GetStatus(request) => {
+                let s = backend.status().await;
+                self.write(&FromKeyholder::Status {
+                    request,
+                    synced: s.synced,
+                    rooms: s.rooms,
+                    held: s.held,
+                })
+                .await?;
+            }
+        }
+        Ok(Served::Answered)
+    }
+
+    async fn fatal(&mut self, code: &str, message: &str) -> Result<(), Closed> {
+        self.error(code, message, None).await?;
+        self.writer.shutdown().await?;
+        Ok(())
+    }
+
+    async fn error(
+        &mut self,
+        code: &str,
+        message: &str,
+        request: Option<String>,
+    ) -> Result<(), Closed> {
+        self.write(&FromKeyholder::Error {
+            code: code.to_string(),
+            message: message.to_string(),
+            request,
+        })
+        .await
+    }
+
+    async fn write(&mut self, msg: &FromKeyholder) -> Result<(), Closed> {
+        let mut line = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
+        line.push(b'\n');
+        self.writer.write_all(&line).await?;
+        self.writer.flush().await?;
+        Ok(())
+    }
+}
+
+/// Parses one line from the bridge.
+fn parse(line: &[u8]) -> Incoming {
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) else {
+        return Incoming::Invalid {
+            code: "bad_json",
+            message: "not a JSON object".into(),
+            request: None,
+        };
+    };
+    let request = obj
+        .get("request")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let Some((_, required)) = REQUIRED.iter().find(|(k, _)| *k == kind) else {
+        return Incoming::Invalid {
+            code: "unknown_type",
+            message: format!("unknown message type {kind}"),
+            request,
+        };
+    };
+    if let Some(missing) = required.iter().find(|f| !obj.contains_key(**f)) {
+        return Incoming::Invalid {
+            code: "bad_message",
+            message: format!("{kind} needs {missing}"),
+            request,
+        };
+    }
+    match serde_json::from_value::<FromBridge>(Value::Object(obj)) {
+        Err(e) => Incoming::Invalid {
+            code: "bad_message",
+            message: format!("{kind}: {e}"),
+            request,
+        },
+        Ok(FromBridge::Ack { event_id }) => Incoming::Ack(event_id),
+        Ok(FromBridge::Hello { .. }) => Incoming::Invalid {
+            code: "bad_message",
+            message: "hello comes only first".into(),
+            request: None,
+        },
+        Ok(FromBridge::Send {
+            request,
+            room,
+            body,
+            html,
+            replaces,
+        }) => Incoming::Send(SendRequest {
+            request,
+            room,
+            body,
+            html,
+            replaces,
+        }),
+        Ok(FromBridge::GetStatus { request }) => Incoming::GetStatus(request),
+    }
+}
+
+/// Reads lines of at most MAX_LINE bytes into the queue, until the
+/// connection ends, a read fails or a line is too long.
+async fn read_lines<R: AsyncRead + Unpin>(
+    mut reader: BufReader<R>,
+    tx: tokio::sync::mpsc::Sender<std::io::Result<Line>>,
+) {
+    loop {
+        let mut line = Vec::new();
+        let result = loop {
+            let buf = match reader.fill_buf().await {
+                Ok(b) => b,
+                Err(e) => break Err(e),
+            };
+            if buf.is_empty() {
+                return; // end of the connection
+            }
+            match buf.iter().position(|b| *b == b'\n') {
+                Some(i) => {
+                    line.extend_from_slice(&buf[..i]);
+                    reader.consume(i + 1);
+                    break Ok(if line.len() > MAX_LINE {
+                        Line::TooLong
+                    } else {
+                        Line::Text(line)
+                    });
+                }
+                None => {
+                    let n = buf.len();
+                    line.extend_from_slice(buf);
+                    reader.consume(n);
+                    if line.len() > MAX_LINE {
+                        break Ok(Line::TooLong);
+                    }
+                }
+            }
+        };
+        let stop = !matches!(result, Ok(Line::Text(_)));
+        if tx.send(result).await.is_err() || stop {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

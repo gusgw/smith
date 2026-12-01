@@ -1,0 +1,796 @@
+//! The Matrix side of the key holder: paging through granted rooms from
+//! their marks, deciding what to deliver, hold or refuse, and sending. It is
+//! the backend of the protocol session (src/protocol.rs).
+
+use crate::{Config, log, now, watch};
+use anyhow::Result;
+use keyholder::protocol::{
+    Backend, Closed, FromKeyholder, Identity, Message, SendOutcome, SendRequest, Session,
+    StatusInfo,
+};
+use keyholder::store::{Held, Mark, Replay, Store};
+use matrix_sdk::{
+    Client, Room, RoomState,
+    deserialized_responses::{
+        AlgorithmInfo, DeviceLinkProblem, EncryptionInfo, TimelineEvent, TimelineEventKind,
+        VerificationLevel, VerificationState,
+    },
+    ruma::{
+        OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, UInt,
+        api::client::{message::get_message_events, room::get_room_event},
+        events::{
+            AnyTimelineEvent,
+            room::message::{ReplacementMetadata, RoomMessageEventContent},
+        },
+        serde::Raw,
+    },
+};
+use serde_json::{Value, json};
+use tokio::io::AsyncWrite;
+
+pub(crate) enum Verdict {
+    Deliver {
+        device: String,
+        content: Value,
+        ts: i64,
+    },
+    Hold(String),
+    Refuse(String),
+    Skip(String),
+}
+
+pub(crate) struct Holder {
+    pub cfg: Config,
+    pub client: Client,
+    pub store: Store,
+    pub owner: OwnedUserId,
+    pub me: OwnedUserId,
+    /// Whether the last request to the homeserver for new events succeeded.
+    pub synced: bool,
+    /// When the store was last recovered, in milliseconds; 0 if never.
+    pub recovered_at_ms: i64,
+}
+
+impl Backend for Holder {
+    fn identity(&self) -> Identity {
+        Identity {
+            user_id: self.me.to_string(),
+            device_id: self
+                .client
+                .device_id()
+                .map(|d| d.to_string())
+                .unwrap_or_default(),
+            owner: self.owner.to_string(),
+        }
+    }
+
+    async fn send(&mut self, r: SendRequest) -> SendOutcome {
+        match self.try_send(&r).await {
+            Ok(event_id) => SendOutcome::Sent { event_id },
+            Err((reason, retry)) => {
+                log(format!("send {} failed: {reason}", r.request));
+                SendOutcome::Failed { reason, retry }
+            }
+        }
+    }
+
+    async fn status(&mut self) -> StatusInfo {
+        let joined: Vec<String> = self
+            .granted()
+            .into_iter()
+            .filter(|r| {
+                self.client
+                    .get_room(r)
+                    .is_some_and(|room| room.state() == RoomState::Joined)
+            })
+            .map(|r| r.to_string())
+            .collect();
+        StatusInfo {
+            synced: self.synced,
+            rooms: joined,
+            held: self.store.held().map(|h| h.len() as u64).unwrap_or(0),
+        }
+    }
+}
+
+impl Holder {
+    /// The granted rooms, from the list only the root service writes.
+    pub fn granted(&self) -> Vec<OwnedRoomId> {
+        let text = std::fs::read_to_string(&self.cfg.rooms_file).unwrap_or_default();
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .filter_map(|l| RoomId::parse(l).ok())
+            .collect()
+    }
+
+    /// Joins granted rooms the owner has invited the agent to, and no other
+    ///.
+    pub async fn join_granted(&self) {
+        let granted = self.granted();
+        for room in self.client.invited_rooms() {
+            if !granted.iter().any(|g| g == room.room_id()) {
+                continue;
+            }
+            match room.invite_details().await {
+                Ok(invite) if invite.inviter_id == self.owner => {
+                    if let Err(e) = room.join().await {
+                        log(format!("joining {}: {e}", room.room_id()));
+                    }
+                }
+                Ok(invite) => log(format!(
+                    "not joining {}: invited by {}, not the owner",
+                    room.room_id(),
+                    invite.inviter_id
+                )),
+                Err(e) => log(format!("reading the invitation to {}: {e}", room.room_id())),
+            }
+        }
+    }
+
+    /// Delivers everything after the room's mark, page by page, moving the
+    /// mark only after each event is handled.
+    pub async fn catch_up<W: AsyncWrite + Unpin>(
+        &mut self,
+        room_id: &RoomId,
+        session: &mut Session<W>,
+    ) -> Result<()> {
+        let Some(room) = self.client.get_room(room_id) else {
+            return Ok(());
+        };
+        if room.state() != RoomState::Joined {
+            return Ok(());
+        }
+        // The room's baseline is taken at first sight; changes are found
+        // when a message is delivered or sent.
+        if self.store.get(&format!("baseline {room_id}"))?.is_none() {
+            self.room_changed(&room).await?;
+        }
+        loop {
+            let mark = match self.store.mark(room_id.as_str())? {
+                Some(m) => m,
+                None => {
+                    let mark = self.first_mark(room_id).await?;
+                    self.store.set_mark(room_id.as_str(), &mark)?;
+                    continue;
+                }
+            };
+            let mut req = get_message_events::v3::Request::forward(room_id.to_owned());
+            req.from = Some(mark.token.clone());
+            req.limit = UInt::from(self.cfg.page);
+            let resp = self.client.send(req).await?;
+            let ids: Vec<Option<OwnedEventId>> = resp
+                .chunk
+                .iter()
+                .map(|r| r.get_field("event_id").ok().flatten())
+                .collect();
+            let mut skipping = match &mark.last {
+                Some(last) => ids.iter().flatten().any(|i| i.as_str() == last),
+                None => false,
+            };
+            let n = resp.chunk.len();
+            for (raw, id) in resp.chunk.into_iter().zip(ids) {
+                let Some(id) = id else { continue };
+                if skipping {
+                    if Some(id.as_str()) == mark.last.as_deref() {
+                        skipping = false;
+                    }
+                    continue;
+                }
+                let outcome = match self.examine(&room, &raw, &id).await? {
+                    Verdict::Deliver {
+                        device,
+                        content,
+                        ts,
+                    } => {
+                        self.deliver(&room, &raw, &id, device, content, ts, session)
+                            .await?;
+                        "delivered"
+                    }
+                    Verdict::Hold(reason) => {
+                        log(format!("holding {id}: {reason}"));
+                        self.store
+                            .hold(room_id.as_str(), id.as_str(), &reason, now())?;
+                        "held"
+                    }
+                    Verdict::Refuse(reason) => {
+                        self.refuse(room_id, &id, &reason, session).await?;
+                        "refused"
+                    }
+                    Verdict::Skip(reason) => {
+                        log(format!("skipped {id}: {reason}"));
+                        "skipped"
+                    }
+                };
+                // The self-check's record (audit.rs): what became of each
+                // message from the owner, as delivery saw it, and the last
+                // event examined. An event that reached delivery as some
+                // other type is not recorded, so the check finds it missing.
+                let kind = raw.get_field::<String>("type").ok().flatten();
+                if raw.get_field::<String>("sender").ok().flatten().as_deref()
+                    == Some(self.owner.as_str())
+                    && matches!(kind.as_deref(), Some("m.room.message" | "m.room.encrypted"))
+                {
+                    self.store
+                        .set_examined(room_id.as_str(), id.as_str(), outcome, now())?;
+                }
+                self.store.set(&format!("last {room_id}"), id.as_str())?;
+                self.store.set_mark(
+                    room_id.as_str(),
+                    &Mark {
+                        token: mark.token.clone(),
+                        last: Some(id.to_string()),
+                    },
+                )?;
+            }
+            match resp.end {
+                Some(end) if n > 0 => self.store.set_mark(
+                    room_id.as_str(),
+                    &Mark {
+                        token: end,
+                        last: None,
+                    },
+                )?,
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// Where delivery starts in a newly granted room: just after the agent's
+    /// own join, so that nothing sent after the join is missed even if the
+    /// key holder stops before it first records a mark. Paging back uses the
+    /// same page size as paging forward, so the join is in the first forward
+    /// page from the token returned.
+    async fn first_mark(&self, room_id: &RoomId) -> Result<Mark> {
+        let mut from: Option<String> = None;
+        let mut now: Option<String> = None;
+        for _ in 0..100 {
+            let mut req = get_message_events::v3::Request::backward(room_id.to_owned());
+            req.from = from.clone();
+            req.limit = UInt::from(self.cfg.page);
+            let resp = self.client.send(req).await?;
+            now.get_or_insert_with(|| resp.start.clone());
+            for raw in &resp.chunk {
+                let field = |name: &str| raw.get_field::<Value>(name).ok().flatten();
+                let joined = field("type").as_ref().and_then(Value::as_str)
+                    == Some("m.room.member")
+                    && field("state_key").as_ref().and_then(Value::as_str)
+                        == Some(self.me.as_str())
+                    && field("content").is_some_and(|c| c["membership"] == "join");
+                if joined
+                    && let (Some(end), Some(id)) = (&resp.end, raw.get_field::<String>("event_id")?)
+                {
+                    return Ok(Mark {
+                        token: end.clone(),
+                        last: Some(id),
+                    });
+                }
+            }
+            match resp.end {
+                Some(end) if !resp.chunk.is_empty() => from = Some(end),
+                _ => break,
+            }
+        }
+        log(format!("no join found in {room_id}; delivering from now"));
+        Ok(Mark {
+            token: now.unwrap_or_default(),
+            last: None,
+        })
+    }
+
+    /// Decides what to do with one event from the room's history. Reasons
+    /// are logged; message text never is.
+    async fn examine(
+        &self,
+        room: &Room,
+        raw: &Raw<AnyTimelineEvent>,
+        id: &OwnedEventId,
+    ) -> Result<Verdict> {
+        let sender: Option<OwnedUserId> = raw.get_field("sender")?;
+        let kind: Option<String> = raw.get_field("type")?;
+        let is_message = matches!(kind.as_deref(), Some("m.room.message" | "m.room.encrypted"));
+        if sender.as_ref() == Some(&self.me) {
+            return Ok(if is_message {
+                Verdict::Skip("the agent's own message".into())
+            } else {
+                Verdict::Skip(String::new())
+            });
+        }
+        if sender.as_ref() != Some(&self.owner) {
+            return Ok(if is_message {
+                Verdict::Skip(format!(
+                    "from {}, not the owner",
+                    sender.map(|s| s.to_string()).unwrap_or_default()
+                ))
+            } else {
+                Verdict::Skip(String::new())
+            });
+        }
+        match kind.as_deref() {
+            Some("m.room.encrypted") => {}
+            Some("m.room.message") => {
+                // Element sends its request to verify unencrypted; it carries
+                // no instruction, and the verify command handles it.
+                let msgtype: Option<String> = raw
+                    .get_field::<Value>("content")?
+                    .and_then(|c| c["msgtype"].as_str().map(str::to_string));
+                if msgtype.as_deref() == Some("m.key.verification.request") {
+                    return Ok(Verdict::Skip(
+                        "a verification request, handled by the verify command".into(),
+                    ));
+                }
+                return Ok(Verdict::Refuse("the message was not encrypted".into()));
+            }
+            _ => return Ok(Verdict::Skip(String::new())),
+        }
+        let ev: TimelineEvent = room.decrypt_event(raw.cast_ref_unchecked(), None).await?;
+        let verdict = self.judge(&ev, id).await;
+        if matches!(verdict, Verdict::Deliver { .. })
+            && let Some(changes) = self.room_changed(room).await?
+        {
+            return Ok(Verdict::Hold(format!(
+                "the room has changed ({changes}); the owner must accept the change at the terminal"
+            )));
+        }
+        Ok(verdict)
+    }
+
+    /// Compares a room with its baseline (watch.rs). The first sight of a
+    /// room sets its baseline; a change the owner accepted replaces it.
+    /// Returns how the room changed, if it did and the change is not
+    /// accepted.
+    pub async fn room_changed(&self, room: &Room) -> Result<Option<String>> {
+        let snap = watch::snapshot(&self.client, room.room_id(), &self.me).await?;
+        let text = serde_json::to_string(&snap)?;
+        let key = format!("baseline {}", room.room_id());
+        let Some(base) = self.store.get(&key)? else {
+            self.store.set(&key, &text)?;
+            return Ok(None);
+        };
+        if base == text {
+            self.set_suspended(room.room_id(), None)?;
+            return Ok(None);
+        }
+        // A baseline written before the creators were recorded is replaced
+        // once, quietly; it was taken from the same room.
+        let old: Value = serde_json::from_str(&base)?;
+        if old.get("creators").is_none() {
+            self.store.set(&key, &text)?;
+            log(format!(
+                "brought the baseline of {} up to date",
+                room.room_id()
+            ));
+            return Ok(None);
+        }
+        let digest = watch::digest(&text);
+        if watch::accepted(&self.cfg.accepted_file, room.room_id().as_str()).contains(&digest) {
+            self.store.set(&key, &text)?;
+            log(format!(
+                "the owner accepted the change to {}",
+                room.room_id()
+            ));
+            self.set_suspended(room.room_id(), None)?;
+            return Ok(None);
+        }
+        let changes = watch::describe(&serde_json::from_str(&base)?, &snap);
+        self.set_suspended(room.room_id(), Some((&changes, &digest)))?;
+        Ok(Some(changes))
+    }
+
+    /// Records, in a file the root service reads, the rooms the key holder
+    /// has stopped acting on, with how each changed and the digest the
+    /// owner may accept.
+    fn set_suspended(&self, room: &RoomId, entry: Option<(&str, &str)>) -> Result<()> {
+        let path = self.cfg.state_dir.join("suspended.json");
+        let mut all: serde_json::Map<String, Value> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let new = entry.map(|(c, d)| json!({"changes": c, "digest": d}));
+        if all.get(room.as_str()) == new.as_ref() {
+            return Ok(());
+        }
+        match new {
+            Some(v) => {
+                log(format!(
+                    "stopped acting on {room}: {}",
+                    v["changes"].as_str().unwrap_or_default()
+                ));
+                all.insert(room.to_string(), v);
+            }
+            None => {
+                all.remove(room.as_str());
+            }
+        }
+        let tmp = path.with_extension("new");
+        std::fs::write(&tmp, serde_json::to_string_pretty(&all)?)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    async fn judge(&self, ev: &TimelineEvent, _id: &OwnedEventId) -> Verdict {
+        let info = match &ev.kind {
+            TimelineEventKind::UnableToDecrypt { utd_info, .. } => {
+                return Verdict::Hold(format!("cannot decrypt yet: {:?}", utd_info.reason));
+            }
+            TimelineEventKind::PlainText { .. } => {
+                return Verdict::Refuse("the message was not encrypted".into());
+            }
+            TimelineEventKind::Decrypted(d) => d.encryption_info.clone(),
+        };
+        if info.sender != self.owner {
+            return Verdict::Refuse("the decrypted sender is not the owner".into());
+        }
+        let raw = ev.raw();
+        let kind = raw.get_field::<String>("type").ok().flatten();
+        if kind.as_deref() != Some("m.room.message") {
+            return Verdict::Skip(format!(
+                "an event of type {}, which is not handled",
+                kind.unwrap_or_default()
+            ));
+        }
+        let msgtype = raw
+            .get_field::<Value>("content")
+            .ok()
+            .flatten()
+            .and_then(|c| c["msgtype"].as_str().map(str::to_string));
+        if msgtype.as_deref() == Some("m.key.verification.request") {
+            return Verdict::Skip("a verification request, handled by the verify command".into());
+        }
+        let deliver = || Verdict::Deliver {
+            device: info
+                .sender_device
+                .as_ref()
+                .map(|d| d.to_string())
+                .unwrap_or_default(),
+            content: raw
+                .get_field("content")
+                .ok()
+                .flatten()
+                .unwrap_or(Value::Null),
+            ts: raw
+                .get_field("origin_server_ts")
+                .ok()
+                .flatten()
+                .unwrap_or(0),
+        };
+        // The library fixes how far it trusts a sender when the room key
+        // arrives, and never lowers it: after the owner resets their
+        // identity, a device trusted before keeps its old room keys. So trust
+        // is checked again with what is known now.
+        let changed = "the owner's identity has changed since this device was trusted; \
+                       the owner must compare emoji with the agent again";
+        match &info.verification_state {
+            VerificationState::Verified if self.trusted_now(&info).await => deliver(),
+            VerificationState::Verified => Verdict::Hold(changed.into()),
+            VerificationState::Unverified(level) => match level {
+                VerificationLevel::UnsignedDevice => {
+                    Verdict::Hold("the owner's device is not cross-signed yet".into())
+                }
+                // A room key that came from key backup, or was forwarded,
+                // cannot show who sent the message: anyone holding the
+                // backup's public key can add keys to it. Such a message is
+                // never obeyed. One sent before a
+                // recovery is refused; a later one waits, because the owner's
+                // device sends the key itself once it notices the new device.
+                VerificationLevel::None(DeviceLinkProblem::InsecureSource) => {
+                    let ts: i64 = raw
+                        .get_field("origin_server_ts")
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0);
+                    if ts < self.recovered_at_ms {
+                        Verdict::Refuse(
+                            "its room key came from key backup, which cannot show who sent \
+                             it; the owner can send it again"
+                                .into(),
+                        )
+                    } else {
+                        Verdict::Hold(
+                            "its room key has come only from key backup so far; waiting for \
+                             the owner's device to send it"
+                                .into(),
+                        )
+                    }
+                }
+                VerificationLevel::None(problem) => {
+                    Verdict::Hold(format!("the sending device is not known yet: {problem:?}"))
+                }
+                // The library records how far it trusts a sender when the
+                // room key arrives, and never raises this level later; so a
+                // key received before the owner was verified would hold the
+                // owner's messages for ever. Check again with what is known
+                // now.
+                VerificationLevel::UnverifiedIdentity if self.trusted_now(&info).await => deliver(),
+                VerificationLevel::UnverifiedIdentity => {
+                    Verdict::Hold("the owner's identity is not verified".into())
+                }
+                VerificationLevel::VerificationViolation if self.trusted_now(&info).await => {
+                    deliver()
+                }
+                VerificationLevel::VerificationViolation => Verdict::Hold(changed.into()),
+                VerificationLevel::MismatchedSender => {
+                    Verdict::Refuse("the sender does not match".into())
+                }
+            },
+        }
+    }
+
+    /// Whether the device that sent a message is now cross-signed by the
+    /// owner, whose identity the agent has verified, and holds the key that
+    /// encrypted the message.
+    async fn trusted_now(&self, info: &EncryptionInfo) -> bool {
+        let Some(device_id) = &info.sender_device else {
+            return false;
+        };
+        let AlgorithmInfo::MegolmV1AesSha2 { curve25519_key, .. } = &info.algorithm_info else {
+            return false;
+        };
+        let Ok(Some(device)) = self
+            .client
+            .encryption()
+            .get_device(&self.owner, device_id)
+            .await
+        else {
+            return false;
+        };
+        device.is_verified_with_cross_signing()
+            && device.curve25519_key().map(|k| k.to_base64()).as_deref()
+                == Some(curve25519_key.as_str())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver<W: AsyncWrite + Unpin>(
+        &mut self,
+        room: &Room,
+        raw: &Raw<AnyTimelineEvent>,
+        id: &OwnedEventId,
+        device: String,
+        content: Value,
+        ts: i64,
+        session: &mut Session<W>,
+    ) -> Result<()> {
+        // The replay table: a room message is identified by its
+        // encryption session and its index in that session, which a hostile
+        // server cannot change without breaking decryption.
+        let enc: Value = raw.get_field("content")?.unwrap_or(Value::Null);
+        let megolm = enc["session_id"].as_str().unwrap_or_default().to_string();
+        let index = enc["ciphertext"]
+            .as_str()
+            .and_then(|c| vodozemac::megolm::MegolmMessage::from_base64(c).ok())
+            .map(|m| m.message_index());
+        let Some(index) = index.filter(|_| !megolm.is_empty()) else {
+            return self
+                .refuse(
+                    room.room_id(),
+                    id,
+                    "the message has no readable session",
+                    session,
+                )
+                .await;
+        };
+        if let Replay::Replayed { first_event } =
+            self.store.check_replay(&megolm, index, id.as_str())?
+        {
+            return self
+                .refuse(
+                    room.room_id(),
+                    id,
+                    &format!("replay of {first_event}"),
+                    session,
+                )
+                .await;
+        }
+        let msg = Message {
+            room: room.room_id().to_string(),
+            event_id: id.to_string(),
+            sender: self.owner.to_string(),
+            device,
+            trust: "verified".into(),
+            ts,
+            content,
+        };
+        session.deliver(self, msg).await?;
+        Ok(())
+    }
+
+    async fn refuse<W: AsyncWrite + Unpin>(
+        &mut self,
+        room: &RoomId,
+        id: &OwnedEventId,
+        reason: &str,
+        session: &mut Session<W>,
+    ) -> Result<()> {
+        log(format!("refused {id} in {room}: {reason}"));
+        session
+            .notify(&FromKeyholder::Refused {
+                room: room.to_string(),
+                event_id: id.to_string(),
+                reason: reason.to_string(),
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Sends a reply. The request id becomes the transaction id, so a retried
+    /// send posts once; a request older than the homeserver keeps
+    /// transaction ids is never resent.
+    async fn try_send(&mut self, r: &SendRequest) -> Result<String, (String, bool)> {
+        let fail = |reason: &str, retry: bool| Err((reason.to_string(), retry));
+        if r.request.is_empty() || r.request.len() > 200 {
+            return fail("the request id must be 1 to 200 characters", false);
+        }
+        let Ok(room_id) = RoomId::parse(&r.room) else {
+            return fail("not a room id", false);
+        };
+        if !self.granted().contains(&room_id) {
+            return fail("the room is not granted", false);
+        }
+        let (first_tried, done) = self
+            .store
+            .send_record(&r.request, &r.room, now())
+            .map_err(|e| (format!("the key holder's records: {e}"), true))?;
+        if let Some(event_id) = done {
+            return Ok(event_id);
+        }
+        if let Some(room) = self.client.get_room(&room_id)
+            && let Ok(Some(changes)) = self.room_changed(&room).await
+        {
+            return fail(
+                &format!(
+                    "the room has changed ({changes}); the owner must accept the change at the terminal"
+                ),
+                false,
+            );
+        }
+        if !resend_allowed(first_tried, now(), self.cfg.send_window) {
+            return fail("too old to resend safely", false);
+        }
+        let Some(room) = self.client.get_room(&room_id) else {
+            return fail("the agent is not in the room", false);
+        };
+        let mut content = match &r.html {
+            Some(html) => RoomMessageEventContent::text_html(&r.body, html),
+            None => RoomMessageEventContent::text_plain(&r.body),
+        };
+        if let Some(original) = &r.replaces {
+            let Ok(original) = OwnedEventId::try_from(original.as_str()) else {
+                return fail("replaces is not an event id", false);
+            };
+            content = content.make_replacement(ReplacementMetadata::new(original, None));
+        }
+        let txn = OwnedTransactionId::from(r.request.as_str());
+        match room.send(content).with_transaction_id(txn).await {
+            Ok(resp) => {
+                let event_id = resp.response.event_id.to_string();
+                self.store
+                    .send_done(&r.request, &event_id)
+                    .map_err(|e| (format!("the key holder's records: {e}"), true))?;
+                Ok(event_id)
+            }
+            Err(e) => fail(&format!("the homeserver did not take it: {e}"), true),
+        }
+    }
+
+    /// Tries again every message held back, and reports those held too long.
+    pub async fn retry_held<W: AsyncWrite + Unpin>(
+        &mut self,
+        session: &mut Session<W>,
+    ) -> Result<()> {
+        for h in self.store.held()? {
+            self.retry_one(h, session).await?;
+        }
+        Ok(())
+    }
+
+    async fn retry_one<W: AsyncWrite + Unpin>(
+        &mut self,
+        h: Held,
+        session: &mut Session<W>,
+    ) -> Result<()> {
+        let (Ok(room_id), Ok(id)) = (
+            RoomId::parse(&h.room),
+            OwnedEventId::try_from(h.event_id.as_str()),
+        ) else {
+            return self.store.release(&h.event_id);
+        };
+        let Some(room) = self.client.get_room(&room_id) else {
+            return Ok(());
+        };
+        let raw = match self
+            .client
+            .send(get_room_event::v3::Request::new(
+                room_id.clone(),
+                id.clone(),
+            ))
+            .await
+        {
+            Ok(resp) => resp.event,
+            Err(e) => {
+                log(format!("fetching held {id}: {e}"));
+                return Ok(());
+            }
+        };
+        match self.examine(&room, &raw, &id).await? {
+            Verdict::Deliver {
+                device,
+                content,
+                ts,
+            } => {
+                self.deliver(&room, &raw, &id, device, content, ts, session)
+                    .await?;
+                self.store
+                    .set_examined(&h.room, &h.event_id, "delivered", now())?;
+                self.store.release(&h.event_id)
+            }
+            Verdict::Refuse(reason) => {
+                self.refuse(&room_id, &id, &reason, session).await?;
+                self.store
+                    .set_examined(&h.room, &h.event_id, "refused", now())?;
+                self.store.release(&h.event_id)
+            }
+            Verdict::Skip(reason) => {
+                log(format!("skipped {id}: {reason}"));
+                self.store
+                    .set_examined(&h.room, &h.event_id, "skipped", now())?;
+                self.store.release(&h.event_id)
+            }
+            Verdict::Hold(reason) => {
+                let age = now() - h.first_seen;
+                if age > self.cfg.give_up {
+                    log(format!("lost {id}: {reason}"));
+                    self.store
+                        .set_examined(&h.room, &h.event_id, "lost", now())?;
+                    session
+                        .notify(&FromKeyholder::Lost {
+                            room: room_id.to_string(),
+                            event_id: id.to_string(),
+                            reason,
+                        })
+                        .await?;
+                    return self.store.release(&h.event_id);
+                }
+                if reason != h.reason {
+                    log(format!("{id} still held: {reason}"));
+                }
+                self.store
+                    .hold(&h.room, &h.event_id, &reason, h.first_seen)?;
+                if age >= self.cfg.hold_alert && !h.told {
+                    session
+                        .notify(&FromKeyholder::Held {
+                            room: room_id.to_string(),
+                            event_id: id.to_string(),
+                            reason,
+                        })
+                        .await?;
+                    self.store.set_told(&h.event_id)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Whether a send first tried at `first_tried` may be sent now: the
+/// homeserver keeps transaction ids for a limited time, so an older request
+/// might post twice.
+pub(crate) fn resend_allowed(first_tried: i64, now: i64, window: i64) -> bool {
+    now - first_tried <= window
+}
+
+/// Whether an error means the bridge's connection has gone.
+pub(crate) fn is_closed(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Closed>().is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resend_allowed;
+
+    #[test]
+    fn sends_older_than_the_window_are_not_resent() {
+        assert!(resend_allowed(1000, 1000, 86_400));
+        assert!(resend_allowed(1000, 1000 + 86_400, 86_400));
+        assert!(!resend_allowed(1000, 1001 + 86_400, 86_400));
+    }
+}

@@ -1,0 +1,284 @@
+// Package khproto is the bridge's end of the protocol between the bridge and
+// the key holder, version 1 (docs/protocol.md, protocol/schema.json). The
+// key holder's end is matrix/keyholder/src/protocol.rs; both are tested
+// against the conversations in protocol/examples.
+package khproto
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"reflect"
+	"strings"
+	"sync"
+)
+
+// Version is the protocol version this package speaks.
+const Version = 1
+
+// MaxLine is the longest line either side accepts, without its newline.
+const MaxLine = 1 << 20
+
+// Messages from the bridge.
+type (
+	Hello struct {
+		Type     string `json:"type"`
+		Versions []int  `json:"versions"`
+	}
+	Ack struct {
+		Type    string `json:"type"`
+		EventID string `json:"event_id"`
+	}
+	Send struct {
+		Type     string `json:"type"`
+		Request  string `json:"request"`
+		Room     string `json:"room"`
+		Body     string `json:"body"`
+		HTML     string `json:"html,omitempty"`
+		Replaces string `json:"replaces,omitempty"`
+	}
+	GetStatus struct {
+		Type    string `json:"type"`
+		Request string `json:"request"`
+	}
+)
+
+// Messages from the key holder.
+type (
+	Welcome struct {
+		Type     string `json:"type"`
+		Version  int    `json:"version"`
+		UserID   string `json:"user_id"`
+		DeviceID string `json:"device_id"`
+		Owner    string `json:"owner"`
+	}
+	Message struct {
+		Type    string          `json:"type"`
+		Room    string          `json:"room"`
+		EventID string          `json:"event_id"`
+		Sender  string          `json:"sender"`
+		Device  string          `json:"device"`
+		Trust   string          `json:"trust"`
+		TS      int64           `json:"ts"`
+		Content json.RawMessage `json:"content"`
+	}
+	Held struct {
+		Type    string `json:"type"`
+		Room    string `json:"room"`
+		EventID string `json:"event_id"`
+		Reason  string `json:"reason"`
+	}
+	Lost struct {
+		Type    string `json:"type"`
+		Room    string `json:"room"`
+		EventID string `json:"event_id"`
+		Reason  string `json:"reason"`
+	}
+	Refused struct {
+		Type    string `json:"type"`
+		Room    string `json:"room"`
+		EventID string `json:"event_id"`
+		Reason  string `json:"reason"`
+	}
+	Sent struct {
+		Type    string `json:"type"`
+		Request string `json:"request"`
+		EventID string `json:"event_id"`
+	}
+	SendFailed struct {
+		Type    string `json:"type"`
+		Request string `json:"request"`
+		Reason  string `json:"reason"`
+		Retry   bool   `json:"retry"`
+	}
+	Status struct {
+		Type    string   `json:"type"`
+		Request string   `json:"request"`
+		Synced  bool     `json:"synced"`
+		Rooms   []string `json:"rooms"`
+		Held    int      `json:"held"`
+	}
+	Error struct {
+		Type    string `json:"type"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Request string `json:"request,omitempty"`
+	}
+)
+
+func (e *Error) Error() string { return "key holder: " + e.Code + ": " + e.Message }
+
+// Error codes.
+const (
+	CodeUnsupportedVersion = "unsupported_version"
+	CodeHelloFirst         = "hello_first"
+	CodeBusy               = "busy"
+	CodeLineTooLong        = "line_too_long"
+	CodeBadJSON            = "bad_json"
+	CodeBadMessage         = "bad_message"
+	CodeUnknownType        = "unknown_type"
+)
+
+// Types maps each message type to its Go type.
+var Types = map[string]reflect.Type{
+	"hello": reflect.TypeFor[Hello](), "ack": reflect.TypeFor[Ack](),
+	"send": reflect.TypeFor[Send](), "get_status": reflect.TypeFor[GetStatus](),
+	"welcome": reflect.TypeFor[Welcome](), "message": reflect.TypeFor[Message](),
+	"held": reflect.TypeFor[Held](), "lost": reflect.TypeFor[Lost](),
+	"refused": reflect.TypeFor[Refused](), "sent": reflect.TypeFor[Sent](),
+	"send_failed": reflect.TypeFor[SendFailed](), "status": reflect.TypeFor[Status](),
+	"error": reflect.TypeFor[Error](),
+}
+
+// Fields lists a message type's fields, required and optional, from its
+// json tags: a field marked omitempty is optional.
+func Fields(t reflect.Type) (required, optional []string) {
+	for i := range t.NumField() {
+		name, opts, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		if opts == "omitempty" {
+			optional = append(optional, name)
+		} else {
+			required = append(required, name)
+		}
+	}
+	return
+}
+
+var (
+	ErrLineTooLong = errors.New("khproto: line longer than 1 MiB")
+	// ErrUnknownType and ErrBadMessage wrap the problem with a message.
+	ErrUnknownType = errors.New("khproto: unknown message type")
+	ErrBadMessage  = errors.New("khproto: bad message")
+)
+
+// Decode parses one line into a pointer to its message type, checking that
+// every required field is present. Fields it does not know are ignored.
+func Decode(line []byte) (any, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(line, &raw); err != nil {
+		return nil, fmt.Errorf("%w: not a JSON object", ErrBadMessage)
+	}
+	var kind string
+	if err := json.Unmarshal(raw["type"], &kind); err != nil || kind == "" {
+		return nil, fmt.Errorf("%w: no type", ErrBadMessage)
+	}
+	t, ok := Types[kind]
+	if !ok {
+		return nil, fmt.Errorf("%w %s", ErrUnknownType, kind)
+	}
+	required, _ := Fields(t)
+	for _, f := range required {
+		if _, ok := raw[f]; !ok {
+			return nil, fmt.Errorf("%w: %s needs %s", ErrBadMessage, kind, f)
+		}
+	}
+	v := reflect.New(t)
+	if err := json.Unmarshal(line, v.Interface()); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBadMessage, err)
+	}
+	return v.Interface(), nil
+}
+
+// Conn reads and writes protocol lines.
+type Conn struct {
+	r  *bufio.Reader
+	w  io.Writer
+	mu sync.Mutex
+}
+
+// NewConn wraps a connection.
+func NewConn(rw io.ReadWriter) *Conn {
+	return &Conn{r: bufio.NewReaderSize(rw, 64*1024), w: rw}
+}
+
+// ReadLine returns the next line without its newline.
+func (c *Conn) ReadLine() ([]byte, error) {
+	var line []byte
+	for {
+		chunk, err := c.r.ReadSlice('\n')
+		line = append(line, chunk...)
+		if len(line) > MaxLine+1 {
+			return nil, ErrLineTooLong
+		}
+		switch {
+		case err == nil:
+			return bytes.TrimSuffix(line, []byte("\n")), nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		case err == io.EOF && len(line) > 0:
+			return nil, io.ErrUnexpectedEOF
+		default:
+			return nil, err
+		}
+	}
+}
+
+// Read returns the next message, decoded.
+func (c *Conn) Read() (any, error) {
+	line, err := c.ReadLine()
+	if err != nil {
+		return nil, err
+	}
+	return Decode(line)
+}
+
+// Write sends one message, filling in its type.
+func (c *Conn) Write(msg any) error {
+	b, err := json.Marshal(withType(msg))
+	if err != nil {
+		return err
+	}
+	return c.WriteRaw(b)
+}
+
+// WriteRaw sends one line as given.
+func (c *Conn) WriteRaw(line []byte) error {
+	if len(line) > MaxLine {
+		return ErrLineTooLong
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, err := c.w.Write(append(line[:len(line):len(line)], '\n'))
+	return err
+}
+
+// withType sets a message's Type field from its Go type.
+func withType(msg any) any {
+	v := reflect.ValueOf(msg)
+	if v.Kind() != reflect.Pointer {
+		p := reflect.New(v.Type())
+		p.Elem().Set(v)
+		v = p
+	}
+	for name, t := range Types {
+		if v.Elem().Type() == t {
+			v.Elem().FieldByName("Type").SetString(name)
+		}
+	}
+	return v.Interface()
+}
+
+// Handshake sends hello and returns the key holder's welcome, or its error.
+func Handshake(c *Conn) (*Welcome, error) {
+	if err := c.Write(Hello{Versions: []int{Version}}); err != nil {
+		return nil, err
+	}
+	msg, err := c.Read()
+	if err != nil {
+		return nil, err
+	}
+	switch m := msg.(type) {
+	case *Welcome:
+		if m.Version != Version {
+			return nil, fmt.Errorf("khproto: key holder chose version %d", m.Version)
+		}
+		return m, nil
+	case *Error:
+		return nil, m
+	default:
+		return nil, fmt.Errorf("khproto: expected welcome, got %T", msg)
+	}
+}

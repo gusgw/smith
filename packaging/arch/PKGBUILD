@@ -1,0 +1,57 @@
+# Builds smith from the commit checked out in the clone this file is in, and
+# installs it under /usr as Arch packages are. In this folder, run
+#
+#   makepkg -si
+#
+# then follow docs/GUIDE.md from section 2. Use makepkg rather than yay -B
+# here: yay resets the clone and merges into it, which loses changes not yet
+# committed. The package needs only Arch's own tools, so the key holder
+# is built for the system's own C library, not statically with Zig as the
+# release package's is (Makefile, KH_NATIVE).
+
+# The clone two folders up, and the commit checked out there. The version is
+# worked out here, not by a pkgver function, which would rewrite this file
+# and leave the clone changed.
+_checkout=$(cd "$startdir/../.." && pwd)
+_commit=$(git -C "$_checkout" rev-parse HEAD)
+
+pkgname=smith
+pkgver=$(git -C "$_checkout" describe --tags --long 2>/dev/null | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g')
+: "${pkgver:=0.0.0.r$(git -C "$_checkout" rev-list --count HEAD).g$(git -C "$_checkout" rev-parse --short=7 HEAD)}"
+pkgrel=1
+pkgdesc='Coding agents in containers, controlled from Element through end-to-end encrypted Matrix'
+arch=('x86_64')
+license=('MIT')
+depends=('glibc' 'libgcc' 'systemd>=254')
+makedepends=('git' 'go' 'cargo' 'cmake')
+install=arch.install
+options=('!lto' '!debug')
+# Changes not yet committed are left out.
+source=("$pkgname::git+file://$_checkout#commit=$_commit")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname"
+  export GOPATH="$srcdir/gopath" GOFLAGS='-mod=readonly -modcacherw'
+  go mod download
+  cd matrix
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+}
+
+build() {
+  cd "$pkgname"
+  export GOPATH="$srcdir/gopath" GOFLAGS='-mod=readonly -modcacherw'
+  make build KH_NATIVE=1 VERSION="$pkgver"
+}
+
+package() {
+  cd "$pkgname"
+  install -d "$pkgdir/usr/lib/$pkgname" "$pkgdir/usr/bin"
+  for p in "$pkgname" "${pkgname}d" "$pkgname-bridge" "$pkgname-matrix" "$pkgname-supervisor" "$pkgname-ssh"; do
+    install -m 0755 "bin/$p" "$pkgdir/usr/lib/$pkgname/$p"
+  done
+  install -m 0755 scripts/uninstall.sh "$pkgdir/usr/lib/$pkgname/uninstall.sh"
+  ln -s "/usr/lib/$pkgname/$pkgname" "$pkgdir/usr/bin/$pkgname"
+  install -Dm 0644 -t "$pkgdir/usr/share/doc/$pkgname" docs/GUIDE.md docs/SECURITY-MODEL.md docs/CONFIGURATION.md README.md
+  install -Dm 0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

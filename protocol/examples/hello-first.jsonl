@@ -1,0 +1,4 @@
+{"note": "Anything before hello is refused, and the connection closed."}
+{"from": "bridge", "line": {"type": "ack", "event_id": "$m1"}}
+{"from": "keyholder", "line": {"type": "error", "code": "hello_first", "message": "send hello first"}}
+{"close": true}

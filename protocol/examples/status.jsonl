@@ -1,0 +1,5 @@
+{"note": "The bridge asks for the key holder's state."}
+{"from": "bridge", "line": {"type": "hello", "versions": [1]}}
+{"from": "keyholder", "line": {"type": "welcome", "version": 1, "user_id": "@agent:example.org", "device_id": "KEYHOLDER1", "owner": "@owner:example.org"}}
+{"from": "bridge", "line": {"type": "get_status", "request": "q1"}}
+{"from": "keyholder", "line": {"type": "status", "request": "q1", "synced": true, "rooms": ["!room:example.org"], "held": 0}}

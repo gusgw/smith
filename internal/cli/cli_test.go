@@ -1,0 +1,688 @@
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/user"
+	"path/filepath"
+	"slices"
+	"smith/internal/doctor"
+	"smith/internal/version"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"smith/internal/box"
+	"smith/internal/config"
+	"smith/internal/name"
+	"smith/internal/rootd"
+)
+
+type fakeEngine struct {
+	mu      sync.Mutex
+	running map[string]bool
+}
+
+func (f *fakeEngine) Start(_ context.Context, s box.Spec) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.running[s.Machine] = true
+	return nil
+}
+func (f *fakeEngine) Stop(_ context.Context, unit string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.running = map[string]bool{}
+	return nil
+}
+func (f *fakeEngine) Running(_ context.Context, m string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.running[m], nil
+}
+func (f *fakeEngine) Bind(context.Context, string, string, string, bool) error { return nil }
+func (f *fakeEngine) Unbind(context.Context, string, string) error             { return nil }
+
+// env runs commands against a root service on a temporary socket.
+func env(t *testing.T, input string) (*Env, *bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "root.sock")
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &rootd.Server{Engine: &fakeEngine{running: map[string]bool{}}, StateDir: t.TempDir(), RunDir: t.TempDir(),
+		GroupID: os.Getgid(), Command: func(rootd.Agent) []string { return []string{"/bin/true"} },
+		InBox:  func(int32) bool { return false },
+		Config: &config.Config{Model: config.Model{Name: "default-model"}},
+		Users:  func(uid uint32) (*user.User, error) { return user.LookupId(strconv.FormatUint(uint64(uid), 10)) }}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go s.Serve(ctx, l)
+	var out, errb bytes.Buffer
+	return &Env{In: bufio.NewReader(strings.NewReader(input)), Out: &out, Err: &errb, Socket: sock,
+		Config: filepath.Join(dir, "missing.toml"), Root: func() bool { return false }}, &out, &errb
+}
+
+func run(e *Env, args ...string) int { return Run(args, e) }
+
+// Every error names what failed and what fixes it.
+func TestErrorsSayWhatToDo(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want []string
+		edit func(*Env)
+	}{
+		{[]string{"start", "alice"}, []string{"root service is not reachable", "setup"},
+			func(e *Env) { e.Socket = "/nonexistent/root.sock" }},
+		{[]string{"setup", "--homeserver", "https://m.example"}, []string{"must run as root", "sudo"}, nil},
+		{[]string{"new"}, []string{"missing the agent's name", "new AGENT --folder"}, nil},
+		{[]string{"new", "alice"}, []string{"missing --folder"}, nil},
+		{[]string{"new", "alice", "--folder", "/tmp"}, []string{"does not exist; run setup", "To fix it: run sudo"}, nil},
+		{[]string{"start"}, []string{"missing the agent's name"}, nil},
+		{[]string{"start", "nobody"}, []string{"there is no agent called nobody"}, nil},
+		{[]string{"grant", "alice", "room"}, []string{"missing AGENT KIND VALUE"}, nil},
+	} {
+		e, _, errb := env(t, "")
+		if c.edit != nil {
+			c.edit(e)
+		}
+		if code := run(e, c.args...); code == 0 {
+			t.Errorf("%v succeeded", c.args)
+			continue
+		}
+		for _, w := range c.want {
+			if !strings.Contains(errb.String(), w) {
+				t.Errorf("%v: %q lacks %q", c.args, errb.String(), w)
+			}
+		}
+	}
+}
+
+func TestStartStopStatusAndGrants(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	e, out, errb := env(t, "")
+	folder := t.TempDir()
+	if _, err := rootd.Call(e.Socket, rootd.Request{Op: "new", Agent: "alice", Folder: folder}); err != nil {
+		t.Fatal(err)
+	}
+	steps := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"status"}, "alice                stopped   " + folder + " (default-model, "},
+		{[]string{"model", "alice"}, "alice uses default-model."},
+		{[]string{"model", "alice", "team-a/devstral"}, "alice will use team-a/devstral from its next start"},
+		{[]string{"status"}, "(team-a/devstral, "},
+		{[]string{"start", "alice"}, "alice started."},
+		{[]string{"status"}, "alice                running"},
+		{[]string{"restart", "alice"}, "alice stopped.\nalice started."},
+		{[]string{"grant", "alice", "room", "!abc:example.org"}, "Done; it applies now."},
+		{[]string{"grant", "alice", "room", "!abc:example.org"}, "already has room=!abc:example.org; nothing changed."},
+		{[]string{"grants", "alice"}, "room=!abc:example.org"},
+		{[]string{"stop", "alice"}, "alice stopped."},
+		{[]string{"stop", "alice"}, "alice was not running."},
+		{[]string{"remove", "alice"}, "alice is removed. Its device could not be signed out"},
+		{[]string{"status"}, "No agents yet."},
+	}
+	for _, s := range steps {
+		out.Reset()
+		errb.Reset()
+		if code := run(e, s.args...); code != 0 {
+			t.Fatalf("%v: %s", s.args, errb.String())
+		}
+		if !strings.Contains(out.String(), s.want) {
+			t.Fatalf("%v: %q lacks %q", s.args, out.String(), s.want)
+		}
+	}
+}
+
+func TestUsage(t *testing.T) {
+	e, out, errb := env(t, "")
+	if run(e) != 2 || !strings.Contains(errb.String(), name.Command()+" new AGENT") {
+		t.Fatalf("no usage: %q", errb.String())
+	}
+	if run(e, "help") != 0 || !strings.Contains(out.String(), "grant AGENT KIND VALUE") {
+		t.Fatalf("help: %q", out.String())
+	}
+}
+
+// The owner's ssh filter follows the agent: started, stopped, enabled and
+// disabled with it, and stopped for good when it is removed; as root, at
+// boot, it is left alone.
+func TestTheSSHFilterFollowsTheAgent(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	e, _, errb := env(t, "")
+	var calls []string
+	e.UserCtl = func(args ...string) ([]byte, error) {
+		calls = append(calls, strings.Join(args, " "))
+		return nil, nil
+	}
+	if _, err := rootd.Call(e.Socket, rootd.Request{Op: "new", Agent: "alice", Folder: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"start", "stop"} {
+		if run(e, op, "alice") != 0 {
+			t.Fatalf("%s: %s", op, errb.String())
+		}
+	}
+	run(e, "remove", "alice")
+	unit := name.SSHFilter() + "@alice.service"
+	want := []string{"daemon-reload", "start " + unit, "stop " + unit, "disable --now " + unit}
+	if !slices.Equal(calls, want) {
+		t.Fatalf("calls %v, want %v", calls, want)
+	}
+	calls = nil
+	e.Root = func() bool { return true }
+	sshFilter(e, "alice", "start")
+	if len(calls) != 0 {
+		t.Fatalf("as root: %v", calls)
+	}
+}
+
+// attach refuses without a terminal, and refuses a socket whose other end
+// is not inside the agent's box, as one planted in the shared folder would
+// be.
+func TestAttachChecksItsTerminalAndItsPeer(t *testing.T) {
+	e, _, errb := env(t, "")
+	if run(e, "attach", "alice") == 0 || !strings.Contains(errb.String(), "attach needs a terminal") {
+		t.Fatalf("without a terminal: %q", errb.String())
+	}
+	dir, _ := os.MkdirTemp("", "att-")
+	defer os.RemoveAll(dir)
+	l, err := net.Listen("unix", filepath.Join(dir, "a.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			defer c.Close()
+			time.Sleep(time.Second)
+		}
+	}()
+	c, err := net.Dial("unix", filepath.Join(dir, "a.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := peerInBox(c.(*net.UnixConn), "alice"); err == nil || !strings.Contains(err.Error(), "is not in alice's box") {
+		t.Fatalf("a peer outside the box: %v", err)
+	}
+}
+
+func TestPowerWarning(t *testing.T) {
+	for _, c := range []struct {
+		level any
+		warn  string
+	}{{float64(0), ""}, {float64(49), ""}, {float64(50), "power level 50"}, {float64(100), "power level 100"}, {"creator", "cannot be lowered"}} {
+		w := powerWarning(c.level)
+		if (c.warn == "") != (w == "") || !strings.Contains(w, c.warn) {
+			t.Errorf("%v: %q", c.level, w)
+		}
+	}
+}
+
+// The status line names what the self-check found wrong, and nothing when
+// all is well.
+func TestSelfCheckText(t *testing.T) {
+	ok := rootd.AgentStatus{Name: "a", SelfCheck: &rootd.SelfCheck{CheckedAtMS: 1}}
+	if got := selfCheckText(ok); got != "" {
+		t.Fatalf("all well: %q", got)
+	}
+	stuck := rootd.AgentStatus{Name: "a", SelfCheck: &rootd.SelfCheck{
+		Stuck: []rootd.SelfCheckFound{{WaitedSecs: 1500}, {WaitedSecs: 600}}, MissingTotal: 1}}
+	if got := selfCheckText(stuck); !strings.Contains(got, "2 message(s) not yet delivered after 25 min") ||
+		!strings.Contains(got, "1 missing message(s) in all") {
+		t.Fatalf("stuck: %q", got)
+	}
+	late := rootd.AgentStatus{Name: "a", SelfCheck: &rootd.SelfCheck{Late: true, Stuck: stuck.SelfCheck.Stuck}}
+	if got := selfCheckText(late); !strings.Contains(got, "self-check has not run since") {
+		t.Fatalf("late: %q", got)
+	}
+}
+
+// The creds command on the host says of each grant whether it is in order, never
+// with a value; with no agent it gives a line for each, as box creds.
+func TestCredsOnTheHost(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SSH_AUTH_SOCK", filepath.Join(home, "no-agent.sock"))
+	t.Setenv("XDG_RUNTIME_DIR", home)
+	e, out, errb := env(t, "")
+	folder, shared := t.TempDir(), t.TempDir()
+	if _, err := rootd.Call(e.Socket, rootd.Request{Op: "new", Agent: "alice", Folder: folder}); err != nil {
+		t.Fatal(err)
+	}
+	tokens := filepath.Join(home, ".config", name.Name, "tokens")
+	os.MkdirAll(tokens, 0o700)
+	os.WriteFile(filepath.Join(tokens, "search"), []byte("SECRET"), 0o600)
+	for _, g := range [][2]string{{"bind", shared + ":ro"}, {"token", "search"}, {"env", "API=token:other"}} {
+		if code := run(e, "grant", "alice", g[0], g[1]); code != 0 {
+			t.Fatalf("grant %v: %s", g, errb.String())
+		}
+	}
+	out.Reset()
+	if code := run(e, "creds", "alice"); code != 0 {
+		t.Fatalf("creds: %s", errb.String())
+	}
+	for _, want := range []string{"alice (stopped): what it may use", "bind=" + shared + ":ro", "read-only",
+		"token=search", "ok", "env=API=token:other", "missing", "only the keys above"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("creds lacks %q:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "SECRET") {
+		t.Fatalf("a value is shown:\n%s", out.String())
+	}
+	out.Reset()
+	if code := run(e, "creds"); code != 0 || !strings.Contains(out.String(), "alice") ||
+		!strings.Contains(out.String(), "env=API=token:other (missing)") {
+		t.Fatalf("creds for all: %d %s %s", code, out.String(), errb.String())
+	}
+}
+
+// Inside the box, the creds command prints the host's view of the box, then what
+// works in the box itself, again without values, as box-creds.
+func TestCredsInTheBox(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SSH_AUTH_SOCK", "")
+	t.Setenv("API", "SECRET")
+	tokens := filepath.Join(home, ".config", name.Name, "tokens")
+	os.MkdirAll(tokens, 0o700)
+	os.WriteFile(filepath.Join(tokens, "search"), []byte("SECRET"), 0o600)
+	view := filepath.Join(t.TempDir(), "creds")
+	os.WriteFile(view, []byte("# Written by the root service at noon.\n"+
+		"alice: what it may use, as the host recorded it\n"+
+		"  token=search                       ok       ~/.config/x/tokens/search, read-only\n"+
+		"grants:\n  token=search\n  env=API=token:search\n  env=GONE=token:search\n"), 0o644)
+	saved := boxView
+	boxView = view
+	t.Cleanup(func() { boxView = saved })
+	e, out, errb := env(t, "")
+	e.Socket = filepath.Join(home, "none.sock") // no root service in a box
+	if code := run(e, "creds"); code != 0 {
+		t.Fatalf("creds in the box: %s", errb.String())
+	}
+	for _, want := range []string{"alice: what it may use, as the host recorded it", "Live checks, in this box:",
+		"ssh agent: no socket", "token file readable", "API is set (value not shown)", "GONE is NOT set"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("creds in the box lacks %q:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "SECRET") || strings.Contains(out.String(), "Written by") || strings.Contains(out.String(), "grants:") {
+		t.Fatalf("shows what it should not:\n%s", out.String())
+	}
+}
+
+// bundleHome makes a home with tokens and bundles, as the owner's.
+func bundleHome(t *testing.T, files map[string]string) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SSH_AUTH_SOCK", filepath.Join(home, "no-agent.sock"))
+	t.Setenv("XDG_RUNTIME_DIR", home)
+	for rel, text := range files {
+		p := filepath.Join(home, ".config", name.Name, rel)
+		os.MkdirAll(filepath.Dir(p), 0o700)
+		if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return home
+}
+
+// A bundle is granted whole or not at all: with a source missing, nothing,
+// and its make= line says how to make it; whole, every line, held in full in
+// creds; revoked, exactly its lines.
+func TestBundlesAreGrantedWholeOrNotAtAll(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	bundleHome(t, map[string]string{
+		"tokens/forge-alice": "SECRET",
+		"bundles/forge":      "# forge: the forge's token\ntoken=forge-%NAME%\nenv=FORGE=token:forge-%NAME%\n",
+		"bundles/cloud":      "token=forge-%NAME%\ntoken=absent\nmake=put the token at ~/.config/x/tokens/absent\n",
+	})
+	e, out, errb := env(t, "")
+	if _, err := rootd.Call(e.Socket, rootd.Request{Op: "new", Agent: "alice", Folder: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	grantsOf := func() string {
+		resp, err := rootd.Call(e.Socket, rootd.Request{Op: "grants", Agent: "alice"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(resp.Grants, " ")
+	}
+	if code := run(e, "grant", "alice", "bundle", "cloud"); code == 0 || !strings.Contains(out.String(), "MISSING token=absent") ||
+		!strings.Contains(errb.String(), "nothing granted") || !strings.Contains(errb.String(), "To fix it: put the token at") {
+		t.Fatalf("a bundle with a missing source: %d %s %s", code, out.String(), errb.String())
+	}
+	if strings.Contains(grantsOf(), "token=") {
+		t.Fatalf("granted part of a bundle: %s", grantsOf())
+	}
+	out.Reset()
+	if code := run(e, "grant", "alice", "bundle", "forge"); code != 0 || !strings.Contains(out.String(), "granted token=forge-alice") {
+		t.Fatalf("a whole bundle: %d %s %s", code, out.String(), errb.String())
+	}
+	out.Reset()
+	if run(e, "creds", "alice"); !strings.Contains(out.String(), "Bundles held in full: forge") {
+		t.Fatalf("creds: %s", out.String())
+	}
+	out.Reset()
+	if run(e, "bundles"); !strings.Contains(out.String(), "forge") || !strings.Contains(out.String(), "the forge's token") {
+		t.Fatalf("bundles: %s", out.String())
+	}
+	out.Reset()
+	if code := run(e, "revoke", "alice", "bundle", "forge"); code != 0 || strings.Contains(grantsOf(), "forge-alice") {
+		t.Fatalf("revoking a bundle: %d %s, left %s", code, out.String(), grantsOf())
+	}
+}
+
+// A profile adds its grants and its bundles' lines; with --replace it also
+// revokes the rest, but never the agent's folder or rooms; an admin line, an
+// unknown kind or a missing source changes nothing.
+func TestProfiles(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	home := bundleHome(t, map[string]string{
+		"tokens/forge-alice": "SECRET",
+		"tokens/old":         "SECRET",
+		"bundles/forge":      "token=forge-%NAME%\n",
+		"profiles/alice":     "# alice's grants\nbundle=forge\nenv=API=token:forge-%NAME%\n",
+	})
+	e, out, errb := env(t, "")
+	folder := t.TempDir()
+	if _, err := rootd.Call(e.Socket, rootd.Request{Op: "new", Agent: "alice", Folder: folder}); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range [][2]string{{"room", "!r:example.org"}, {"token", "old"}} {
+		if code := run(e, "grant", "alice", g[0], g[1]); code != 0 {
+			t.Fatal(errb.String())
+		}
+	}
+	grantsOf := func() string {
+		resp, _ := rootd.Call(e.Socket, rootd.Request{Op: "grants", Agent: "alice"})
+		return strings.Join(resp.Grants, " ")
+	}
+	if code := run(e, "profile", "alice"); code != 0 || !strings.Contains(out.String(), "Profile installed for alice") {
+		t.Fatalf("profile: %d %s %s", code, out.String(), errb.String())
+	}
+	if g := grantsOf(); !strings.Contains(g, "token=forge-alice") || !strings.Contains(g, "env=API=token:forge-alice") || !strings.Contains(g, "token=old") {
+		t.Fatalf("after adding: %s", g)
+	}
+	if code := run(e, "profile", "alice", "--replace"); code != 0 {
+		t.Fatalf("--replace: %s", errb.String())
+	}
+	if g := grantsOf(); strings.Contains(g, "token=old") || !strings.Contains(g, "bind="+folder) || !strings.Contains(g, "room=!r:example.org") {
+		t.Fatalf("after --replace: %s", g)
+	}
+	before := grantsOf()
+	for _, bad := range []struct{ text, want string }{
+		{"admin=true\n", "no privileged mode"},
+		{"wayland=true\n", "unknown kind"},
+		{"token=absent\n", "MISSING"},
+	} {
+		p := filepath.Join(home, "bad.profile")
+		os.WriteFile(p, []byte("token=forge-alice\n"+bad.text), 0o600)
+		out.Reset()
+		errb.Reset()
+		if code := run(e, "profile", "alice", p, "--replace"); code == 0 || !strings.Contains(out.String()+errb.String(), bad.want) {
+			t.Errorf("%q: %d %s %s", bad.text, code, out.String(), errb.String())
+		}
+		if grantsOf() != before {
+			t.Errorf("%q changed the grants: %s", bad.text, grantsOf())
+		}
+	}
+}
+
+// If the root service refuses a line of a bundle, the lines granted before
+// it are taken back, so that a bundle is applied whole or not at all.
+func TestABundleRefusedPartWayIsTakenBack(t *testing.T) {
+	bundleHome(t, map[string]string{
+		"tokens/one": "SECRET", "tokens/two": "SECRET",
+		"bundles/pair": "token=one\ntoken=two\n",
+	})
+	sock := filepath.Join(t.TempDir(), "root.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	var seen []string
+	var mu sync.Mutex
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			var r rootd.Request
+			json.NewDecoder(c).Decode(&r)
+			mu.Lock()
+			seen = append(seen, r.Op+" "+r.Kind+"="+r.Value)
+			mu.Unlock()
+			resp := rootd.Response{OK: true, Changed: true}
+			if r.Op == "grant" && r.Value == "two" {
+				resp = rootd.Response{Error: "refused for the test"}
+			}
+			json.NewEncoder(c).Encode(resp)
+			c.Close()
+		}
+	}()
+	var out, errb bytes.Buffer
+	e := &Env{In: bufio.NewReader(strings.NewReader("")), Out: &out, Err: &errb, Socket: sock, Root: func() bool { return false }}
+	if code := run(e, "grant", "alice", "bundle", "pair"); code == 0 || !strings.Contains(errb.String(), "taken back") {
+		t.Fatalf("%d %s %s", code, out.String(), errb.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"grant token=one", "grant token=two", "revoke token=one"}; !slices.Equal(seen, want) {
+		t.Fatalf("requests %v, want %v", seen, want)
+	}
+}
+
+// With the homeserver's registration secret, new makes the agent's account
+// and shows the password it chose once; an account that exists already
+// is left to the owner's password.
+func TestNewMakesTheAccount(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/_synapse/admin/v1/register":
+			if r.Method == http.MethodGet {
+				w.Write([]byte(`{"nonce":"n"}`))
+				return
+			}
+			var b map[string]any
+			json.NewDecoder(r.Body).Decode(&b)
+			if b["username"] == "taken" {
+				w.WriteHeader(400)
+				w.Write([]byte(`{"errcode":"M_USER_IN_USE"}`))
+				return
+			}
+			fmt.Fprintf(w, `{"user_id":"@%s:example.org","access_token":"t"}`, b["username"])
+		default:
+			w.Write([]byte("{}"))
+		}
+	}))
+	defer srv.Close()
+	secret := filepath.Join(t.TempDir(), "secret")
+	os.WriteFile(secret, []byte("registration_shared_secret: \"s\"\n"), 0o600)
+	e, out, _ := env(t, "")
+	pw, err := makeAccount(e, srv.URL, secret, "@agent.budget:example.org")
+	if err != nil || len(pw) != 32 || !strings.Contains(out.String(), "Made the account @agent.budget:example.org") ||
+		!strings.Contains(out.String(), pw) {
+		t.Fatalf("%q %v\n%s", pw, err, out)
+	}
+	if pw, err := makeAccount(e, srv.URL, secret, "@taken:example.org"); pw != "" || err != nil || !strings.Contains(out.String(), "exists already") {
+		t.Fatalf("an account in use: %q %v", pw, err)
+	}
+	if _, err := makeAccount(e, srv.URL, secret, "@agent:elsewhere.org"); err == nil || !strings.Contains(err.Error(), "not @agent:elsewhere.org") {
+		t.Fatalf("another server's name: %v", err)
+	}
+}
+
+// doctorConfig writes a configuration in order, with OpenCode at a file
+// that exists.
+func doctorConfig(t *testing.T, e *Env) {
+	t.Helper()
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "opencode")
+	os.WriteFile(bin, nil, 0o755)
+	e.Config = filepath.Join(dir, "config.toml")
+	os.WriteFile(e.Config, []byte(`owner = "@owner:example.org"
+homeserver = "https://matrix.example.org"
+[model]
+endpoint = "https://models.example.org/v1"
+name = "team-a/devstral"
+[opencode]
+version = "2.2.6"
+binary = "`+bin+`"
+`), 0o644)
+}
+
+// A sound machine and installation have no problems, and the doctor says
+// so and succeeds.
+func TestDoctorFindsNothingWrongWithASoundInstallation(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	e, out, errb := env(t, "")
+	doctorConfig(t, e)
+	e.Machine = func() []doctor.Finding { return []doctor.Finding{{OK: true, What: "systemd 257"}} }
+	e.Get = func(string) (int, error) { return 200, nil }
+	if _, err := rootd.Call(e.Socket, rootd.Request{Op: "new", Agent: "alice", Folder: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	if code := run(e, "doctor"); code != 0 || !strings.Contains(out.String(), "No problems.") ||
+		!strings.Contains(out.String(), "alice: stopped") {
+		t.Fatalf("%d\n%s%s", code, out, errb)
+	}
+}
+
+// Every problem is named at once, each with what fixes it, and the doctor
+// fails: the machine's, an unreachable homeserver, and an agent's grant
+// whose token is missing.
+func TestDoctorNamesEveryProblem(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	bundleHome(t, nil)
+	e, out, errb := env(t, "")
+	doctorConfig(t, e)
+	e.Machine = func() []doctor.Finding {
+		return []doctor.Finding{{What: "systemd 252 is too old", Fix: "upgrade systemd"}, {Warn: true, What: "no memory controller", Fix: "enable it"}}
+	}
+	e.Get = func(url string) (int, error) {
+		if strings.Contains(url, "matrix") {
+			return 0, errors.New("connection refused")
+		}
+		return 401, nil
+	}
+	if _, err := rootd.Call(e.Socket, rootd.Request{Op: "new", Agent: "alice", Folder: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	run(e, "grant", "alice", "token", "absent")
+	out.Reset()
+	code := run(e, "doctor")
+	for _, want := range []string{"PROBLEM  systemd 252 is too old", "To fix it: upgrade systemd.", "WARNING  no memory controller",
+		"PROBLEM  the homeserver does not answer", "ok       the model endpoint answers", "PROBLEM  alice: token=absent is missing"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("no %q in\n%s", want, out)
+		}
+	}
+	if code == 0 || !strings.Contains(errb.String(), "3 problem(s) and 1 warning(s)") {
+		t.Fatalf("%d: %s", code, errb)
+	}
+}
+
+// Set-up names every problem with the machine and refuses to go on if one
+// stops boxes running; a warning alone does not stop it.
+func TestSetupChecksTheMachine(t *testing.T) {
+	e, _, errb := env(t, "")
+	e.Machine = func() []doctor.Finding {
+		return []doctor.Finding{{What: "systemd-nspawn is not installed", Fix: "install it"}, {Warn: true, What: "no memory controller", Fix: "enable it"}}
+	}
+	if err := checkMachine(e); err == nil || !strings.Contains(errb.String(), "Problem: systemd-nspawn is not installed") ||
+		!strings.Contains(errb.String(), "Warning: no memory controller") {
+		t.Fatalf("%v: %s", err, errb)
+	}
+	e.Machine = func() []doctor.Finding {
+		return []doctor.Finding{{Warn: true, What: "no memory controller", Fix: "enable it"}}
+	}
+	if err := checkMachine(e); err != nil {
+		t.Fatalf("a warning stopped set-up: %v", err)
+	}
+}
+
+// The root service refuses a command of another version, as after an
+// upgrade that did not restart it, saying how to restart it; it answers a
+// request with no version, and tells anyone its own version.
+func TestTheRootServiceRefusesACommandOfAnotherVersion(t *testing.T) {
+	e, _, _ := env(t, "")
+	resp, err := rootd.Call(e.Socket, rootd.Request{Op: "status", Version: "0.0.1"})
+	if err != nil || resp.OK || !strings.Contains(resp.Error, "is version 0.0.1") || !strings.Contains(resp.Error, "systemctl restart") {
+		t.Fatalf("%+v %v", resp, err)
+	}
+	if resp, _ := rootd.Call(e.Socket, rootd.Request{Op: "status"}); !resp.OK {
+		t.Fatalf("a request with no version: %+v", resp)
+	}
+	if resp, _ := rootd.Call(e.Socket, rootd.Request{Op: "version", Version: "0.0.1"}); !resp.OK || resp.Version != version.Version {
+		t.Fatalf("the version: %+v", resp)
+	}
+	conn, err := net.Dial("unix", e.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write([]byte(`{"op":"keyholder","agent":"alice","args":["whoami"],"version":"0.0.1"}` + "\n"))
+	line, _ := bufio.NewReader(conn).ReadString('\n')
+	if !strings.Contains(line, `"exit"`) || !strings.Contains(line, "is version 0.0.1") {
+		t.Fatalf("a key holder command: %s", line)
+	}
+}
+
+// An agent still running older programs after an upgrade is named, with
+// the fix, in status and by the doctor.
+func TestAnAgentRunningOlderProgramsIsNamed(t *testing.T) {
+	a := rootd.AgentStatus{Name: "alice", Running: true, Model: "m",
+		Versions: map[string]string{"key holder": "0.0.1", "bridge": version.Version}}
+	if got := olderParts(a); got != "key holder 0.0.1" {
+		t.Fatalf("older parts %q", got)
+	}
+	e, _, _ := env(t, "")
+	found := false
+	for _, f := range agentFindings(e, a) {
+		if !f.OK && strings.Contains(f.What, "runs key holder 0.0.1") && strings.Contains(f.Fix, "restart alice") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the doctor did not name it: %+v", agentFindings(e, a))
+	}
+	a.Versions["key holder"] = version.Version
+	if olderParts(a) != "" {
+		t.Fatal("same versions named as older")
+	}
+}

@@ -1,0 +1,56 @@
+package bridge
+
+import (
+	"strings"
+
+	"smith/internal/opencode"
+)
+
+// The default permission rules: the agent may
+// read, edit and run commands in its box without asking, since the box is
+// what limits it; it may not read or edit a file called secrets.txt or
+// anything in a folder called private/; and a short list of destructive
+// commands asks the owner first.
+//
+// OpenCode matches each rule as a whole-string pattern in which * matches
+// anything, the last matching rule decides, and any matching deny wins.
+
+// askCommands are shell commands that ask the owner first.
+var askCommands = []string{
+	"git push --force*", "git push -f*", "git push * --force*", "git push * -f *", "git push * -f",
+	"*curl * | *sh*", "*curl *|*sh*", "*wget * | *sh*", "*wget *|*sh*",
+	"rm -rf /", "rm -rf / *", "rm -rf ~", "rm -rf ~/", "rm -rf $HOME*",
+}
+
+// secretPaths are files the agent's file tools may not touch.
+var secretPaths = []string{"secrets.txt", "*/secrets.txt", "private/*", "*/private/*", "private", "*/private"}
+
+// DefaultRules returns the rules every session starts with, the owner's
+// standing permissions (allow grants, each ACTION:PATTERN), and the commands
+// the owner has allowed for now with "run CODE". Neither can open what the
+// rules deny.
+func DefaultRules(standing, allowedCommands []string) []opencode.Rule {
+	rules := []opencode.Rule{{Action: "*", Resource: "*", Effect: "allow"}}
+	for _, c := range askCommands {
+		rules = append(rules, opencode.Rule{Action: "shell", Resource: c, Effect: "ask"})
+	}
+	for _, s := range standing {
+		if action, pattern, ok := strings.Cut(s, ":"); ok && action != "" && pattern != "" {
+			rules = append(rules, opencode.Rule{Action: action, Resource: pattern, Effect: "allow"})
+		}
+	}
+	// OpenCode's patterns cannot escape * or ?, so an allowed command that
+	// contains them also allows a little more than itself.
+	for _, c := range allowedCommands {
+		rules = append(rules, opencode.Rule{Action: "shell", Resource: c, Effect: "allow"})
+	}
+	for _, p := range secretPaths {
+		for _, action := range []string{"read", "edit"} {
+			rules = append(rules, opencode.Rule{Action: action, Resource: p, Effect: "deny"})
+		}
+	}
+	// OpenCode offers outside tools only inside its "execute" tool unless
+	// it is denied; denying it offers matrix_reply directly.
+	rules = append(rules, opencode.Rule{Action: "execute", Resource: "*", Effect: "deny"})
+	return rules
+}

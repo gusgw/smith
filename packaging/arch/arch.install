@@ -1,0 +1,31 @@
+# pacman runs these when the package is installed, upgraded or removed.
+
+# A configuration kept from an earlier installation is used again at once.
+post_install() {
+  if [ -f /etc/smith/smith.toml ]; then
+    post_upgrade
+  else
+    echo "Now run: sudo smith setup"
+    echo "Then follow /usr/share/doc/smith/GUIDE.md from section 2."
+  fi
+}
+
+# Set-up, keeping its answers, writes the services for the new programs and
+# restarts the root service. Running agents keep the old programs until
+# they are restarted, which is left to the owner, so as not to cut off work.
+post_upgrade() {
+  if [ -f /etc/smith/smith.toml ]; then
+    /usr/bin/smith setup --keep || echo "Set-up failed; run: sudo smith setup"
+    echo "Restart each running agent when it suits you: smith stop AGENT, then smith start AGENT."
+  fi
+}
+
+# Every agent is stopped and the services set-up wrote are removed; pacman
+# removes the programs. The agents' records and the configuration are kept.
+pre_remove() {
+  /usr/lib/smith/uninstall.sh smith /usr --keep-programs
+}
+
+post_remove() {
+  echo "The agents' records are kept in /var/lib/smith, and the configuration in /etc/smith."
+}

@@ -1,0 +1,9 @@
+/bin/
+/matrix/target/
+*.test
+/.test/
+*.log
+/dist/
+/packaging/arch/*/
+/packaging/arch/*.pkg.tar.*
+__pycache__/

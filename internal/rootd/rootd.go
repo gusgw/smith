@@ -1,0 +1,984 @@
+// Package rootd is the root service: the only part of the program with root. It
+// starts and stops boxes on request, applies grants, and writes the records
+// an agent must not change: each agent's grant record and room list.
+package rootd
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"math"
+	"net"
+	"os"
+	"os/user"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"smith/internal/box"
+	"smith/internal/config"
+	"smith/internal/engine"
+	"smith/internal/grants"
+	"smith/internal/name"
+	"smith/internal/units"
+	"smith/internal/version"
+)
+
+// Request is one request, one JSON object on one line.
+type Request struct {
+	Op     string `json:"op"`
+	Agent  string `json:"agent,omitempty"`
+	Folder string `json:"folder,omitempty"`
+	Kind   string `json:"kind,omitempty"`
+	Value  string `json:"value,omitempty"`
+	// Owner, Token and Model are new's optional owner, when it is not the
+	// installation's, the agent's own model token's name, and its model.
+	Owner string `json:"owner,omitempty"`
+	Token string `json:"token,omitempty"`
+	Model string `json:"model,omitempty"`
+	// Args is a key holder command, for the op "keyholder".
+	Args []string `json:"args,omitempty"`
+	// Version is the command's version, which must be the root service's.
+	Version string `json:"version,omitempty"`
+}
+
+// Response answers it.
+type Response struct {
+	OK      bool     `json:"ok"`
+	Error   string   `json:"error,omitempty"`
+	Changed bool     `json:"changed,omitempty"`
+	Live    bool     `json:"live,omitempty"`
+	Grants  []string `json:"grants,omitempty"`
+	// Model is the agent's model, for the op "model".
+	Model string `json:"model,omitempty"`
+	// Version is the root service's version, for the op "version".
+	Version string `json:"version,omitempty"`
+	// Changes are the rooms an agent has stopped acting on, because they
+	// changed unexpectedly.
+	Changes []RoomChange `json:"changes,omitempty"`
+	// Warnings are things the owner should know, such as a folder granted
+	// to another agent too, or a granted token file that does not exist.
+	Warnings []string      `json:"warnings,omitempty"`
+	Agents   []AgentStatus `json:"agents,omitempty"`
+}
+
+// AgentStatus is one agent in a status answer.
+type AgentStatus struct {
+	Name      string `json:"name"`
+	Running   bool   `json:"running"`
+	Folder    string `json:"folder"`
+	KeyHolder string `json:"keyholder,omitempty"` // its service's state, such as active or failed
+	Owner     string `json:"owner,omitempty"`     // its owner's Matrix id
+	Model     string `json:"model,omitempty"`     // its model at the endpoint
+	// Versions are the versions its key holder and bridge recorded when
+	// they last started, by part.
+	Versions map[string]string `json:"versions,omitempty"`
+	// Stopped counts the rooms it has stopped acting on until the owner
+	// accepts how they changed.
+	Stopped int    `json:"stopped,omitempty"`
+	Bridge  string `json:"bridge,omitempty"`
+	Enabled bool   `json:"enabled,omitempty"`
+	// SelfCheck is what the key holder's last self-check found; nil if it
+	// has not run.
+	SelfCheck *SelfCheck `json:"self_check,omitempty"`
+}
+
+// SelfCheck is the key holder's last self-check, from audit.json beside its
+// store (matrix/keyholder/src/audit.rs).
+type SelfCheck struct {
+	CheckedAtMS  int64            `json:"checked_at_ms"`
+	EverySecs    int64            `json:"every_secs"`
+	Stuck        []SelfCheckFound `json:"stuck"`
+	Missing      []SelfCheckFound `json:"missing"`
+	MissingTotal int64            `json:"missing_total"`
+	Error        string           `json:"error,omitempty"`
+	// Late is set by the root service: the check has not run for three of
+	// its intervals while the key holder is active, which is a failure.
+	Late bool `json:"late,omitempty"`
+}
+
+// SelfCheckFound is one message the check found stuck or missing.
+type SelfCheckFound struct {
+	Room       string `json:"room"`
+	EventID    string `json:"event_id"`
+	WaitedSecs int64  `json:"waited_secs"`
+}
+
+// Agent is an agent's own record, written when it is made.
+type Agent struct {
+	Name   string `json:"name"`
+	User   string `json:"user"`
+	Folder string `json:"folder"`
+	// Port is the agent's OpenCode server's port on 127.0.0.1.
+	Port int `json:"port"`
+	// ModelToken names the agent's own model token under the configuration
+	// folder's tokens; empty means the installation's default.
+	ModelToken string `json:"model_token,omitempty"`
+	// Model is the agent's own model at the endpoint; empty means the
+	// installation's default. Through a gateway that names models by
+	// project, it decides which project pays.
+	Model string `json:"model,omitempty"`
+	// Account is the agent's Matrix id, as the homeserver reported it at
+	// login.
+	Account string `json:"account,omitempty"`
+	// Owner is the agent's owner, when it is not the installation's.
+	Owner string `json:"owner,omitempty"`
+}
+
+// OwnerOf is the agent's owner: its own, or the installation's.
+func (s *Server) OwnerOf(a Agent) string {
+	if a.Owner != "" || s.Config == nil {
+		return a.Owner
+	}
+	return s.Config.Owner
+}
+
+// ModelOf is the agent's model: its own, or the installation's default.
+func (s *Server) ModelOf(a Agent) string {
+	if a.Model != "" || s.Config == nil {
+		return a.Model
+	}
+	return s.Config.Model.Name
+}
+
+// modelName is a model's name at an endpoint, such as team-a/devstral.
+var modelName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$`)
+
+// Runner runs a command, as engine.Runner does.
+type Runner interface {
+	Run(ctx context.Context, argv ...string) ([]byte, error)
+}
+
+// Caller is who sent a request.
+type Caller struct {
+	UID, GID uint32
+	PID      int32
+}
+
+// Server serves requests.
+type Server struct {
+	Engine   engine.Engine
+	StateDir string // name.StateDir()
+	RunDir   string // name.RuntimeDir()
+	GroupID  int    // the program's group; its members may use the service
+	// Config is the installation's configuration.
+	Config *config.Config
+	// Supervisor is the supervisor program, which runs first in each box
+	// and starts OpenCode.
+	Supervisor string
+	// TokensDir holds each agent's own model token, by name.
+	TokensDir string
+	// Accounts makes each agent's system accounts; nil in tests of the box
+	// alone.
+	Accounts Accounts
+	// Units starts and stops the agent's key holder and bridge, and runs
+	// key holder commands; nil in tests of the box alone.
+	Units Runner
+	// LibDir is where the programs are installed.
+	LibDir string
+	// Now is the time; nil means the clock.
+	Now func() time.Time
+	// Command is what runs in an agent's box: the supervisor, unless a test
+	// sets something else.
+	Command func(a Agent) []string
+	// InBox reports whether a process is inside a box; tests replace it.
+	InBox func(pid int32) bool
+	// Users looks up an account; tests replace it.
+	Users func(uid uint32) (*user.User, error)
+	// OwnerAccount looks up the account an agent runs as; nil means
+	// user.Lookup. Tests replace it to give the owner a home of their own.
+	OwnerAccount func(username string) (*user.User, error)
+
+	mu sync.Mutex // one change at a time
+}
+
+var matrixID = regexp.MustCompile(`^@[a-z0-9._=/+-]+:[A-Za-z0-9.-]+(:[0-9]+)?$`)
+
+// localPart is a Matrix id's local part, or a bare name as it is.
+func localPart(id string) string {
+	id = strings.TrimPrefix(id, "@")
+	l, _, _ := strings.Cut(id, ":")
+	return strings.ToLower(l)
+}
+
+// accountUser names another agent that uses the account, or returns "".
+// One installation uses one homeserver, so a bare name matches by its local
+// part.
+func (s *Server) accountUser(agent, account string) string {
+	entries, _ := os.ReadDir(filepath.Join(s.StateDir, "agents"))
+	for _, e := range entries {
+		if e.Name() == agent {
+			continue
+		}
+		if a, err := s.readAgent(e.Name()); err == nil && a.Account != "" && localPart(a.Account) == localPart(account) {
+			return a.Name
+		}
+	}
+	return ""
+}
+
+// writeAgent rewrites an agent's record.
+func (s *Server) writeAgent(a Agent) error {
+	b, _ := json.MarshalIndent(a, "", "  ")
+	path := filepath.Join(s.agentDir(a.Name), "agent.json")
+	if err := os.WriteFile(path+".new", b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(path+".new", path)
+}
+
+// Agent names are short, so that their accounts fit the 32 characters
+// account names allow.
+var agentName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,19}$`)
+
+func (s *Server) agentDir(a string) string { return filepath.Join(s.StateDir, "agents", a) }
+
+// record is an agent's grant record. Its room list is readable by the key
+// holder's account and its standing permissions by the bridge's.
+func (s *Server) record(a string) *grants.Record {
+	r := &grants.Record{Dir: s.agentDir(a)}
+	if s.Accounts != nil {
+		if _, gid, err := s.Accounts.Lookup(units.KeyHolderUser(a)); err == nil {
+			r.RoomsGroup = gid
+		}
+		if _, gid, err := s.Accounts.Lookup(units.BridgeUser(a)); err == nil {
+			r.AllowsGroup = gid
+		}
+	}
+	// The owner's ssh filter reads the ssh keys with the owner's group.
+	if ag, err := s.readAgent(a); err == nil {
+		if o, err := s.owner(*ag); err == nil {
+			r.SSHKeysGroup = o.GID
+		}
+	}
+	return r
+}
+
+func (s *Server) readAgent(a string) (*Agent, error) {
+	if !agentName.MatchString(a) {
+		return nil, fmt.Errorf("%q is not an agent name: lower-case letters, digits and dashes", a)
+	}
+	b, err := os.ReadFile(filepath.Join(s.agentDir(a), "agent.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("there is no agent called %s", a)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ag Agent
+	return &ag, json.Unmarshal(b, &ag)
+}
+
+// Handle answers one request from a caller already checked.
+func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fail := func(f string, a ...any) Response { return Response{Error: fmt.Sprintf(f, a...)} }
+	switch r.Op {
+	case "version":
+		return Response{OK: true, Version: version.Version}
+
+	case "new":
+		if !agentName.MatchString(r.Agent) {
+			return fail("%q is not an agent name: lower-case letters, digits and dashes, starting with a letter", r.Agent)
+		}
+		if _, err := os.Stat(s.agentDir(r.Agent)); err == nil {
+			return fail("there is already an agent called %s", r.Agent)
+		}
+		u, err := s.Users(c.UID)
+		if err != nil {
+			return fail("cannot find the caller's account: %v", err)
+		}
+		if c.UID == 0 {
+			return fail("make agents as the owner, not as root: the agent runs with the maker's user id")
+		}
+		folder := filepath.Clean(r.Folder)
+		if fi, err := os.Stat(folder); err != nil || !fi.IsDir() || !filepath.IsAbs(folder) {
+			return fail("the folder %q is not an absolute path to a folder", r.Folder)
+		}
+		if r.Owner != "" && !matrixID.MatchString(r.Owner) {
+			return fail("%q is not a Matrix id such as @you:example.org", r.Owner)
+		}
+		if r.Model != "" && !modelName.MatchString(r.Model) {
+			return fail("%q is not a model's name, such as team-a/devstral", r.Model)
+		}
+		if r.Model == "" && s.Config != nil && s.Config.Model.Name == "" {
+			return fail("there is no default model; name the agent's model with --model")
+		}
+		if r.Token != "" {
+			if _, err := grants.Parse("token", r.Token); err != nil {
+				return fail("%v", err)
+			}
+			if _, err := os.Stat(filepath.Join(s.TokensDir, r.Token)); err != nil {
+				return fail("there is no model token %s in %s; put it there first, as root", r.Token, s.TokensDir)
+			}
+		}
+		if err := os.MkdirAll(s.agentDir(r.Agent), 0o700); err != nil {
+			return fail("%v", err)
+		}
+		port, err := s.allocatePort()
+		if err != nil {
+			return fail("%v", err)
+		}
+		b, _ := json.MarshalIndent(Agent{Name: r.Agent, User: u.Username, Folder: folder, Port: port,
+			Owner: r.Owner, ModelToken: r.Token, Model: r.Model}, "", "  ")
+		if err := os.WriteFile(filepath.Join(s.agentDir(r.Agent), "agent.json"), b, 0o600); err != nil {
+			return fail("%v", err)
+		}
+		g, _ := grants.Parse("bind", folder)
+		if _, err := s.record(r.Agent).Change(true, g, fmt.Sprintf("new by uid %d", c.UID)); err != nil {
+			return fail("%v", err)
+		}
+		a, _ := s.readAgent(r.Agent)
+		if err := s.setUpServices(ctx, *a); err != nil {
+			return fail("%v", err)
+		}
+		return Response{OK: true, Changed: true, Warnings: s.sharedFolders(r.Agent, g)}
+
+	case "start":
+		a, err := s.readAgent(r.Agent)
+		if err != nil {
+			return fail("%v", err)
+		}
+		// Check before building anything: building the root replaces the
+		// folder a running box uses.
+		if running, _ := s.Engine.Running(ctx, name.Machine(a.Name)); running {
+			return fail("%s is already running", r.Agent)
+		}
+		if err := s.setUpServices(ctx, *a); err != nil {
+			return fail("%v", err)
+		}
+		if s.Units != nil {
+			if why := s.notReady(ctx, a.Name); why != "" {
+				return fail("%s is not ready: %s; run %s new %s to finish setting it up", a.Name, why, name.Command(), a.Name)
+			}
+		}
+		spec, warnings, err := s.spec(*a)
+		if err != nil {
+			return fail("%v", err)
+		}
+		for _, w := range warnings {
+			log.Printf("starting %s: %s", a.Name, w)
+		}
+		s.writeView(a.Name)
+		if err := s.Engine.Start(ctx, spec); err != nil {
+			if errors.Is(err, engine.ErrRunning) {
+				return fail("%s is already running", r.Agent)
+			}
+			return fail("%v", err)
+		}
+		if s.Units != nil {
+			if out, err := s.Units.Run(ctx, "systemctl", "start", name.KeyHolder()+"@"+r.Agent+".socket",
+				name.KeyHolder()+"@"+r.Agent+".service", name.Bridge()+"@"+r.Agent+".service"); err != nil {
+				return fail("the box started, but its key holder or bridge did not: %v: %s", err, strings.TrimSpace(string(out)))
+			}
+		}
+		return Response{OK: true, Changed: true, Warnings: warnings}
+
+	case "stop":
+		if _, err := s.readAgent(r.Agent); err != nil {
+			return fail("%v", err)
+		}
+		if s.Units != nil {
+			s.Units.Run(ctx, "systemctl", "stop", name.Bridge()+"@"+r.Agent+".service",
+				name.KeyHolder()+"@"+r.Agent+".service", name.KeyHolder()+"@"+r.Agent+".socket")
+		}
+		running, _ := s.Engine.Running(ctx, name.Machine(r.Agent))
+		if !running {
+			return Response{OK: true}
+		}
+		if err := s.Engine.Stop(ctx, name.BoxUnit(r.Agent)); err != nil {
+			return fail("%v", err)
+		}
+		os.RemoveAll(filepath.Join(s.RunDir, "boxes", r.Agent))
+		return Response{OK: true, Changed: true}
+
+	case "model":
+		// The agent's own model, from its next start; empty asks only.
+		a, err := s.readAgent(r.Agent)
+		if err != nil {
+			return fail("%v", err)
+		}
+		if r.Value == "" || r.Value == a.Model {
+			return Response{OK: true, Model: s.ModelOf(*a)}
+		}
+		if !modelName.MatchString(r.Value) {
+			return fail("%q is not a model's name, such as team-a/devstral", r.Value)
+		}
+		a.Model = r.Value
+		if err := s.writeAgent(*a); err != nil {
+			return fail("%v", err)
+		}
+		return Response{OK: true, Changed: true, Model: a.Model}
+
+	case "enable", "disable":
+		if _, err := s.readAgent(r.Agent); err != nil {
+			return fail("%v", err)
+		}
+		if s.Units == nil {
+			return fail("units are not managed here")
+		}
+		if out, err := s.Units.Run(ctx, "systemctl", r.Op, units.AgentUnit(r.Agent)); err != nil {
+			return fail("%s %s: %v: %s", r.Op, r.Agent, err, strings.TrimSpace(string(out)))
+		}
+		return Response{OK: true, Changed: true}
+
+	case "remove":
+		if _, err := s.readAgent(r.Agent); err != nil {
+			return fail("%v", err)
+		}
+		if running, _ := s.Engine.Running(ctx, name.Machine(r.Agent)); running {
+			return fail("%s is running; stop it first", r.Agent)
+		}
+		// The command line has signed the agent's device out of Matrix.
+		if err := os.RemoveAll(s.agentDir(r.Agent)); err != nil {
+			return fail("%v", err)
+		}
+		if s.Accounts != nil {
+			for _, u := range []string{units.KeyHolderUser(r.Agent), units.BridgeUser(r.Agent)} {
+				if err := s.Accounts.Remove(ctx, u); err != nil {
+					return fail("%v", err)
+				}
+			}
+		}
+		os.RemoveAll(filepath.Join(s.RunDir, "boxes", r.Agent))
+		os.RemoveAll(s.sshDir(r.Agent))
+		os.RemoveAll(s.attachDir(r.Agent))
+		return Response{OK: true, Changed: true}
+
+	case "status":
+		entries, _ := os.ReadDir(filepath.Join(s.StateDir, "agents"))
+		var out []AgentStatus
+		for _, e := range entries {
+			a, err := s.readAgent(e.Name())
+			if err != nil {
+				continue
+			}
+			running, _ := s.Engine.Running(ctx, name.Machine(a.Name))
+			st := AgentStatus{Name: a.Name, Running: running, Folder: a.Folder, Owner: s.OwnerOf(*a),
+				Model: s.ModelOf(*a), Stopped: len(s.roomChanges(a.Name)), Versions: map[string]string{}}
+			for part, dir := range map[string]string{"key holder": "keyholder", "bridge": "bridge"} {
+				if b, err := os.ReadFile(filepath.Join(s.agentDir(a.Name), dir, "version")); err == nil {
+					st.Versions[part] = strings.TrimSpace(string(b))
+				}
+			}
+			if s.Units != nil {
+				state := func(unit string) string {
+					o, _ := s.Units.Run(ctx, "systemctl", "is-active", unit)
+					return strings.TrimSpace(string(o))
+				}
+				st.KeyHolder = state(name.KeyHolder() + "@" + a.Name + ".service")
+				st.Bridge = state(name.Bridge() + "@" + a.Name + ".service")
+				o, _ := s.Units.Run(ctx, "systemctl", "is-enabled", units.AgentUnit(a.Name))
+				st.Enabled = strings.TrimSpace(string(o)) == "enabled"
+			}
+			st.SelfCheck = s.selfCheck(a.Name, st.KeyHolder)
+			out = append(out, st)
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+		return Response{OK: true, Agents: out}
+
+	case "account":
+		// Kind "check" asks, before a login, whether another agent uses the
+		// account; "set" records the id the homeserver reported after it.
+		a, err := s.readAgent(r.Agent)
+		if err != nil {
+			return fail("%v", err)
+		}
+		if other := s.accountUser(r.Agent, r.Value); other != "" {
+			return fail("the account %s is already used by the agent %s; each agent needs an account of its own", r.Value, other)
+		}
+		if r.Kind == "set" {
+			if !matrixID.MatchString(r.Value) {
+				return fail("%q is not a Matrix id such as @agent:example.org", r.Value)
+			}
+			a.Account = r.Value
+			if err := s.writeAgent(*a); err != nil {
+				return fail("%v", err)
+			}
+			return Response{OK: true, Changed: true}
+		}
+		return Response{OK: true}
+
+	case "changes":
+		if _, err := s.readAgent(r.Agent); err != nil {
+			return fail("%v", err)
+		}
+		return Response{OK: true, Changes: s.roomChanges(r.Agent)}
+
+	case "accept":
+		// Value is the digest of the state the owner was shown; only that
+		// state is accepted.
+		if _, err := s.readAgent(r.Agent); err != nil {
+			return fail("%v", err)
+		}
+		for _, c := range s.roomChanges(r.Agent) {
+			if c.Digest == r.Value {
+				if err := s.accept(r.Agent, c); err != nil {
+					return fail("%v", err)
+				}
+				return Response{OK: true, Changed: true}
+			}
+		}
+		return fail("that change is no longer the one waiting; run %s accept %s again to see the room as it is now", name.Command(), r.Agent)
+
+	case "grants":
+		if _, err := s.readAgent(r.Agent); err != nil {
+			return fail("%v", err)
+		}
+		all, err := s.record(r.Agent).Read()
+		if err != nil {
+			return fail("%v", err)
+		}
+		resp := Response{OK: true}
+		for _, g := range all {
+			resp.Grants = append(resp.Grants, g.String())
+		}
+		return resp
+
+	case "grant", "revoke":
+		if _, err := s.readAgent(r.Agent); err != nil {
+			return fail("%v", err)
+		}
+		g, err := grants.Parse(r.Kind, r.Value)
+		if err != nil {
+			return fail("%v", err)
+		}
+		if g.Kind == "bind" {
+			path, _, _ := strings.Cut(g.Value, ":")
+			if fi, err := os.Stat(path); err != nil || !fi.IsDir() {
+				return fail("%s is not a folder on this machine", path)
+			}
+		}
+		add := r.Op == "grant"
+		before, _ := s.record(r.Agent).Read()
+		if add && slices.Contains(grants.Single, g.Kind) {
+			// One of these to an agent: the new value replaces the old.
+			for _, old := range before {
+				if old.Kind == g.Kind && old != g {
+					if _, err := s.record(r.Agent).Change(false, old, fmt.Sprintf("replaced by %s, by uid %d", g, c.UID)); err != nil {
+						return fail("%v", err)
+					}
+				}
+			}
+		}
+		changed, err := s.record(r.Agent).Change(add, g, fmt.Sprintf("%s by uid %d", r.Op, c.UID))
+		if err != nil {
+			return fail("%v", err)
+		}
+		if add && changed && slices.ContainsFunc(before, func(x grants.Grant) bool { return grants.SameFolder(x, g) }) {
+			// The folder is bound with the other mode: take it out first.
+			if running, _ := s.Engine.Running(ctx, name.Machine(r.Agent)); running {
+				s.Engine.Unbind(ctx, name.Machine(r.Agent), g.Folder())
+			}
+		}
+		live, warnings := s.applyLive(ctx, r.Agent, g, add, changed)
+		if add && changed && g.Kind == "bind" {
+			warnings = append(warnings, s.sharedFolders(r.Agent, g)...)
+		}
+		if changed {
+			s.writeView(r.Agent)
+		}
+
+		return Response{OK: true, Changed: changed, Live: live, Warnings: warnings}
+	}
+	return fail("unknown request %q", r.Op)
+}
+
+// applyLive applies a grant to a running box where the system allows:
+// folders through systemd-machined, files and variables at once, rooms when
+// the key holder next reads its list, standing permissions when the bridge
+// next reads them, within seconds. Others wait for the next start.
+func (s *Server) applyLive(ctx context.Context, agent string, g grants.Grant, add, changed bool) (bool, []string) {
+	if !changed {
+		return false, nil
+	}
+	running, _ := s.Engine.Running(ctx, name.Machine(agent))
+	switch g.Kind {
+	case "room":
+		return true, nil
+	case "allow":
+		// The bridge reads them within seconds.
+		return running, nil
+	case "ssh-key":
+		// The ssh filter reads the list at every request; the box's ~/.ssh
+		// is rewritten in place.
+		if !running {
+			return false, nil
+		}
+		return s.applySSHLive(agent)
+	case "token", "env", "aws", "gcp", "gh", "glab":
+		return s.applySecretsLive(ctx, agent, g, add)
+	case "memory", "cpus":
+		// systemd changes a running service's limits at once.
+		if !running || s.Units == nil {
+			return false, nil
+		}
+		if out, err := s.Units.Run(ctx, "systemctl", "set-property", "--runtime", name.BoxUnit(agent), limitProperty(g, add)); err != nil {
+			log.Printf("applying %s to the running box of %s: %v: %s", g, agent, err, strings.TrimSpace(string(out)))
+			return false, nil
+		}
+		return true, nil
+	case "bind":
+		if !running {
+			return false, nil
+		}
+		machine := name.Machine(agent)
+		path, mode, _ := strings.Cut(g.Value, ":")
+		var err error
+		if add {
+			err = s.Engine.Bind(ctx, machine, path, path, mode == "ro")
+		} else {
+			err = s.Engine.Unbind(ctx, machine, path)
+		}
+		if err != nil {
+			log.Printf("applying %s to the running box of %s: %v", g, agent, err)
+			return false, nil
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// sharedFolders warns when a folder is granted to another agent too, or
+// lies inside or around one granted to another agent.
+func (s *Server) sharedFolders(agent string, g grants.Grant) []string {
+	var out []string
+	entries, _ := os.ReadDir(filepath.Join(s.StateDir, "agents"))
+	for _, e := range entries {
+		if e.Name() == agent {
+			continue
+		}
+		all, err := s.record(e.Name()).Read()
+		if err != nil {
+			continue
+		}
+		for _, x := range all {
+			if x.Kind == "bind" && overlaps(x.Folder(), g.Folder()) {
+				out = append(out, fmt.Sprintf("%s is also granted to %s (as %s); agents should not share folders unnecessarily", g.Folder(), e.Name(), x.Folder()))
+			}
+		}
+	}
+	return out
+}
+
+func overlaps(a, b string) bool {
+	inside := func(x, y string) bool { return x == y || strings.HasPrefix(x, y+"/") }
+	return inside(a, b) || inside(b, a)
+}
+
+// owner is the account an agent's box runs as.
+func (s *Server) owner(a Agent) (box.Owner, error) {
+	lookup := user.Lookup
+	if s.OwnerAccount != nil {
+		lookup = s.OwnerAccount
+	}
+	u, err := lookup(a.User)
+	if err != nil {
+		return box.Owner{}, fmt.Errorf("the agent's account %s: %w", a.User, err)
+	}
+	uid, _ := strconv.Atoi(u.Uid)
+	gid, _ := strconv.Atoi(u.Gid)
+	return box.Owner{Name: u.Username, UID: uid, GID: gid, Home: u.HomeDir}, nil
+}
+
+// spec builds the box for a start: a fresh root, the granted folders and
+// files, and the granted variables. It returns a warning for each grant it
+// could not give.
+func (s *Server) spec(a Agent) (box.Spec, []string, error) {
+	owner, err := s.owner(a)
+	if err != nil {
+		return box.Spec{}, nil, err
+	}
+	runDir := filepath.Join(s.RunDir, "boxes", a.Name)
+	root := filepath.Join(runDir, "root")
+	os.RemoveAll(runDir)
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		return box.Spec{}, nil, err
+	}
+	hostBinds, err := box.BuildRoot(root, owner, "/")
+	if err != nil {
+		return box.Spec{}, nil, err
+	}
+	if err := homeFolders(root, owner); err != nil {
+		return box.Spec{}, nil, err
+	}
+	if err := shellHooks(root); err != nil {
+		return box.Spec{}, nil, err
+	}
+	var binds []box.Bind
+	for _, h := range hostBinds {
+		binds = append(binds, box.Bind{Source: h, ReadOnly: true})
+	}
+	all, err := s.record(a.Name).Read()
+	if err != nil {
+		return box.Spec{}, nil, err
+	}
+	for _, g := range all {
+		if g.Kind != "bind" {
+			continue
+		}
+		path, mode, _ := strings.Cut(g.Value, ":")
+		binds = append(binds, box.Bind{Source: path, Target: path, ReadOnly: mode == "ro"})
+	}
+	extra, warnings := grantBinds(owner, all)
+	binds = append(binds, extra...)
+	var props []string
+	for _, g := range all {
+		if p := limitProperty(g, true); p != "" {
+			props = append(props, p)
+		}
+	}
+	// The box's ~/.ssh and ~/.gitconfig.
+	sshWarnings, err := writeSSHDir(filepath.Join(runDir, "ssh"), owner, all)
+	if err != nil {
+		return box.Spec{}, nil, err
+	}
+	warnings = append(warnings, sshWarnings...)
+	binds = append(binds, box.Bind{Source: filepath.Join(runDir, "ssh"), Target: filepath.Join(owner.Home, ".ssh"), ReadOnly: true})
+	if fi, err := os.Stat(filepath.Join(owner.Home, ".gitconfig")); err == nil && fi.Mode().IsRegular() {
+		binds = append(binds, box.Bind{Source: filepath.Join(owner.Home, ".gitconfig"), Target: filepath.Join(owner.Home, ".gitconfig"), ReadOnly: true})
+	}
+	// The ssh filter's folder, where it listens whenever it runs.
+	if err := s.makeSSHDir(a.Name, owner); err != nil {
+		return box.Spec{}, nil, err
+	}
+	binds = append(binds, box.Bind{Source: s.sshDir(a.Name), Target: boxSSH, ReadOnly: true})
+	// The supervisor's folder for attached terminals.
+	if err := makeOwnerDir(filepath.Join(s.RunDir, "attach"), a.Name, owner); err != nil {
+		return box.Spec{}, nil, err
+	}
+	binds = append(binds, box.Bind{Source: s.attachDir(a.Name), Target: boxAttach})
+	spec := box.Spec{
+		Machine: name.Machine(a.Name), Unit: name.BoxUnit(a.Name), Root: root, Owner: owner,
+		Workdir: a.Folder, Binds: binds, Properties: props,
+	}
+	if s.Command != nil {
+		spec.Command = s.Command(a)
+		return spec, warnings, nil
+	}
+	ocBinds, env, err := s.prepareOpenCode(a, owner, runDir)
+	if err != nil {
+		return box.Spec{}, nil, err
+	}
+	more, err := writeSecrets(filepath.Join(runDir, "secrets"), owner, all)
+	if err != nil {
+		return box.Spec{}, nil, err
+	}
+	spec.Binds = append(spec.Binds, ocBinds...)
+	spec.Env = env
+	spec.Command = []string{s.Supervisor}
+	return spec, append(warnings, more...), nil
+}
+
+// Allowed checks a caller: root, or a member of the program's group, and never a
+// process inside a box, because the agent runs with the owner's user id.
+func (s *Server) Allowed(c Caller) error {
+	if s.InBox(c.PID) {
+		return errors.New("refused: requests from inside a box are not accepted")
+	}
+	if c.UID == 0 || int(c.GID) == s.GroupID || inGroup(c.PID, s.GroupID) {
+		return nil
+	}
+	return fmt.Errorf("refused: join the group %s to use this service", name.Group())
+}
+
+// inGroup reads a process's supplementary groups.
+func inGroup(pid int32, gid int) bool {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return false
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if rest, ok := strings.CutPrefix(l, "Groups:"); ok {
+			for _, f := range strings.Fields(rest) {
+				if f == strconv.Itoa(gid) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// InBox reports whether a process runs inside a box: every process in a box
+// belongs to the machines' control groups.
+func InBox(pid int32) bool {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+	if err != nil {
+		return true // a caller that cannot be checked is refused
+	}
+	return strings.Contains(string(b), "/machine.slice/")
+}
+
+// Serve accepts connections until ctx ends. Each connection carries one
+// request and its answer. Every request is logged, without secrets.
+func (s *Server) Serve(ctx context.Context, l *net.UnixListener) error {
+	go func() { <-ctx.Done(); l.Close() }()
+	for {
+		conn, err := l.AcceptUnix()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+		go s.serveConn(ctx, conn)
+	}
+}
+
+func (s *Server) serveConn(ctx context.Context, conn *net.UnixConn) {
+	defer conn.Close()
+	c, err := peer(conn)
+	reply := func(r Response) {
+		b, _ := json.Marshal(r)
+		conn.Write(append(b, '\n'))
+	}
+	if err != nil {
+		reply(Response{Error: "refused: the caller could not be identified"})
+		return
+	}
+	if err := s.Allowed(c); err != nil {
+		log.Printf("refused a request from uid %d, process %d: %v", c.UID, c.PID, err)
+		reply(Response{Error: err.Error()})
+		return
+	}
+	rd := bufio.NewReader(conn)
+	line, err := rd.ReadBytes('\n')
+	if err != nil && len(line) == 0 {
+		return
+	}
+	var r Request
+	if err := json.Unmarshal(line, &r); err != nil {
+		reply(Response{Error: "the request is not JSON"})
+		return
+	}
+	// A command of another version, as after an upgrade that did not
+	// restart this service, is refused, saying what to do. A request with
+	// no version, as from a test's own client, is taken as it is.
+	if r.Version != "" && r.Version != version.Version && r.Op != "version" {
+		msg := fmt.Sprintf("the command is version %s but the root service is version %s, as after an upgrade that did not restart it; "+
+			"restart it: sudo systemctl restart %s.service", r.Version, version.Version, name.RootService())
+		log.Printf("refused %s by uid %d: the command is version %s", r.Op, c.UID, r.Version)
+		if r.Op == "keyholder" {
+			b, _ := json.Marshal(map[string]any{"type": "exit", "code": -1, "error": msg})
+			conn.Write(append(b, '\n'))
+			return
+		}
+		reply(Response{Error: msg})
+		return
+	}
+	if r.Op == "keyholder" {
+		verb := ""
+		if len(r.Args) > 0 {
+			verb = r.Args[0]
+		}
+		log.Printf("keyholder %s %s by uid %d", r.Agent, verb, c.UID)
+		s.streamKeyholder(ctx, conn, rd, r)
+		return
+	}
+	resp := s.Handle(ctx, c, r)
+	result := "done"
+	if !resp.OK {
+		result = "failed: " + resp.Error
+	} else if !resp.Changed && (r.Op == "grant" || r.Op == "revoke") {
+		result = "nothing to change"
+	}
+	log.Printf("%s %s %s %s by uid %d: %s", r.Op, r.Agent, r.Kind, r.Value, c.UID, result)
+	reply(resp)
+}
+
+func peer(conn *net.UnixConn) (Caller, error) {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return Caller{}, err
+	}
+	var cred *syscall.Ucred
+	var credErr error
+	err = raw.Control(func(fd uintptr) {
+		cred, credErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	})
+	if err != nil {
+		return Caller{}, err
+	}
+	if credErr != nil {
+		return Caller{}, credErr
+	}
+	return Caller{UID: cred.Uid, GID: cred.Gid, PID: cred.Pid}, nil
+}
+
+// Call sends one request to the service at path.
+func Call(path string, r Request) (Response, error) {
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		return Response{}, err
+	}
+	defer conn.Close()
+	b, _ := json.Marshal(r)
+	if _, err := conn.Write(append(b, '\n')); err != nil {
+		return Response{}, err
+	}
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		return Response{}, err
+	}
+	var resp Response
+	return resp, json.Unmarshal(line, &resp)
+}
+
+// selfCheck reads the key holder's last self-check, and marks it late if
+// it has not run for three of its intervals, and a minute more, while the
+// key holder is active.
+func (s *Server) selfCheck(agent, keyHolder string) *SelfCheck {
+	b, err := os.ReadFile(filepath.Join(s.agentDir(agent), "keyholder", "audit.json"))
+	if err != nil {
+		return nil
+	}
+	var c SelfCheck
+	if json.Unmarshal(b, &c) != nil {
+		return nil
+	}
+	now := time.Now
+	if s.Now != nil {
+		now = s.Now
+	}
+	every := time.Duration(max(c.EverySecs, 1)) * time.Second
+	// Lateness runs from the later of the last self-check and the key
+	// holder's start, which wrote its version file: its first self-check
+	// comes only after it has started, so an older record is not late.
+	since := time.UnixMilli(c.CheckedAtMS)
+	if fi, err := os.Stat(filepath.Join(s.agentDir(agent), "keyholder", "version")); err == nil && fi.ModTime().After(since) {
+		since = fi.ModTime()
+	}
+	c.Late = keyHolder == "active" && now().Sub(since) > 3*every+time.Minute
+	return &c
+}
+
+// limitProperty is the box service's setting for a limit grant:
+// memory becomes MemoryMax= and cpus CPUQuota=, at 100% a processor; lifted,
+// the setting is cleared. Other grants give "".
+func limitProperty(g grants.Grant, set bool) string {
+	switch g.Kind {
+	case "memory":
+		if !set {
+			return "MemoryMax=infinity"
+		}
+		return "MemoryMax=" + g.Value
+	case "cpus":
+		if !set {
+			return "CPUQuota="
+		}
+		n, _ := strconv.ParseFloat(g.Value, 64)
+		return fmt.Sprintf("CPUQuota=%d%%", int(math.Round(n*100)))
+	}
+	return ""
+}

@@ -1,0 +1,418 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"smith/internal/name"
+	"smith/internal/register"
+	"smith/internal/rootd"
+)
+
+// newAgent makes an agent: its record and box, its Matrix login with
+// encryption set up, the owner's room granted and the emoji compared, then
+// the agent started. Each step is skipped if it
+// was done before, so the command is safe to repeat; it stops at the first
+// failure with what to do.
+func newAgent(args []string, e *Env) error {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return fail("missing the agent's name", "run "+name.Command()+" new AGENT --folder PATH --account @agent:server")
+	}
+	agent := args[0]
+	fs := flag.NewFlagSet("new", flag.ContinueOnError)
+	fs.SetOutput(e.Err)
+	folder := fs.String("folder", "", "the agent's working folder")
+	account := fs.String("account", "", "the agent's Matrix account, such as @agent:example.org")
+	ownerFlag := fs.String("owner", "", "the agent's owner, if not the installation's, such as @you:example.org")
+	token := fs.String("model-token", "", "the agent's own model token: a file of that name in "+name.ConfigDir()+"/tokens")
+	model := fs.String("model", "", "the agent's model at the endpoint, such as team-a/devstral")
+	secretFile := fs.String("registration-secret", "", "a file holding the homeserver's registration secret, to make the agent's account if it does not exist; read once, never kept")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if *folder == "" {
+		return fail("missing --folder", "give the agent's working folder: --folder PATH")
+	}
+	abs, err := filepath.Abs(*folder)
+	if err != nil {
+		return err
+	}
+	cfg, err := loadConfig(e)
+	if err != nil {
+		return err
+	}
+	step := func(n int, text string) { fmt.Fprintf(e.Out, "\n%d. %s\n", n, text) }
+
+	step(1, "Making the agent's record and accounts.")
+	if _, err := call(e, rootd.Request{Op: "new", Agent: agent, Folder: abs, Owner: *ownerFlag, Token: *token, Model: *model}); err != nil {
+		if !strings.Contains(err.Error(), "already an agent called") {
+			return err
+		}
+		fmt.Fprintln(e.Out, "   Already made; carrying on.")
+		if *model != "" {
+			if _, err := call(e, rootd.Request{Op: "model", Agent: agent, Value: *model}); err != nil {
+				return err
+			}
+		}
+	}
+	// The agent's owner: its own, as recorded, or the installation's.
+	owner := cfg.Owner
+	if st, err := call(e, rootd.Request{Op: "status"}); err == nil {
+		for _, a := range st.Agents {
+			if a.Name == agent && a.Owner != "" {
+				owner = a.Owner
+			}
+		}
+	}
+
+	who, err := whoami(e, agent)
+	if err != nil {
+		return err
+	}
+	step(2, "Logging in to Matrix and setting up encryption.")
+	if who.LoggedIn {
+		fmt.Fprintf(e.Out, "   Already logged in as %s; carrying on.\n", who.UserID)
+		if _, err := call(e, rootd.Request{Op: "account", Kind: "set", Agent: agent, Value: who.UserID}); err != nil {
+			return err
+		}
+	} else {
+		if *account == "" {
+			*account = ask(e, "   The agent's Matrix account (@agent:server): ")
+		}
+		// Refused before logging in, so that no device is made.
+		if _, err := call(e, rootd.Request{Op: "account", Kind: "check", Agent: agent, Value: *account}); err != nil {
+			return fail(err.Error(), "make a new Matrix account for this agent, then run "+name.Command()+" new again with --account")
+		}
+		pw := ""
+		if *secretFile != "" {
+			if pw, err = makeAccount(e, cfg.Homeserver, *secretFile, *account); err != nil {
+				return err
+			}
+		}
+		if pw == "" {
+			if pw, err = e.Password("   The agent's Matrix password (used once, not kept): "); err != nil {
+				return err
+			}
+		}
+		var result map[string]any
+		var logged []string
+		hasIdentity := false
+		code, err := keyholder(e, agent, []string{"login", *account, name.DeviceName(agent, "key holder")}, pw,
+			func(m map[string]any) string {
+				if l, ok := m["log"].(string); ok {
+					logged = append(logged, l)
+				} else if _, ok := m["recovery_key"]; ok {
+					result = m
+				} else if m["has_identity"] == true {
+					hasIdentity = true
+				}
+				return ""
+			})
+		switch {
+		case hasIdentity:
+			// Made before, as after removing the agent or moving it to
+			// another machine: its identity is recovered with its key.
+			if result, err = recoverIdentity(e, agent, *account, owner, pw); err != nil {
+				return err
+			}
+		case err != nil || code != 0 || result == nil:
+			return fail("logging in failed: "+strings.Join(logged, "; "),
+				"check the account and password, then run "+name.Command()+" new again")
+		default:
+			fmt.Fprintf(e.Out, "   Logged in as %s on device %s.\n\n   The agent's recovery key, shown only now. Keep it in your password store:\n\n      %s\n",
+				result["user_id"], result["device_id"], result["recovery_key"])
+		}
+		userID, _ := result["user_id"].(string)
+		who.UserID = userID
+		if _, err := call(e, rootd.Request{Op: "account", Kind: "set", Agent: agent, Value: userID}); err != nil {
+			return err
+		}
+	}
+
+	// The key holder's commands for the next steps need it stopped; a
+	// running agent is stopped once, and started again at the last step.
+	paused := false
+	pause := func() error {
+		if paused {
+			return nil
+		}
+		paused = true
+		st, err := call(e, rootd.Request{Op: "status"})
+		if err != nil {
+			return err
+		}
+		for _, a := range st.Agents {
+			if a.Name == agent && a.Running {
+				fmt.Fprintf(e.Out, "   Stopping %s to finish setting it up; it starts again at the end.\n", agent)
+				_, err := call(e, rootd.Request{Op: "stop", Agent: agent})
+				return err
+			}
+		}
+		return nil
+	}
+
+	step(3, "Granting the room you share with the agent.")
+	have, err := call(e, rootd.Request{Op: "grants", Agent: agent})
+	if err != nil {
+		return err
+	}
+	hasRoom := false
+	for _, g := range have.Grants {
+		hasRoom = hasRoom || strings.HasPrefix(g, "room=")
+	}
+	if hasRoom {
+		fmt.Fprintln(e.Out, "   A room is already granted; carrying on.")
+	} else {
+		if err := pause(); err != nil {
+			return err
+		}
+		// It must be a direct chat: Element sends its request to verify there,
+		// making one if there is none, and the key holder joins only granted
+		// rooms.
+		fmt.Fprintf(e.Out, "   In Element, start a direct chat with %s. Waiting for the invitation …\n", who.UserID)
+		granted := false
+		var refused error
+		err := waitFor(30*time.Minute, 5*time.Second, func() (bool, error) {
+			_, err := keyholder(e, agent, []string{"invites", owner}, "", func(m map[string]any) string {
+				if granted || refused != nil || m["from_owner"] != true {
+					return ""
+				}
+				room, _ := m["room"].(string)
+				if m["encrypted"] == "no" {
+					fmt.Fprintf(e.Out, "   The room %s is not encrypted, so it is refused. Start a direct chat with the agent in Element, which encrypts it.\n", room)
+					return ""
+				}
+				label := room
+				if n, ok := m["name"].(string); ok && n != "" {
+					label = fmt.Sprintf("%q (%s)", n, room)
+				}
+				if strings.HasPrefix(strings.ToLower(ask(e, fmt.Sprintf("   Grant the room %s? [y/N] ", label))), "y") {
+					if _, err := call(e, rootd.Request{Op: "grant", Agent: agent, Kind: "room", Value: room}); err != nil {
+						refused = err
+					} else {
+						granted = true
+					}
+				}
+				return ""
+			})
+			if err == nil {
+				err = refused
+			}
+			return granted, err
+		})
+		if err != nil {
+			return fail("no room was granted: "+err.Error(), "invite the agent from Element, then run "+name.Command()+" new again")
+		}
+	}
+
+	step(4, "Comparing emoji, so that you and the agent trust each other.")
+	if who, err = whoami(e, agent); err != nil {
+		return err
+	}
+	if who.Owner == owner {
+		fmt.Fprintln(e.Out, "   Already done; carrying on.")
+	} else {
+		if err := pause(); err != nil {
+			return err
+		}
+		if err := compareEmoji(e, agent, owner); err != nil {
+			return err
+		}
+		fmt.Fprintln(e.Out, "   Verified.")
+	}
+
+	step(5, "Starting the agent.")
+	if _, err := call(e, rootd.Request{Op: "start", Agent: agent}); err != nil && !strings.Contains(err.Error(), "already running") {
+		return err
+	}
+	sshFilter(e, agent, "start")
+	fmt.Fprintf(e.Out, "\n%s is ready. Say hello in the room; it should answer.\n", agent)
+	return nil
+}
+
+type identity struct {
+	LoggedIn bool   `json:"logged_in"`
+	UserID   string `json:"user_id"`
+	DeviceID string `json:"device_id"`
+	Owner    string `json:"owner"`
+}
+
+func whoami(e *Env, agent string) (identity, error) {
+	var id identity
+	_, err := keyholder(e, agent, []string{"whoami"}, "", func(m map[string]any) string {
+		if _, ok := m["logged_in"]; ok {
+			b, _ := json.Marshal(m)
+			json.Unmarshal(b, &id)
+		}
+		return ""
+	})
+	return id, err
+}
+
+// powerWarning warns when the agent's power in its room is a moderator's or
+// more: it could then remove people or change the room's settings. Element's
+// direct chats give the invited account the creator's power, and from room
+// version 12 make it one of the creators, whose power cannot be lowered.
+func powerWarning(level any) string {
+	n, isNumber := level.(float64)
+	if isNumber && n < 50 {
+		return ""
+	}
+	if !isNumber {
+		return "Note: the agent is one of the room's creators, as Element makes it in a direct chat, so it could remove people or change the room's settings, " +
+			"and a creator's power cannot be lowered. Only " + name.Command() + " acts for the agent in Matrix, and the agent stops acting in the room if its members or settings change."
+	}
+	return fmt.Sprintf("Note: the agent has power level %d in the room, so it could remove people or change the room's settings. "+
+		"If you would rather it could not, in Element open the room's settings, choose Roles & Permissions, and lower its level to 0.", int(n))
+}
+
+// compareEmoji has the owner and the agent compare emoji once, so that each
+// trusts the other.
+func compareEmoji(e *Env, agent, owner string) error {
+	verified := false
+	_, err := keyholder(e, agent, []string{"verify", owner}, "", func(m map[string]any) string {
+		switch m["type"] {
+		case "power":
+			if w := powerWarning(m["level"]); w != "" {
+				fmt.Fprintln(e.Out, "   "+w)
+			}
+		case "waiting":
+			fmt.Fprintf(e.Out, "   %s\n", m["message"])
+		case "refused":
+			fmt.Fprintf(e.Out, "   %s\n", m["reason"])
+		case "emoji":
+			fmt.Fprintln(e.Out, "   The agent shows these emoji:")
+			list, _ := m["emoji"].([]any)
+			for _, x := range list {
+				em, _ := x.(map[string]any)
+				fmt.Fprintf(e.Out, "      %s  %s\n", em["symbol"], em["description"])
+			}
+			if strings.EqualFold(ask(e, "   Does Element show the same emoji, in the same order? Type yes or no: "), "yes") {
+				return "yes"
+			}
+			return "no"
+		case "verified":
+			verified = true
+		}
+		return ""
+	})
+	if err != nil || !verified {
+		return fail("the emoji comparison did not finish", "compare the emoji again: "+name.Command()+" verify "+agent)
+	}
+	return nil
+}
+
+// verify compares emoji with the owner again, as after the owner resets
+// their identity, when the agent holds the owner's messages until it does.
+// The agent is stopped for the comparison and started again after it.
+func verify(args []string, e *Env) error {
+	if err := need(args, 1, "the agent's name"); err != nil {
+		return err
+	}
+	agent := args[0]
+	cfg, err := loadConfig(e)
+	if err != nil {
+		return err
+	}
+	owner := cfg.Owner
+	running := false
+	if st, err := call(e, rootd.Request{Op: "status"}); err == nil {
+		for _, a := range st.Agents {
+			if a.Name == agent {
+				running = a.Running
+				if a.Owner != "" {
+					owner = a.Owner
+				}
+			}
+		}
+	}
+	if running {
+		fmt.Fprintf(e.Out, "Stopping %s for the comparison.\n", agent)
+		if _, err := call(e, rootd.Request{Op: "stop", Agent: agent}); err != nil {
+			return err
+		}
+	}
+	if err := compareEmoji(e, agent, owner); err != nil {
+		return err
+	}
+	fmt.Fprintln(e.Out, "   Verified.")
+	if running {
+		if _, err := call(e, rootd.Request{Op: "start", Agent: agent}); err != nil {
+			return err
+		}
+		sshFilter(e, agent, "start")
+		fmt.Fprintf(e.Out, "%s started again.\n", agent)
+	}
+	return nil
+}
+
+// makeAccount makes the agent's Matrix account with the homeserver's
+// registration secret, and returns the password it chose, which it shows
+// once. If the account exists already, it returns no password, so that
+// the owner is asked for it.
+func makeAccount(e *Env, homeserver, secretFile, account string) (string, error) {
+	user, err := register.Localpart(account)
+	if err != nil {
+		return "", fail(err.Error(), "give --account as @agent:server")
+	}
+	secret, warning, err := register.ReadSecret(secretFile)
+	if err != nil {
+		return "", fail("reading the registration secret: "+err.Error(),
+			"give a file holding the homeserver's registration_shared_secret, readable by you")
+	}
+	if warning != "" {
+		fmt.Fprintf(e.Err, "warning: %s\n", warning)
+	}
+	pw := register.NewPassword()
+	id, err := register.Account(context.Background(), homeserver, secret, user, pw)
+	switch {
+	case errors.Is(err, register.ErrInUse):
+		fmt.Fprintf(e.Out, "   The account %s exists already.\n", account)
+		return "", nil
+	case err != nil && id == "":
+		return "", fail("making the account "+account+": "+err.Error(), "check the secret and the homeserver's address")
+	case id != account:
+		return "", fail(fmt.Sprintf("the homeserver made %s, not %s", id, account),
+			"give --account with the homeserver's own server name")
+	}
+	if err != nil {
+		fmt.Fprintf(e.Err, "warning: %v\n", err)
+	}
+	fmt.Fprintf(e.Out, "   Made the account %s. Its password, shown only now; keep it in your password store:\n\n      %s\n\n", account, pw)
+	return pw, nil
+}
+
+// recoverIdentity logs in to an account that has an identity already, as
+// when the agent was made before, and recovers that identity with the
+// recovery key shown then. Recovery also restores the agent's trust in its
+// owner, so no new comparison of emoji is needed.
+func recoverIdentity(e *Env, agent, account, owner, pw string) (map[string]any, error) {
+	fmt.Fprintf(e.Out, "   The account %s already has an identity, from when the agent was made before.\n", account)
+	key, err := e.Password("   Its recovery key, shown then: ")
+	if err != nil {
+		return nil, err
+	}
+	var result map[string]any
+	var logged []string
+	code, err := keyholder(e, agent, []string{"recover", account, name.DeviceName(agent, "key holder"), owner}, pw+"\n"+strings.TrimSpace(key),
+		func(m map[string]any) string {
+			if l, ok := m["log"].(string); ok {
+				logged = append(logged, l)
+			} else if m["recovered"] == true {
+				result = m
+			}
+			return ""
+		})
+	if err != nil || code != 0 || result == nil {
+		return nil, fail("recovering the agent's identity failed: "+strings.Join(logged, "; "),
+			"check the recovery key, then run "+name.Command()+" new again")
+	}
+	fmt.Fprintf(e.Out, "   Recovered the identity, as %s on device %s.\n", result["user_id"], result["device_id"])
+	return result, nil
+}

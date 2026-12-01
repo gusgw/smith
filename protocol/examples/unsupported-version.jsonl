@@ -1,0 +1,4 @@
+{"note": "A bridge that speaks only a version the key holder does not is refused, and the key holder closes the connection."}
+{"from": "bridge", "line": {"type": "hello", "versions": [9]}}
+{"from": "keyholder", "line": {"type": "error", "code": "unsupported_version", "message": "this key holder speaks version 1"}}
+{"close": true}

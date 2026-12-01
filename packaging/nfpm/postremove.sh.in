@@ -1,0 +1,6 @@
+#!/bin/sh
+# After removal, not after an upgrade: dpkg gives "remove" or "purge", rpm
+# gives 0.
+case "$1" in
+remove | purge | 0) echo "The agents' records are kept in /var/lib/@NAME@, and the configuration in /etc/@NAME@." ;;
+esac

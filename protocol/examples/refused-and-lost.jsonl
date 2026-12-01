@@ -1,0 +1,5 @@
+{"note": "Refused and lost messages are reported and never delivered; they need no ack."}
+{"from": "bridge", "line": {"type": "hello", "versions": [1]}}
+{"from": "keyholder", "line": {"type": "welcome", "version": 1, "user_id": "@agent:example.org", "device_id": "KEYHOLDER1", "owner": "@owner:example.org"}}
+{"from": "keyholder", "line": {"type": "refused", "room": "!room:example.org", "event_id": "$m3", "reason": "replay of $m1"}}
+{"from": "keyholder", "line": {"type": "lost", "room": "!room:example.org", "event_id": "$m4", "reason": "cannot decrypt yet: the room key has not arrived"}}

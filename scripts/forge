@@ -1,0 +1,28 @@
+#!/bin/bash
+# Open issues, pull requests and comments on a Forgejo or Gitea forge.
+#
+#   FORGE_API=https://HOST/api/v1/repos/OWNER/REPO
+#   FORGE_TOKEN_FILE=/path/to/token
+#   scripts/forge issue TITLE BODY_FILE
+#   scripts/forge pr HEAD BASE TITLE BODY_FILE
+#   scripts/forge comment NUMBER BODY_FILE
+#
+# The token is read at each request and passed to curl through a pipe,
+# never on a command line.
+set -euo pipefail
+: "${FORGE_API:?set FORGE_API}" "${FORGE_TOKEN_FILE:?set FORGE_TOKEN_FILE}"
+
+request() {  # METHOD PATH JSON
+    printf 'header = "Authorization: token %s"\n' "$(tr -d '\n' < "$FORGE_TOKEN_FILE")" |
+        curl -sS --fail-with-body -K - -X "$1" -H 'Content-Type: application/json' \
+             --data-binary "$3" "$FORGE_API$2"
+}
+json() { python3 -c 'import json,sys; print(json.dumps(dict(zip(sys.argv[1::2], sys.argv[2::2]))))' "$@"; }
+show() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("number", ""), d.get("html_url", ""))'; }
+
+case "${1:-}" in
+issue)   request POST /issues "$(json title "$2" body "$(cat "$3")")" | show ;;
+pr)      request POST /pulls "$(json head "$2" base "$3" title "$4" body "$(cat "$5")")" | show ;;
+comment) request POST "/issues/$2/comments" "$(json body "$(cat "$3")")" | show ;;
+*)       sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
