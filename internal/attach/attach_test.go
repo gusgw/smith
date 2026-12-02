@@ -66,3 +66,35 @@ func TestAttachRelaysATerminal(t *testing.T) {
 		t.Fatalf("exit status %d", code)
 	}
 }
+
+// With RefuseInside, a connection from a process the server can see, that
+// is from inside its own box, is closed without starting anything; the
+// kernel reports processes outside the box as 0, which a test cannot make.
+func TestAttachRefusesAConnectionFromInside(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "a.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	started := filepath.Join(dir, "started")
+	s := &Server{Command: func(term string) *exec.Cmd {
+		return exec.Command("touch", started)
+	}, Log: t.Logf, RefuseInside: true}
+	go s.Serve(l)
+	c, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	WriteFrame(c, Term, []byte("vt100"))
+	WriteFrame(c, Resize, ResizePayload(24, 80))
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	if kind, _, err := ReadFrame(c); err == nil {
+		t.Fatalf("the server answered (frame kind %d)", kind)
+	}
+	if _, err := os.Stat(started); err == nil {
+		t.Fatal("a command was started")
+	}
+}

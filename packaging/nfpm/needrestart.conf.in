@@ -1,0 +1,9 @@
+# Written by the @NAME@ package, in the Perl that needrestart reads.
+#
+# After an upgrade, needrestart restarts every service whose programs were
+# replaced. An agent's services instead go on with their old programs until
+# "@NAME@ restart", which starts them again with settings that match the new
+# programs; restarted alone, the box would start the new supervisor with the
+# old settings, and the agent would stop. "@NAME@ status" and "@NAME@ doctor"
+# name an agent still running older programs.
+$nrconf{override_rc}{qr(^@NAME@-(box|bridge|matrix)@)} = 0;

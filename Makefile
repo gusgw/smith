@@ -29,6 +29,7 @@ build:
 	$(GOBUILD) -o bin/$(NAME)-bridge ./cmd/bridge
 	$(GOBUILD) -o bin/$(NAME)-ssh ./cmd/sshfilter
 	$(GOBUILD) -o bin/$(NAME)-supervisor ./cmd/supervisor
+	$(GOBUILD) -o bin/$(NAME)-restrict ./cmd/restrict
 	cd matrix && $(KH_BUILD)
 	cp $(KH_OUT) bin/$(NAME)-matrix
 	$(KH_CHECK)
@@ -79,7 +80,7 @@ RELEASE := $(NAME)-$(VERSION)-linux-x86_64
 
 release: build
 	rm -rf dist/$(RELEASE) && mkdir -p dist/$(RELEASE)/bin
-	cp bin/$(NAME) bin/$(NAME)d bin/$(NAME)-bridge bin/$(NAME)-matrix bin/$(NAME)-supervisor bin/$(NAME)-ssh dist/$(RELEASE)/bin/
+	cp bin/$(NAME) bin/$(NAME)d bin/$(NAME)-bridge bin/$(NAME)-matrix bin/$(NAME)-supervisor bin/$(NAME)-restrict bin/$(NAME)-ssh dist/$(RELEASE)/bin/
 	cp scripts/install.sh scripts/uninstall.sh README.md LICENSE docs/GUIDE.md docs/SECURITY-MODEL.md docs/CONFIGURATION.md dist/$(RELEASE)/
 	sed 's/@VERSION@/$(VERSION)/' packaging/guix/guix.scm > dist/$(RELEASE)/guix.scm
 	tar -C dist --owner=0 --group=0 -czf dist/$(RELEASE).tar.gz $(RELEASE)
@@ -98,7 +99,7 @@ packages: release
 	rm -rf dist/pkg
 	for p in deb:/usr/lib rpm:/usr/libexec; do \
 	  mkdir -p dist/pkg/$${p%%:*}; \
-	  for f in nfpm.yaml postinstall.sh preremove.sh postremove.sh; do \
+	  for f in nfpm.yaml postinstall.sh preremove.sh postremove.sh needrestart.conf; do \
 	    sed -e 's/@NAME@/$(NAME)/g' -e 's/@VERSION@/$(VERSION)/g' -e 's/@RELEASE@/$(RELEASE)/g' \
 	        -e 's/@MAINTAINER@/$(MAINTAINER)/g' -e "s|@LIBDIR@|$${p#*:}/$(NAME)|g" \
 	        -e "s|@PKG@|dist/pkg/$${p%%:*}|g" packaging/nfpm/$$f.in > dist/pkg/$${p%%:*}/$$f; done; \

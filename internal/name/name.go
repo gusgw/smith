@@ -39,6 +39,10 @@ func SSHFilter() string { return Name + "-ssh" }
 // starts OpenCode.
 func Supervisor() string { return Name + "-supervisor" }
 
+// Restrict is the program that restricts the agent's commands and OpenCode
+// inside a box.
+func Restrict() string { return Name + "-restrict" }
+
 // KeyHolder is the per-agent Matrix key holder.
 func KeyHolder() string { return Name + "-matrix" }
 

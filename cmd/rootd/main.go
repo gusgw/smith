@@ -74,6 +74,7 @@ func main() {
 		StateDir: *state, RunDir: *run, GroupID: gid, Config: cfg,
 		// The supervisor is installed beside the root service.
 		Supervisor: filepath.Join(filepath.Dir(self), name.Supervisor()),
+		Restrict:   filepath.Join(filepath.Dir(self), name.Restrict()),
 		TokensDir:  filepath.Join(name.ConfigDir(), "tokens"),
 		Accounts:   rootd.SystemAccounts{R: engine.Exec{}},
 		Units:      engine.Exec{},

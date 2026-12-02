@@ -3,14 +3,16 @@ package bridge
 import (
 	"strings"
 
+	"smith/internal/box"
 	"smith/internal/opencode"
 )
 
 // The default permission rules: the agent may
 // read, edit and run commands in its box without asking, since the box is
 // what limits it; it may not read or edit a file called secrets.txt or
-// anything in a folder called private/; and a short list of destructive
-// commands asks the owner first.
+// anything in a folder called private/, nor touch the program's own folders
+// in the box, OpenCode's among them, with its file tools; and a short list
+// of destructive commands asks the owner first.
 //
 // OpenCode matches each rule as a whole-string pattern in which * matches
 // anything, the last matching rule decides, and any matching deny wins.
@@ -24,6 +26,20 @@ var askCommands = []string{
 
 // secretPaths are files the agent's file tools may not touch.
 var secretPaths = []string{"secrets.txt", "*/secrets.txt", "private/*", "*/private/*", "private", "*/private"}
+
+// ownPaths are the program's own folders in the box, OpenCode's among them,
+// and other processes' files under /proc, none of which the agent's file
+// tools need.
+// OpenCode runs those tools itself, outside the restriction on the agent's
+// commands, and matches its rules against the path as written, so these
+// rules shut the direct way in but not a way through a link.
+var ownPaths = func() []string {
+	var out []string
+	for _, d := range []string{box.Secrets, box.Config, box.Data, box.Attach, "/proc"} {
+		out = append(out, d, d+"/*")
+	}
+	return out
+}()
 
 // DefaultRules returns the rules every session starts with, the owner's
 // standing permissions (allow grants, each ACTION:PATTERN), and the commands
@@ -46,6 +62,11 @@ func DefaultRules(standing, allowedCommands []string) []opencode.Rule {
 	}
 	for _, p := range secretPaths {
 		for _, action := range []string{"read", "edit"} {
+			rules = append(rules, opencode.Rule{Action: action, Resource: p, Effect: "deny"})
+		}
+	}
+	for _, p := range ownPaths {
+		for _, action := range []string{"read", "edit", "glob", "grep"} {
 			rules = append(rules, opencode.Rule{Action: action, Resource: p, Effect: "deny"})
 		}
 	}

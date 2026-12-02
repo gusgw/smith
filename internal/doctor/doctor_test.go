@@ -8,7 +8,7 @@ import (
 )
 
 // machine stands in for a machine with the given files and systemd output.
-func machine(files map[string]string, systemd string, nspawn bool) System {
+func machine(files map[string]string, systemd string, nspawn bool, landlock int) System {
 	return System{
 		ReadFile: func(p string) ([]byte, error) {
 			if s, ok := files[p]; ok {
@@ -28,6 +28,7 @@ func machine(files map[string]string, systemd string, nspawn bool) System {
 			}
 			return "", errors.New("not found")
 		},
+		Landlock: func() int { return landlock },
 	}
 }
 
@@ -38,11 +39,11 @@ var good = map[string]string{
 }
 
 func TestAGoodMachineHasNoProblems(t *testing.T) {
-	fs := Machine(machine(good, "systemd 257 (257.9-1)\n+PAM +AUDIT\n", true))
+	fs := Machine(machine(good, "systemd 257 (257.9-1)\n+PAM +AUDIT\n", true, 7))
 	if p := Problems(fs); len(p) != 0 {
 		t.Fatalf("problems on a good machine: %+v", p)
 	}
-	if len(fs) != 5 || !strings.Contains(fs[0].What, "systemd 257") {
+	if len(fs) != 6 || !strings.Contains(fs[0].What, "systemd 257") || !strings.Contains(fs[5].What, "Landlock, version 7") {
 		t.Fatalf("findings %+v", fs)
 	}
 }
@@ -54,9 +55,9 @@ func TestEveryProblemIsNamedWithItsFix(t *testing.T) {
 		"/proc/sys/user/max_user_namespaces": "0\n",
 		"/proc/self/status":                  "Name:\tx\n",
 	}
-	p := Problems(Machine(machine(bad, "systemd 252 (252.39-1)\n", false)))
+	p := Problems(Machine(machine(bad, "systemd 252 (252.39-1)\n", false, 3)))
 	want := []string{"systemd 252 is too old", "systemd-nspawn is not installed", "lack the memory, cpu, pids",
-		"user namespaces are switched off", "no system-call filtering"}
+		"user namespaces are switched off", "no system-call filtering", "Landlock is version 3"}
 	if len(p) != len(want) || len(Blocking(p)) != len(want)-1 || !p[2].Warn {
 		t.Fatalf("problems %+v", p)
 	}
@@ -65,8 +66,9 @@ func TestEveryProblemIsNamedWithItsFix(t *testing.T) {
 			t.Errorf("problem %d: %+v, want %q with a fix", i, p[i], w)
 		}
 	}
-	if p := Problems(Machine(machine(map[string]string{}, "", true))); len(p) != 4 ||
-		!strings.Contains(p[0].What, "systemd was not found") || !strings.Contains(p[1].What, "unified hierarchy") {
+	if p := Problems(Machine(machine(map[string]string{}, "", true, 0))); len(p) != 5 ||
+		!strings.Contains(p[0].What, "systemd was not found") || !strings.Contains(p[1].What, "unified hierarchy") ||
+		!strings.Contains(p[4].What, "Landlock is missing or switched off") {
 		t.Fatalf("without systemd or control groups: %+v", p)
 	}
 }

@@ -37,6 +37,11 @@ type Spec struct {
 const (
 	SystemCallFilter = "~@mount @reboot @swap @raw-io @obsolete @cpu-emulation @keyring @module @clock"
 	AddressFamilies  = "AF_UNIX AF_INET AF_INET6 AF_NETLINK"
+	// LandlockCalls are the system calls the restriction inside the box
+	// makes, added to nspawn's own list of allowed calls: systemd 255's
+	// nspawn, in Ubuntu 24.04, leaves them out and refuses them (found on
+	// Ubuntu), where later ones allow them.
+	LandlockCalls = "landlock_create_ruleset landlock_add_rule landlock_restrict_self"
 )
 
 // NspawnArgs is the systemd-nspawn command line. The box shares the host's
@@ -53,6 +58,7 @@ func (s Spec) NspawnArgs() []string {
 		"--private-users=identity",
 		"--no-new-privileges=yes",
 		"--system-call-filter=" + SystemCallFilter,
+		"--system-call-filter=" + LandlockCalls,
 	}
 	if !s.NoAddressFamiliesOption {
 		args = append(args, "--restrict-address-families="+AddressFamilies)

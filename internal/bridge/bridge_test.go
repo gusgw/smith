@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"smith/internal/box"
 	"smith/internal/khproto"
 )
 
@@ -579,6 +580,13 @@ func TestDefaultRulesMimicTheBoxLauncher(t *testing.T) {
 		{"shell", "make test-all", "allow"},
 		{"read", "/home/o/private/plans.md", "deny"},
 		{"execute", "anything", "deny"},
+		{"read", box.PasswordFile, "deny"},
+		{"read", box.ModelTokenFile, "deny"},
+		{"edit", box.Data + "/data/opencode/opencode.db", "deny"},
+		{"grep", box.Data, "deny"},
+		{"glob", box.Config, "deny"},
+		{"read", "/proc/1/environ", "deny"},
+		{"read", "/home/o/work/notes/proc", "allow"},
 	} {
 		if got := effect(c.action, c.resource); got != c.want {
 			t.Errorf("%s %q: %s, want %s", c.action, c.resource, got, c.want)

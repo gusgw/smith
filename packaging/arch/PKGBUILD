@@ -47,7 +47,7 @@ build() {
 package() {
   cd "$pkgname"
   install -d "$pkgdir/usr/lib/$pkgname" "$pkgdir/usr/bin"
-  for p in "$pkgname" "${pkgname}d" "$pkgname-bridge" "$pkgname-matrix" "$pkgname-supervisor" "$pkgname-ssh"; do
+  for p in "$pkgname" "${pkgname}d" "$pkgname-bridge" "$pkgname-matrix" "$pkgname-supervisor" "$pkgname-restrict" "$pkgname-ssh"; do
     install -m 0755 "bin/$p" "$pkgdir/usr/lib/$pkgname/$p"
   done
   install -m 0755 scripts/uninstall.sh "$pkgdir/usr/lib/$pkgname/uninstall.sh"

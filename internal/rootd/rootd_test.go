@@ -20,6 +20,7 @@ import (
 	"smith/internal/config"
 	"smith/internal/name"
 	"smith/internal/opencode"
+	"smith/internal/restrict"
 	"smith/internal/units"
 )
 
@@ -276,7 +277,7 @@ func TestStartPreparesOpenCode(t *testing.T) {
 				port, _ = strconv.Atoi(v)
 			}
 		}
-		if port < firstPort || ports[port] {
+		if port < restrict.FirstPort || ports[port] {
 			t.Fatalf("%s: port %d", agent, port)
 		}
 		ports[port] = true

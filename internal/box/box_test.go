@@ -57,7 +57,8 @@ func TestStartArgumentsCarryTheIsolation(t *testing.T) {
 		"--unit=m-box@x.service", "--property=Type=notify", "--property=Delegate=yes", "--property=DevicePolicy=closed",
 		"--property=ExecStopPost=systemd-nspawn --cleanup --directory=/run/m/boxes/x/root --machine=m-x", "--as-pid2",
 		"systemd-nspawn", "--keep-unit", "--private-users=identity", "--no-new-privileges=yes",
-		"--system-call-filter=" + SystemCallFilter, "--restrict-address-families=" + AddressFamilies,
+		"--system-call-filter=" + SystemCallFilter, "--system-call-filter=" + LandlockCalls,
+		"--restrict-address-families=" + AddressFamilies,
 		"--bind-ro=/usr", "--bind=/srv/w:/home/alice/w", "--bind-ro=/lib:/lib",
 	} {
 		if !slices.Contains(args, want) {

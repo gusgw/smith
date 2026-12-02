@@ -20,6 +20,25 @@ own user id inside a user namespace.
   like, with a short list of socket families, and with no devices but
   terminals.
 - **Limits.** You can cap the box's memory and processor time with grants.
+- **What the agent's commands cannot reach.** Every command the agent runs
+  is restricted by the kernel's Landlock feature, and nothing it starts can
+  lift the restriction. A command cannot read OpenCode's password, its
+  settings, its standing instructions, its database or the model key, and
+  cannot make or change anything in OpenCode's folders. It cannot read
+  another process's memory or start-up environment, and cannot connect to
+  any agent's OpenCode server. On Linux 6.12 or later, it also cannot reach
+  the host's abstract sockets, a kind of local socket that the box would
+  otherwise share with the host; on older kernels, such as Ubuntu 24.04's
+  6.8, it can.
+  Folder names can still be listed. OpenCode itself cannot read the
+  password file, which it is given at start. A terminal can be attached
+  only from the host, never from inside the box. When the box starts, a
+  test command checks all of this from inside, and the agent does not start
+  if any check fails. `smith doctor` checks that the kernel's Landlock is
+  version 4 or later (Linux 6.7).
+- **A side effect.** Because each command is restricted on its own, a
+  command cannot trace or debug a process that an earlier command started,
+  for example with `strace -p` or `gdb -p`, and cannot read its environment.
 
 ## Keys and secrets
 
@@ -53,11 +72,17 @@ own user id inside a user namespace.
 
 - **An approval is oversight, not enforcement.** When the agent asks
   permission in the room, your answer is passed to OpenCode, the program
-  that runs the agent inside the box. The agent's own commands run in the
-  same box as OpenCode, and could in principle reach OpenCode's password and
-  files and answer a request themselves. Treat a request in the room as
-  protection against mistakes, not against an agent set on doing something.
-  The box is the boundary that holds.
+  that runs the agent inside the box. The agent's commands can no longer
+  reach OpenCode's password or files. But OpenCode's own file tools, which
+  read and edit files for the agent, run inside OpenCode with its access, and
+  they follow links: a link the agent makes in its folder could let them
+  change OpenCode's database, where its rules are kept, or reach OpenCode's
+  own start-up environment, which holds its password; OpenCode's tools
+  refuse to show that only because it is a binary file. Nothing in the box
+  could use the password, since no OpenCode server can be reached from
+  inside. Treat a request in
+  the room as protection against mistakes, not against an agent set on
+  doing something. The box is the boundary that holds.
 - **The agent acts without asking by default.** It reads, edits and runs
   commands in its box without asking you. Only a short list of commands that
   could do great harm, such as a force push, asks first. Rules that keep the
@@ -66,8 +91,11 @@ own user id inside a user namespace.
 - **The network is open.** The box shares the host's network, so the agent
   can reach whatever your machine can, on your local network and on the
   internet.
-- **The agent can read its model key.** The key for the language model is a
-  file in the box. Give each agent its own key, with a spending limit.
+- **The agent's file tools can read its model key.** The key for the
+  language model is a file in the box. The agent's commands cannot read it,
+  and its file tools are refused the file by name, but OpenCode needs the
+  key, so they could reach it through a link. Give each agent its own key,
+  with a spending limit.
 - **The model provider sees what the agent sees.** Everything the agent
   sends to the model, which includes your messages and the files it reads,
   goes to the model endpoint you configure.

@@ -1,7 +1,8 @@
 // Package doctor checks what an agent's box needs of the machine: systemd
 // recent enough, systemd-nspawn, the unified control-group hierarchy with
-// the controllers that limits use, user namespaces and system-call
-// filtering. Set-up runs these checks before it asks anything, and the
+// the controllers that limits use, user namespaces, system-call filtering,
+// and the kernel's Landlock, which restricts OpenCode and the agent's
+// commands inside each box. Set-up runs these checks before it asks anything, and the
 // doctor command runs them with its checks of the installation. Every check
 // runs, so that every problem is named at once, each with what fixes it.
 package doctor
@@ -13,6 +14,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"smith/internal/restrict"
 )
 
 // MinSystemd is the oldest systemd whose settings the boxes use: the box's
@@ -39,6 +42,8 @@ type System struct {
 	ReadFile func(path string) ([]byte, error)
 	Run      func(name string, args ...string) ([]byte, error)
 	LookPath func(file string) (string, error)
+	// Landlock is the kernel's Landlock version, 0 if it has none.
+	Landlock func() int
 }
 
 // Local is this machine.
@@ -47,6 +52,7 @@ func Local() System {
 		ReadFile: os.ReadFile,
 		Run:      func(name string, args ...string) ([]byte, error) { return exec.Command(name, args...).Output() },
 		LookPath: exec.LookPath,
+		Landlock: restrict.ABI,
 	}
 }
 
@@ -107,6 +113,17 @@ func Machine(s System) []Finding {
 	} else {
 		out = append(out, problem("this kernel has no system-call filtering (seccomp), which every box uses",
 			"use a kernel built with seccomp, as distributions' kernels are"))
+	}
+
+	switch v := s.Landlock(); {
+	case v == 0:
+		out = append(out, problem("the kernel's Landlock is missing or switched off; it restricts OpenCode and the agent's commands, and agents do not start without it",
+			"use a kernel with Landlock among its security modules: /sys/kernel/security/lsm lists them, and the kernel's lsm= boot setting chooses them"))
+	case v < restrict.NetABI:
+		out = append(out, problem(fmt.Sprintf("the kernel's Landlock is version %d; version %d (Linux 6.7) or later is needed to keep the agent's commands away from OpenCode's port", v, restrict.NetABI),
+			"upgrade the kernel"))
+	default:
+		out = append(out, ok(fmt.Sprintf("the kernel's Landlock, version %d", v)))
 	}
 	return out
 }

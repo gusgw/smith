@@ -10,7 +10,10 @@ import (
 // mounted read-only and project settings are switched off (see Env), so the
 // agent cannot change them. They name one OpenAI-compatible model
 // endpoint, and turn off sharing, updates, plugins and outside tool
-// servers.
+// servers. They also turn off what would have OpenCode run programs of
+// its own on the agent's files, outside the restriction on the agent's
+// commands: undo snapshots, which run git into OpenCode's own folder,
+// formatters and language servers.
 type Settings struct {
 	BaseURL string // the endpoint, ending in /v1
 	APIKey  string // "none" if the endpoint needs no key; ignored if TokenFile is set
@@ -22,6 +25,9 @@ type Settings struct {
 	// Instructions are files OpenCode loads at the start of every session:
 	// the standing context.
 	Instructions []string
+	// Shell is the shell OpenCode runs commands with, if not the bash it
+	// finds first.
+	Shell string
 }
 
 // ProviderID is the name the settings give the endpoint; OpenCode refers to
@@ -43,11 +49,17 @@ func (s Settings) JSON() ([]byte, error) {
 				"models":   map[string]any{s.Model: map[string]any{"name": s.Model}},
 			},
 		},
-		"model":   ProviderID + "/" + s.Model,
-		"update":  "disable",
-		"share":   "disabled",
-		"plugins": []any{},
-		"mcp":     map[string]any{"servers": map[string]any{}},
+		"model":     ProviderID + "/" + s.Model,
+		"update":    "disable",
+		"share":     "disabled",
+		"plugins":   []any{},
+		"mcp":       map[string]any{"servers": map[string]any{}},
+		"snapshots": false,
+		"formatter": false,
+		"lsp":       false,
+	}
+	if s.Shell != "" {
+		settings["shell"] = s.Shell
 	}
 	if len(s.Instructions) > 0 {
 		settings["instructions"] = s.Instructions
@@ -57,8 +69,9 @@ func (s Settings) JSON() ([]byte, error) {
 
 // CheckSettings refuses settings that would let anyone reach OpenCode
 // except through the bridge: sharing, updates, plugins or outside tool
-// servers switched on, or any remote-access setting. The root service
-// checks the settings at every start.
+// servers switched on, or any remote-access setting; and settings that
+// would have OpenCode run programs of its own on the agent's files. The
+// root service checks the settings at every start.
 func CheckSettings(b []byte) error {
 	var s map[string]any
 	if err := json.Unmarshal(b, &s); err != nil {
@@ -83,6 +96,11 @@ func CheckSettings(b []byte) error {
 		problems = append(problems, "mcp must say there are no servers")
 	} else if servers, ok := m["servers"].(map[string]any); !ok || len(servers) > 0 {
 		problems = append(problems, "mcp must have no servers; the bridge's tool connection is the only one")
+	}
+	for _, key := range []string{"snapshots", "formatter", "lsp"} {
+		if s[key] != false {
+			problems = append(problems, key+" must be false")
+		}
 	}
 	if len(problems) > 0 {
 		return fmt.Errorf("refusing the agent's OpenCode settings: %s", strings.Join(problems, "; "))

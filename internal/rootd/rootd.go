@@ -175,6 +175,9 @@ type Server struct {
 	// Supervisor is the supervisor program, which runs first in each box
 	// and starts OpenCode.
 	Supervisor string
+	// Restrict is the program that restricts OpenCode and the agent's
+	// commands inside each box.
+	Restrict string
 	// TokensDir holds each agent's own model token, by name.
 	TokensDir string
 	// Accounts makes each agent's system accounts; nil in tests of the box

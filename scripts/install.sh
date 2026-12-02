@@ -20,12 +20,12 @@ fi
 NAME=$1
 PREFIX=${2:-/usr/local}
 [[ $EUID -eq 0 ]] || { echo "run it with sudo" >&2; exit 1; }
-for p in "$NAME" "${NAME}d" "$NAME-bridge" "$NAME-matrix" "$NAME-supervisor" "$NAME-ssh"; do
+for p in "$NAME" "${NAME}d" "$NAME-bridge" "$NAME-matrix" "$NAME-supervisor" "$NAME-restrict" "$NAME-ssh"; do
     [[ -x "$BIN/$p" ]] || { echo "$BIN/$p is missing; run make build first" >&2; exit 1; }
 done
 LIB="$PREFIX/lib/$NAME"
 install -d -m 0755 "$LIB" "$PREFIX/bin"
-for p in "$NAME" "${NAME}d" "$NAME-bridge" "$NAME-matrix" "$NAME-supervisor" "$NAME-ssh"; do
+for p in "$NAME" "${NAME}d" "$NAME-bridge" "$NAME-matrix" "$NAME-supervisor" "$NAME-restrict" "$NAME-ssh"; do
     install -m 0755 "$BIN/$p" "$LIB/$p"
     echo "installed $LIB/$p"
 done

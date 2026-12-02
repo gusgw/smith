@@ -50,9 +50,19 @@ contents:
   - src: dist/@RELEASE@/bin/@NAME@-supervisor
     dst: @LIBDIR@/@NAME@-supervisor
     file_info: {mode: 0755}
+  - src: dist/@RELEASE@/bin/@NAME@-restrict
+    dst: @LIBDIR@/@NAME@-restrict
+    file_info: {mode: 0755}
   - src: dist/@RELEASE@/bin/@NAME@-ssh
     dst: @LIBDIR@/@NAME@-ssh
     file_info: {mode: 0755}
+  # Ubuntu's needrestart would restart an agent's services after an upgrade,
+  # which they must not be (see the file).
+  - src: @PKG@/needrestart.conf
+    dst: /etc/needrestart/conf.d/@NAME@.conf
+    type: config
+    packager: deb
+    file_info: {mode: 0644}
   - src: dist/@RELEASE@/uninstall.sh
     dst: @LIBDIR@/uninstall.sh
     file_info: {mode: 0755}

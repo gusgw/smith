@@ -101,6 +101,11 @@ type Server struct {
 	Command func(term string) *exec.Cmd
 	// Log reports each attachment.
 	Log func(format string, args ...any)
+	// RefuseInside refuses connections from inside the server's own box,
+	// so that only `attach` on the host can open a terminal, never the
+	// agent's commands. The kernel reports a connecting process's id as
+	// seen from the server's box, and as 0 for a process outside it.
+	RefuseInside bool
 }
 
 // Serve answers connections on l until it is closed.
@@ -119,6 +124,12 @@ func (s *Server) Serve(l net.Listener) error {
 
 func (s *Server) serve(c net.Conn) {
 	defer c.Close()
+	if s.RefuseInside {
+		if pid, err := peerPID(c); err != nil || pid != 0 {
+			s.Log("attach: refused a terminal from inside the box (process %d)", pid)
+			return
+		}
+	}
 	// The client may give its terminal's type, then gives its window's
 	// size.
 	termType := "xterm-256color"
@@ -200,4 +211,28 @@ func (s *Server) serve(c net.Conn) {
 	}
 	s.Log("detached process %d: exit status %d", cmd.Process.Pid, code)
 	send(Exit, binary.BigEndian.AppendUint32(nil, uint32(int32(code))))
+}
+
+// peerPID is the id of the process that connected to c, as seen from this
+// process's box: 0 if it is outside the box.
+func peerPID(c net.Conn) (int32, error) {
+	uc, ok := c.(*net.UnixConn)
+	if !ok {
+		return -1, errors.New("not a Unix socket")
+	}
+	raw, err := uc.SyscallConn()
+	if err != nil {
+		return -1, err
+	}
+	var cred *unix.Ucred
+	var credErr error
+	if err := raw.Control(func(fd uintptr) {
+		cred, credErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	}); err != nil {
+		return -1, err
+	}
+	if credErr != nil {
+		return -1, credErr
+	}
+	return cred.Pid, nil
 }

@@ -13,11 +13,9 @@ import (
 	"smith/internal/box"
 	"smith/internal/name"
 	"smith/internal/opencode"
+	"smith/internal/restrict"
 	"smith/internal/units"
 )
-
-// Ports on 127.0.0.1 from which each agent's OpenCode server gets its own.
-const firstPort, lastPort = 41000, 41999
 
 // allocatePort finds a port no other agent has and nothing listens on.
 func (s *Server) allocatePort() (int, error) {
@@ -28,7 +26,7 @@ func (s *Server) allocatePort() (int, error) {
 			used[a.Port] = true
 		}
 	}
-	for p := firstPort; p <= lastPort; p++ {
+	for p := restrict.FirstPort; p <= restrict.LastPort; p++ {
 		if used[p] {
 			continue
 		}
@@ -39,18 +37,16 @@ func (s *Server) allocatePort() (int, error) {
 		l.Close()
 		return p, nil
 	}
-	return 0, fmt.Errorf("no free port between %d and %d", firstPort, lastPort)
+	return 0, fmt.Errorf("no free port between %d and %d", restrict.FirstPort, restrict.LastPort)
 }
 
-// Inside every box, under the program's own folders.
+// Inside every box, under the program's own folders (see box.Secrets).
 var (
-	boxSecrets = name.RuntimeDir() + "/secrets"
-	boxConfig  = name.RuntimeDir() + "/config"
-	boxData    = name.StateDir() + "/opencode"
-	// boxSSH holds the agent's ssh filter's socket.
-	boxSSH = name.RuntimeDir() + "/ssh"
-	// boxAttach holds the supervisor's socket for attached terminals.
-	boxAttach = name.RuntimeDir() + "/attach"
+	boxSecrets = box.Secrets
+	boxConfig  = box.Config
+	boxData    = box.Data
+	boxSSH     = box.SSH
+	boxAttach  = box.Attach
 )
 
 // BridgePassword is where the root service leaves OpenCode's password for
@@ -85,7 +81,7 @@ func (s *Server) prepareOpenCode(a Agent, owner box.Owner, runDir string) ([]box
 	if err := ownedBy(secrets, 0, owner.GID, 0o750); err != nil {
 		return nil, nil, err
 	}
-	if err := writeFor(filepath.Join(secrets, "opencode-password"), pw, owner.GID); err != nil {
+	if err := writeFor(filepath.Join(secrets, filepath.Base(box.PasswordFile)), pw, owner.GID); err != nil {
 		return nil, nil, err
 	}
 	bridgePw := s.BridgePassword(a.Name)
@@ -102,8 +98,12 @@ func (s *Server) prepareOpenCode(a Agent, owner box.Owner, runDir string) ([]box
 	if model == "" {
 		return nil, nil, fmt.Errorf("the agent has no model and there is no default; set one with the model command")
 	}
+	wrapped, bash, err := restrictBinds(s.Restrict, "/")
+	if err != nil {
+		return nil, nil, err
+	}
 	settings := opencode.Settings{BaseURL: s.Config.Model.Endpoint, Model: model, APIKey: "none",
-		Instructions: []string{boxConfig + "/standing.md"}}
+		Instructions: []string{box.StandingFile}, Shell: bash}
 	tokenFile := s.Config.Model.TokenFile
 	if a.ModelToken != "" {
 		tokenFile = filepath.Join(s.TokensDir, a.ModelToken)
@@ -113,10 +113,10 @@ func (s *Server) prepareOpenCode(a Agent, owner box.Owner, runDir string) ([]box
 		if err != nil {
 			return nil, nil, fmt.Errorf("reading the agent's model token: %w", err)
 		}
-		if err := writeFor(filepath.Join(secrets, "model-token"), strings.TrimSpace(string(token)), owner.GID); err != nil {
+		if err := writeFor(filepath.Join(secrets, filepath.Base(box.ModelTokenFile)), strings.TrimSpace(string(token)), owner.GID); err != nil {
 			return nil, nil, err
 		}
-		settings.TokenFile = boxSecrets + "/model-token"
+		settings.TokenFile = box.ModelTokenFile
 	}
 
 	cfgDir := filepath.Join(runDir, "config")
@@ -133,7 +133,7 @@ func (s *Server) prepareOpenCode(a Agent, owner box.Owner, runDir string) ([]box
 	if err := os.WriteFile(filepath.Join(cfgDir, "opencode", "opencode.jsonc"), b, 0o644); err != nil {
 		return nil, nil, err
 	}
-	if err := os.WriteFile(filepath.Join(cfgDir, "standing.md"), []byte(s.standing(a)), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(cfgDir, filepath.Base(box.StandingFile)), []byte(s.standing(a)), 0o644); err != nil {
 		return nil, nil, err
 	}
 
@@ -151,11 +151,14 @@ func (s *Server) prepareOpenCode(a Agent, owner box.Owner, runDir string) ([]box
 		{Source: data, Target: boxData},
 		{Source: s.Config.OpenCode.Binary, ReadOnly: true},
 		{Source: s.Supervisor, ReadOnly: true},
+		{Source: s.Restrict, ReadOnly: true},
 	}
+	binds = append(binds, wrapped...)
 	env := []string{
 		"SUPERVISOR_OPENCODE=" + s.Config.OpenCode.Binary,
 		"SUPERVISOR_PORT=" + strconv.Itoa(a.Port),
-		"SUPERVISOR_PASSWORD_FILE=" + boxSecrets + "/opencode-password",
+		"SUPERVISOR_PASSWORD_FILE=" + box.PasswordFile,
+		"SUPERVISOR_RESTRICT=" + s.Restrict,
 		"SUPERVISOR_WORKDIR=" + a.Folder,
 		"SUPERVISOR_ATTACH_SOCKET=" + boxAttach + "/" + units.AttachSocketName,
 		"SUPERVISOR_SESSION=" + name.Session(a.Name),
@@ -215,4 +218,46 @@ func ownedBy(path string, uid, gid int, mode os.FileMode) error {
 		}
 	}
 	return os.Chmod(path, mode)
+}
+
+// restrictBinds mounts the restricting program over each wrapped program
+// on the box's search path, and the real program under box.Real, where
+// the restricting program runs it from; a program reached by several
+// names, such as sh as a link to bash or dash, is mounted once, where the
+// links lead. It also returns the first bash on the path, which OpenCode
+// is told to use. host is the host's top folder, "/" except in tests.
+func restrictBinds(program, host string) ([]box.Bind, string, error) {
+	var binds []box.Bind
+	var bash string
+	done := map[string]bool{}
+	for _, prog := range restrict.Wrapped {
+		for _, dir := range restrict.PATH {
+			real, err := filepath.EvalSymlinks(filepath.Join(host, dir, prog))
+			if err != nil {
+				continue
+			}
+			if fi, err := os.Stat(real); err != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+			rel, err := filepath.Rel(host, real)
+			if err != nil || strings.HasPrefix(rel, "..") {
+				continue
+			}
+			inBox := "/" + rel
+			if prog == "bash" && bash == "" {
+				bash = inBox
+			}
+			if done[inBox] {
+				continue
+			}
+			done[inBox] = true
+			binds = append(binds,
+				box.Bind{Source: program, Target: inBox, ReadOnly: true},
+				box.Bind{Source: real, Target: box.Real + inBox, ReadOnly: true})
+		}
+	}
+	if bash == "" {
+		return nil, "", fmt.Errorf("no bash in %s", strings.Join(restrict.PATH, ", "))
+	}
+	return binds, bash, nil
 }

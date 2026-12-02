@@ -8,6 +8,8 @@
 // them is secret. The server's password is read from a file.
 //
 //	SUPERVISOR_OPENCODE        the OpenCode program
+//	SUPERVISOR_RESTRICT        the program that restricts OpenCode and the
+//	                           agent's commands (cmd/restrict)
 //	SUPERVISOR_PORT            the port on 127.0.0.1 chosen for the agent
 //	SUPERVISOR_PASSWORD_FILE   the server password
 //	SUPERVISOR_WORKDIR         the agent's working folder
@@ -16,6 +18,11 @@
 //
 // Every attached terminal runs OpenCode's interface on the agent's session,
 // started here so that it carries the box's restrictions.
+//
+// OpenCode runs under its own restriction, and every command it runs for
+// the agent under the commands' restriction. Before OpenCode first starts,
+// the supervisor proves with a test command that both are in force, and
+// refuses to start OpenCode if they are not.
 package main
 
 import (
@@ -57,6 +64,7 @@ func run() int {
 		return v
 	}
 	bin, port, pwFile, dir := get("SUPERVISOR_OPENCODE"), get("SUPERVISOR_PORT"), get("SUPERVISOR_PASSWORD_FILE"), get("SUPERVISOR_WORKDIR")
+	restrictBin := get("SUPERVISOR_RESTRICT")
 	pw, err := os.ReadFile(pwFile)
 	if err != nil {
 		log.Printf("reading the server password: %v", err)
@@ -68,8 +76,13 @@ func run() int {
 			env = append(env, e)
 		}
 	}
+	env = append(env, opencode.Env()...)
+	if err := prove(restrictBin, port, dir, env); err != nil {
+		log.Printf("refusing to start OpenCode: %v", err)
+		return 78
+	}
 	// OpenCode removes the password from the environment its tools inherit.
-	env = append(append(env, "OPENCODE_PASSWORD="+strings.TrimSpace(string(pw))), opencode.Env()...)
+	env = append(env, "OPENCODE_PASSWORD="+strings.TrimSpace(string(pw)))
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	if sock := os.Getenv("SUPERVISOR_ATTACH_SOCKET"); sock != "" {
@@ -84,7 +97,7 @@ func run() int {
 	delay := time.Second
 	for {
 		started := time.Now()
-		cmd, stdin, done, err := startOpenCode(bin, port, dir, env)
+		cmd, stdin, done, err := startOpenCode(restrictBin, bin, port, dir, env)
 		if err != nil {
 			log.Printf("starting OpenCode: %v", err)
 			return 1
@@ -140,17 +153,36 @@ func serveAttach(sock, bin, port, session, dir string, env []string) error {
 			cmd.Env = append(append([]string{}, env...), "TERM="+term)
 			return cmd
 		},
-		Log: log.Printf,
+		Log:          log.Printf,
+		RefuseInside: true,
 	}
 	go s.Serve(l)
 	log.Printf("serving attached terminals on %s", sock)
 	return nil
 }
 
-// startOpenCode starts OpenCode's server with its input held open, and
-// returns that input and a channel that receives its end.
-func startOpenCode(bin, port, dir string, env []string) (*exec.Cmd, io.WriteCloser, chan error, error) {
-	cmd := exec.Command(bin, "serve", "--stdio", "--hostname", "127.0.0.1", "--port", port)
+// prove runs a command as OpenCode runs the agent's, with bash under
+// OpenCode's restriction, and has it check from inside that the
+// restriction takes away what it should, including OpenCode's port and
+// this process's environment.
+func prove(restrictBin, port, dir string, env []string) error {
+	check := fmt.Sprintf("'%s' check %s %d", restrictBin, port, os.Getpid())
+	cmd := exec.Command(restrictBin, "opencode", "--", "bash", "-c", check)
+	cmd.Dir = dir
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+	}
+	log.Print(strings.TrimSpace(string(out)))
+	return nil
+}
+
+// startOpenCode starts OpenCode's server, under its restriction, with its
+// input held open, and returns that input and a channel that receives its
+// end.
+func startOpenCode(restrictBin, bin, port, dir string, env []string) (*exec.Cmd, io.WriteCloser, chan error, error) {
+	cmd := exec.Command(restrictBin, "opencode", "--", bin, "serve", "--stdio", "--hostname", "127.0.0.1", "--port", port)
 	cmd.Dir = dir
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()

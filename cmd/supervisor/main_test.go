@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,7 +34,8 @@ cat > /dev/null
 	os.WriteFile(pw, []byte("secret\n"), 0o600)
 	cmd := exec.Command(prog)
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "SUPERVISOR_OPENCODE=" + fake, "SUPERVISOR_PORT=1",
-		"SUPERVISOR_PASSWORD_FILE=" + pw, "SUPERVISOR_WORKDIR=" + dir}
+		"SUPERVISOR_PASSWORD_FILE=" + pw, "SUPERVISOR_WORKDIR=" + dir,
+		"SUPERVISOR_RESTRICT=" + fakeRestrict(t, dir, true)}
 	logs := &lockedBuilder{}
 	cmd.Stderr = logs
 	if err := cmd.Start(); err != nil {
@@ -57,6 +59,55 @@ cat > /dev/null
 	if !strings.Contains(logs.String(), "starting it again in 1s") {
 		t.Fatalf("logs:\n%s", logs.String())
 	}
+}
+
+// Before OpenCode first starts, the supervisor runs the restriction's
+// check as a command; if the check fails it refuses to start OpenCode, and
+// says why.
+func TestOpenCodeIsNotStartedUnrestricted(t *testing.T) {
+	dir := t.TempDir()
+	prog := filepath.Join(dir, "supervisor")
+	if out, err := exec.Command("go", "build", "-o", prog, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	started := filepath.Join(dir, "started")
+	fake := filepath.Join(dir, "opencode")
+	os.WriteFile(fake, []byte("#!/bin/sh\ntouch "+started+"\ncat > /dev/null\n"), 0o755)
+	pw := filepath.Join(dir, "pw")
+	os.WriteFile(pw, []byte("secret\n"), 0o600)
+	cmd := exec.Command(prog)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "SUPERVISOR_OPENCODE=" + fake, "SUPERVISOR_PORT=1",
+		"SUPERVISOR_PASSWORD_FILE=" + pw, "SUPERVISOR_WORKDIR=" + dir,
+		"SUPERVISOR_RESTRICT=" + fakeRestrict(t, dir, false)}
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 78 {
+		t.Fatalf("want exit status 78, got %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "refusing to start OpenCode") || !strings.Contains(string(out), "OpenCode's password can be read") {
+		t.Fatalf("output:\n%s", out)
+	}
+	if _, err := os.Stat(started); err == nil {
+		t.Fatal("OpenCode was started")
+	}
+}
+
+// fakeRestrict writes a stand-in for the restricting program: it runs
+// "opencode -- PROGRAM ARGS" unrestricted, and its check passes or fails.
+func fakeRestrict(t *testing.T, dir string, pass bool) string {
+	t.Helper()
+	check := `echo "the restriction is in force"`
+	if !pass {
+		check = `echo "the restriction is not in force: OpenCode's password can be read" >&2; exit 1`
+	}
+	p := filepath.Join(dir, "restrict")
+	os.WriteFile(p, []byte(`#!/bin/sh
+case "$1" in
+opencode) shift 2; exec "$@" ;;
+check) `+check+` ;;
+esac
+`), 0o755)
+	return p
 }
 
 type lockedBuilder struct {
