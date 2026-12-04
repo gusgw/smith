@@ -30,6 +30,7 @@
 //! tuning values read in `Config::from_env`.
 
 mod audit;
+mod files;
 mod holder;
 mod serve;
 mod setup;
@@ -134,6 +135,14 @@ pub(crate) struct Config {
     pub audit_every: Duration,
     pub stuck_after: i64,
     pub audit_pages: u32,
+    /// Files the owner sends: where they are left for the bridge, if
+    /// anywhere, the largest taken, and how long fetching one may take.
+    pub files_dir: Option<PathBuf>,
+    pub max_file: u64,
+    pub file_timeout: Duration,
+    /// Where the bridge leaves files for the key holder to send, if
+    /// anywhere.
+    pub send_dir: Option<PathBuf>,
 }
 
 fn var(name: &str) -> Result<String> {
@@ -221,6 +230,10 @@ impl Config {
             audit_every: Duration::from_secs(num("KEYHOLDER_AUDIT_SECS", 600)? as u64),
             stuck_after: num("KEYHOLDER_STUCK_SECS", 900)?,
             audit_pages: num("KEYHOLDER_AUDIT_PAGES", 10)? as u32,
+            files_dir: files::dir_from_env(),
+            max_file: num("KEYHOLDER_MAX_FILE_BYTES", 25 << 20)? as u64,
+            file_timeout: Duration::from_secs(num("KEYHOLDER_FILE_SECS", 120)? as u64),
+            send_dir: env::var("KEYHOLDER_SEND_DIR").ok().map(PathBuf::from),
         })
     }
 }

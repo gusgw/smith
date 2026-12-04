@@ -9,6 +9,19 @@
 //	BRIDGE_OPENCODE_URL       OpenCode's address, such as http://127.0.0.1:4100
 //	BRIDGE_OPENCODE_PASSWORD_FILE, or the systemd credential opencode-password
 //	BRIDGE_DIRECTORY          the agent's working folder in the box
+//	BRIDGE_ALLOWS_FILE        the owner's standing permissions (optional)
+//	BRIDGE_FOLDERS_FILE       the folders the owner has granted (optional)
+//	BRIDGE_BACKLOG_MESSAGES   how many waiting messages make a backlog, and
+//	BRIDGE_BACKLOG_MINUTES    how long a wait does; 0 or unset for the defaults
+//	BRIDGE_INBOX_DIR          where to put the owner's files for the box (optional)
+//	BRIDGE_INBOX_DAYS         how long one is kept; 0 or unset for the default
+//	BRIDGE_OUTBOX_DIR         where the agent puts files for the owner, and
+//	BRIDGE_SEND_DIR           where to leave them for the key holder (optional)
+//	BRIDGE_MAX_FILE_BYTES     the largest file sent; 0 or unset for the default
+//	BRIDGE_SECRETS_FILE       the granted secrets, which no file sent may hold
+//	BRIDGE_SPEECH_ENDPOINT    the speech-to-text endpoint for voice messages,
+//	BRIDGE_SPEECH_MODEL       its model and, if it needs one, the file holding
+//	BRIDGE_SPEECH_TOKEN_FILE  its key; without an endpoint, none is transcribed
 package main
 
 import (
@@ -19,10 +32,12 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"smith/internal/box"
 	"smith/internal/bridge"
 	"smith/internal/name"
 	"smith/internal/opencode"
@@ -90,12 +105,31 @@ func run(ctx context.Context) error {
 	if err := agent.Start(ctx, nil); err != nil {
 		return fmt.Errorf("starting the agent's session: %w", err)
 	}
+	// A setting that is not a number is as if unset.
+	messages, _ := strconv.Atoi(os.Getenv("BRIDGE_BACKLOG_MESSAGES"))
+	minutes, _ := strconv.Atoi(os.Getenv("BRIDGE_BACKLOG_MINUTES"))
+	days, _ := strconv.Atoi(os.Getenv("BRIDGE_INBOX_DAYS"))
+	maxFile, _ := strconv.ParseInt(os.Getenv("BRIDGE_MAX_FILE_BYTES"), 10, 64)
+	var speech *bridge.Speech
+	if endpoint := os.Getenv("BRIDGE_SPEECH_ENDPOINT"); endpoint != "" {
+		speech = &bridge.Speech{Endpoint: endpoint, Model: os.Getenv("BRIDGE_SPEECH_MODEL"), TokenFile: os.Getenv("BRIDGE_SPEECH_TOKEN_FILE")}
+		log.Printf("voice messages are transcribed at %s", endpoint)
+	}
 	b := bridge.New(bridge.Config{Agent: cfg.agent, Command: name.Command(), Directory: cfg.dir,
-		AllowsFile: os.Getenv("BRIDGE_ALLOWS_FILE"), Durable: func() error { return syncfs(cfg.state) }}, agent, state,
+		AllowsFile: os.Getenv("BRIDGE_ALLOWS_FILE"), FoldersFile: os.Getenv("BRIDGE_FOLDERS_FILE"),
+		BacklogMessages: messages, BacklogAge: time.Duration(minutes) * time.Minute,
+		InboxDir: os.Getenv("BRIDGE_INBOX_DIR"), InboxBox: box.Inbox, InboxDays: days, Speech: speech,
+		OutboxDir: os.Getenv("BRIDGE_OUTBOX_DIR"), OutboxBox: box.Outbox, SendDir: os.Getenv("BRIDGE_SEND_DIR"),
+		MaxFileBytes: maxFile, SecretsFile: os.Getenv("BRIDGE_SECRETS_FILE"),
+		Durable: func() error { return syncfs(cfg.state) }}, agent, state,
 		bridge.OpenRecords(cfg.state, time.Now))
 	b.Tick(ctx) // gives the session its standing permissions and current "run" allowances
 
-	go oc.ServeTools(ctx, opencode.ToolServer{Name: "matrix", Directory: cfg.dir, Tools: []opencode.Tool{b.ReplyTool()},
+	tools := []opencode.Tool{b.ReplyTool()}
+	if os.Getenv("BRIDGE_OUTBOX_DIR") != "" && os.Getenv("BRIDGE_SEND_DIR") != "" {
+		tools = append(tools, b.FileTool())
+	}
+	go oc.ServeTools(ctx, opencode.ToolServer{Name: "matrix", Directory: cfg.dir, Tools: tools,
 		OnConnect: func() { log.Print("the reply tool is available to the agent"); b.ToolsConnected() }})
 	events := make(chan bridge.Event, 64)
 	go agent.Watch(ctx, events)

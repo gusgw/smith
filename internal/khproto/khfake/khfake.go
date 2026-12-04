@@ -25,6 +25,7 @@ type Fake struct {
 	queue   []khproto.Message // not yet acknowledged, in order
 	acks    []string
 	sends   []khproto.Send
+	files   []khproto.SendFile
 	sent    map[string]string             // request id to event id
 	fail    map[string]khproto.SendFailed // request id to its next failure
 	status  khproto.Status
@@ -98,6 +99,13 @@ func (f *Fake) Sends() []khproto.Send {
 }
 
 // DropConnection closes the current connection, as a crash would.
+// Files returns every file the bridge asked to be sent.
+func (f *Fake) Files() []khproto.SendFile {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]khproto.SendFile(nil), f.files...)
+}
+
 func (f *Fake) DropConnection() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -189,6 +197,12 @@ func (f *Fake) serve(c net.Conn, gen int) {
 			}
 		case *khproto.Send:
 			conn.Write(f.send(*m))
+		case *khproto.SendFile:
+			f.mu.Lock()
+			f.files = append(f.files, *m)
+			f.mu.Unlock()
+			// Answered as a send is: once for a request, to a granted room.
+			conn.Write(f.send(khproto.Send{Request: m.Request, Room: m.Room, Body: m.Name}))
 		case *khproto.GetStatus:
 			f.mu.Lock()
 			s := f.status

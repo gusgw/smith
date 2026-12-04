@@ -6,14 +6,17 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"smith/internal/khproto"
 )
 
 // Pending is a permission request or question posted to the room and not
-// yet settled. It survives restarts, so that silence never approves and a
+// yet settled, or the bridge's own question about a backlog of held
+// messages. It survives restarts, so that silence never approves and a
 // code stays answerable.
 type Pending struct {
 	Code      string     `json:"code"`
-	Kind      string     `json:"kind"` // "permission" or "question"
+	Kind      string     `json:"kind"` // "permission", "question" or "backlog"
 	RequestID string     `json:"request_id"`
 	Room      string     `json:"room"`
 	Posted    string     `json:"posted,omitempty"` // the room event of the request
@@ -28,6 +31,15 @@ type Pending struct {
 type Allowed struct {
 	Command string    `json:"command"`
 	Until   time.Time `json:"until"`
+}
+
+// HeldMessage is a message kept back, with the text it will be passed on
+// as: the owner's own words, or the bridge's words about a file. One that
+// is never a command, such as a file's caption, says so.
+type HeldMessage struct {
+	khproto.Message
+	Text       string `json:"text,omitempty"`
+	PromptOnly bool   `json:"prompt_only,omitempty"`
 }
 
 // State is the bridge's record, kept in one file written atomically.
@@ -48,6 +60,21 @@ type State struct {
 	// power cut cannot send one again. No text
 	// is kept.
 	Sent map[string]int `json:"sent,omitempty"`
+	// SentFiles counts the files sent since the owner's last message, in
+	// the same way: by a hash of their room and bytes, keeping neither.
+	SentFiles map[string]int `json:"sent_files,omitempty"`
+	// Alerted records, for each kind of alert, the turn it was last posted
+	// for, so that a turn gets one alert of a kind.
+	Alerted map[string]string `json:"alerted,omitempty"`
+	// Held are the owner's messages kept back as a backlog, in order,
+	// until the owner says whether to pass them on, with what the question
+	// in the room last said of them. This is the only text of the owner's
+	// that the bridge keeps, within the limits MaxHeld and MaxHeldBytes and
+	// for BacklogExpiry at most.
+	Held      []HeldMessage `json:"held,omitempty"`
+	Announced int           `json:"announced,omitempty"`
+	// Overflow counts waiting messages dropped because Held was full.
+	Overflow int `json:"overflow,omitempty"`
 
 	path string
 }
@@ -110,6 +137,16 @@ func (s *State) Save() error {
 	}
 	defer dir.Close()
 	return dir.Sync()
+}
+
+// backlog finds the question about held messages, if one waits.
+func (s *State) backlog() *Pending {
+	for _, p := range s.Pending {
+		if p.Kind == "backlog" {
+			return p
+		}
+	}
+	return nil
 }
 
 // byRequest finds the pending entry for a request id.

@@ -18,6 +18,10 @@ var (
 	// Real holds the real programs that the restriction is mounted over,
 	// each under its own path, such as Real + "/usr/bin/bash".
 	Real = name.RuntimeDir() + "/real"
+	// Inbox holds the files the owner has sent, read-only.
+	Inbox = name.RuntimeDir() + "/inbox"
+	// Outbox is where the agent puts a file it wants to send the owner.
+	Outbox = name.RuntimeDir() + "/outbox"
 
 	PasswordFile   = Secrets + "/opencode-password"
 	ModelTokenFile = Secrets + "/model-token"

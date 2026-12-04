@@ -38,6 +38,19 @@ pub enum FromBridge {
     GetStatus {
         request: String,
     },
+    /// Post a file: `file` is its name in the folder where the bridge
+    /// leaves files for the key holder, never a path, and `name` is what
+    /// the room is to call it.
+    SendFile {
+        request: String,
+        room: String,
+        file: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mimetype: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+    },
 }
 
 /// Messages from the key holder.
@@ -99,6 +112,27 @@ pub struct Message {
     pub trust: String,
     pub ts: i64,
     pub content: Value,
+    /// How many more of the owner's messages the key holder has already
+    /// fetched and will examine after this one: at least so many wait
+    /// behind it. Left out when none do.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waiting: u64,
+    /// The message's file, fetched, checked against its hash and
+    /// decrypted, where the bridge can take it. The content then carries
+    /// neither the file's key nor its address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileRef>,
+}
+
+/// A file the key holder has left for the bridge.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FileRef {
+    pub path: String,
+    pub size: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// The fields each bridge message must have, for the bad_message error.
@@ -107,6 +141,7 @@ const REQUIRED: &[(&str, &[&str])] = &[
     ("ack", &["event_id"]),
     ("send", &["request", "room", "body"]),
     ("get_status", &["request"]),
+    ("send_file", &["request", "room", "file", "name"]),
 ];
 
 /// Who the key holder is, for the welcome.
@@ -142,11 +177,23 @@ pub struct SendRequest {
     pub replaces: Option<String>,
 }
 
+/// A request to post a file the bridge has left for the key holder.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SendFileRequest {
+    pub request: String,
+    pub room: String,
+    pub file: String,
+    pub name: String,
+    pub mimetype: Option<String>,
+    pub caption: Option<String>,
+}
+
 /// What the session needs from the rest of the key holder.
 #[allow(async_fn_in_trait)]
 pub trait Backend {
     fn identity(&self) -> Identity;
     async fn send(&mut self, request: SendRequest) -> SendOutcome;
+    async fn send_file(&mut self, request: SendFileRequest) -> SendOutcome;
     async fn status(&mut self) -> StatusInfo;
 }
 
@@ -192,6 +239,7 @@ pub enum Served {
 pub enum Incoming {
     Ack(String),
     Send(SendRequest),
+    SendFile(SendFileRequest),
     GetStatus(String),
     /// A line that is answered with an error and otherwise ignored.
     Invalid {
@@ -331,6 +379,18 @@ impl<W: AsyncWrite + Unpin> Session<W> {
                 };
                 self.write(&reply).await?;
             }
+            Incoming::SendFile(r) => {
+                let request = r.request.clone();
+                let reply = match backend.send_file(r).await {
+                    SendOutcome::Sent { event_id } => FromKeyholder::Sent { request, event_id },
+                    SendOutcome::Failed { reason, retry } => FromKeyholder::SendFailed {
+                        request,
+                        reason,
+                        retry,
+                    },
+                };
+                self.write(&reply).await?;
+            }
             Incoming::GetStatus(request) => {
                 let s = backend.status().await;
                 self.write(&FromKeyholder::Status {
@@ -432,6 +492,21 @@ fn parse(line: &[u8]) -> Incoming {
             replaces,
         }),
         Ok(FromBridge::GetStatus { request }) => Incoming::GetStatus(request),
+        Ok(FromBridge::SendFile {
+            request,
+            room,
+            file,
+            name,
+            mimetype,
+            caption,
+        }) => Incoming::SendFile(SendFileRequest {
+            request,
+            room,
+            file,
+            name,
+            mimetype,
+            caption,
+        }),
     }
 }
 

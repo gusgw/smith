@@ -23,6 +23,43 @@ type Config struct {
 	Homeserver string   `toml:"homeserver"`
 	Model      Model    `toml:"model"`
 	OpenCode   OpenCode `toml:"opencode"`
+	Backlog    Backlog  `toml:"backlog"`
+	Files      Files    `toml:"files"`
+	Speech     Speech   `toml:"speech"`
+}
+
+// Speech is the speech-to-text endpoint that turns the owner's voice
+// messages into words, of the common OpenAI-compatible kind. With no
+// endpoint, voice messages are not transcribed.
+type Speech struct {
+	Endpoint  string `toml:"endpoint"`   // an address ending in /v1
+	Model     string `toml:"model"`      // the model's name at the endpoint
+	TokenFile string `toml:"token_file"` // its key; empty if it needs none
+}
+
+// Files limits the files the owner sends an agent: the largest taken, in
+// megabytes, and how many days one is kept in the agent's inbox. Zero means
+// the default, 25 MB and seven days.
+type Files struct {
+	MaxMB    int `toml:"max_mb"`
+	KeepDays int `toml:"keep_days"`
+}
+
+// MaxBytes is the largest file taken, in bytes.
+func (f Files) MaxBytes() int {
+	if f.MaxMB <= 0 {
+		return 25 << 20
+	}
+	return f.MaxMB << 20
+}
+
+// Backlog says what makes an agent's bridge ask in the room before it
+// passes on messages that waited while the agent was away: more than
+// Messages of them, or any that waited longer than Minutes. Zero means the
+// bridge's own default, five messages and an hour.
+type Backlog struct {
+	Messages int `toml:"messages"`
+	Minutes  int `toml:"minutes"`
 }
 
 // Model is the default model endpoint for agents.
@@ -93,15 +130,7 @@ func (c *Config) Check() Problems {
 	} else if !strings.HasSuffix(strings.TrimRight(c.Model.Endpoint, "/"), "/v1") {
 		p = append(p, fmt.Sprintf("model.endpoint %q should end in /v1, the OpenAI-compatible base", c.Model.Endpoint))
 	}
-	if c.Model.TokenFile != "" {
-		if !filepath.IsAbs(c.Model.TokenFile) {
-			p = append(p, fmt.Sprintf("model.token_file %q is not an absolute path", c.Model.TokenFile))
-		} else if fi, err := os.Stat(c.Model.TokenFile); err != nil {
-			p = append(p, fmt.Sprintf("model.token_file %s cannot be read: %v", c.Model.TokenFile, err))
-		} else if fi.Mode().Perm()&0o077 != 0 {
-			p = append(p, fmt.Sprintf("model.token_file %s can be read by others; chmod 600 it", c.Model.TokenFile))
-		}
-	}
+	p = append(p, tokenFile("model.token_file", c.Model.TokenFile)...)
 	if c.OpenCode.Version == "" {
 		p = append(p, "opencode.version is empty; setup writes the pinned version")
 	}
@@ -110,7 +139,74 @@ func (c *Config) Check() Problems {
 	} else if _, err := os.Stat(c.OpenCode.Binary); err != nil {
 		p = append(p, fmt.Sprintf("opencode.binary %s is missing; run setup to download OpenCode", c.OpenCode.Binary))
 	}
+	if c.Backlog.Messages < 0 {
+		p = append(p, fmt.Sprintf("backlog.messages is %d; give a number of messages, or leave it out for five", c.Backlog.Messages))
+	}
+	if c.Backlog.Minutes < 0 {
+		p = append(p, fmt.Sprintf("backlog.minutes is %d; give a number of minutes, or leave it out for an hour", c.Backlog.Minutes))
+	}
+	if c.Files.MaxMB < 0 || c.Files.MaxMB > 1024 {
+		p = append(p, fmt.Sprintf("files.max_mb is %d; give a size from 1 to 1024, or leave it out for 25", c.Files.MaxMB))
+	}
+	if c.Files.KeepDays < 0 {
+		p = append(p, fmt.Sprintf("files.keep_days is %d; give a number of days, or leave it out for seven", c.Files.KeepDays))
+	}
+	if c.Speech != (Speech{}) {
+		if !httpURL(c.Speech.Endpoint) {
+			p = append(p, fmt.Sprintf("speech.endpoint %q is not an http or https address", c.Speech.Endpoint))
+		} else if !strings.HasSuffix(strings.TrimRight(c.Speech.Endpoint, "/"), "/v1") {
+			p = append(p, fmt.Sprintf("speech.endpoint %q should end in /v1, the OpenAI-compatible base", c.Speech.Endpoint))
+		}
+		if c.Speech.Model == "" {
+			p = append(p, "speech.model is empty; give the speech-to-text model's name at the endpoint")
+		}
+		p = append(p, tokenFile("speech.token_file", c.Speech.TokenFile)...)
+	}
 	return p
+}
+
+// tokenFile checks a setting that names a file holding a key: if set, it
+// must be a whole path to a file that only its owner can read.
+func tokenFile(setting, path string) Problems {
+	switch fi, err := os.Stat(path); {
+	case path == "":
+		return nil
+	case !filepath.IsAbs(path):
+		return Problems{fmt.Sprintf("%s %q is not an absolute path", setting, path)}
+	case err != nil:
+		return Problems{fmt.Sprintf("%s %s cannot be read: %v", setting, path, err)}
+	case fi.Mode().Perm()&0o077 != 0:
+		return Problems{fmt.Sprintf("%s %s can be read by others; chmod 600 it", setting, path)}
+	}
+	return nil
+}
+
+// Optional is the text of the settings that set-up does not ask about,
+// where they are set, so that writing the file again keeps them.
+func (c *Config) Optional() string {
+	var t strings.Builder
+	if c.Backlog != (Backlog{}) {
+		t.WriteString("\n[backlog]\n")
+		if c.Backlog.Messages != 0 {
+			fmt.Fprintf(&t, "messages = %d\n", c.Backlog.Messages)
+		}
+		if c.Backlog.Minutes != 0 {
+			fmt.Fprintf(&t, "minutes = %d\n", c.Backlog.Minutes)
+		}
+	}
+	if c.Files != (Files{}) {
+		t.WriteString("\n[files]\n")
+		if c.Files.MaxMB != 0 {
+			fmt.Fprintf(&t, "max_mb = %d\n", c.Files.MaxMB)
+		}
+		if c.Files.KeepDays != 0 {
+			fmt.Fprintf(&t, "keep_days = %d\n", c.Files.KeepDays)
+		}
+	}
+	if c.Speech != (Speech{}) {
+		fmt.Fprintf(&t, "\n[speech]\nendpoint = %q\nmodel = %q\ntoken_file = %q\n", c.Speech.Endpoint, c.Speech.Model, c.Speech.TokenFile)
+	}
+	return t.String()
 }
 
 func httpURL(s string) bool {

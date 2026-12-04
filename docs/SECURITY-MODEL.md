@@ -65,6 +65,24 @@ own user id inside a user namespace.
 - **What the homeserver sees.** The homeserver cannot read the messages, but
   it sees who talks to whom, when, and how much. smith is tested against a
   homeserver that drops, delays, repeats and alters messages.
+- **Files.** A file you send is fetched by the key holder, which stops at a
+  limit on size, checks the bytes against the hash in your encrypted
+  message, and decrypts them; a file that is too large, was not encrypted,
+  or is not the one your message vouches for is refused, and you are told.
+  The agent gets the file in a read-only inbox, under a plain name of
+  smith's making, and never the file's key. A caption is never taken as a
+  command or an answer.
+- **Files from the agent.** The agent can send you a file only from its
+  outbox, a folder of its box. smith reads it there as another account,
+  follows no link out of it, and sends it only to a room you have granted.
+  It refuses a file over the size limit, more than 20 in an hour, and one
+  that holds a secret you granted that agent: a token, the secret part of a
+  cloud login, a gh or glab token, or the model key. That last check
+  catches a secret sent by mistake, not one hidden on purpose: it looks for
+  the secret as it is written, and an agent could encode it.
+- **Voice.** What a speech-to-text service hears in a voice message goes to
+  the agent as words, and is shown to you, but is never taken as a command
+  or an answer: a request cannot be approved by voice.
 - **Logs.** smith's logs never contain the text of your messages or the
   agent's replies.
 
@@ -98,11 +116,16 @@ own user id inside a user namespace.
   with a spending limit.
 - **The model provider sees what the agent sees.** Everything the agent
   sends to the model, which includes your messages and the files it reads,
-  goes to the model endpoint you configure.
+  goes to the model endpoint you configure. In the same way, each voice
+  message goes, decrypted, to the speech-to-text service you configure, if
+  you configure one.
 - **The conversation is stored on disk.** OpenCode keeps the agent's
   conversation, including the text of your messages, in the agent's record
   under `/var/lib/smith`, readable only by your account, until the agent is
-  removed. It is not encrypted there.
+  removed. It is not encrypted there. Messages that waited while the agent
+  was away, and that smith asks you about before passing them on, are kept
+  there too, readable only by the bridge's account, for a day at most. Files
+  you send are kept there decrypted, for the agent to read, for seven days.
 - **smith's group is powerful.** Anyone in it can make agents and grant
   them folders, keys and tokens. Add only yourself. smith's root service,
   which starts the boxes, runs as root.

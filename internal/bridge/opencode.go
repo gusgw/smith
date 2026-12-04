@@ -62,12 +62,50 @@ func (o *OpenCode) Pending(ctx context.Context) ([]Request, error) {
 		return nil, err
 	}
 	var out []Request
+	var msgs []opencode.Message // read once, if a command's folder is wanted
 	for _, p := range perms {
+		// What OpenCode 2.2.6 says of a request beyond its resources: an
+		// edit's changes, and the folder a search looks in.
 		var meta struct {
-			Diff string `json:"diff"`
+			Files []struct {
+				File      string `json:"file"`
+				Patch     string `json:"patch"`
+				Status    string `json:"status"`
+				Additions int    `json:"additions"`
+				Deletions int    `json:"deletions"`
+			} `json:"files"`
+			Root string `json:"root"`
+			Path string `json:"path"`
 		}
 		json.Unmarshal(p.Metadata, &meta)
-		out = append(out, Request{ID: p.ID, Kind: "permission", Action: p.Action, Resources: p.Resources, Detail: meta.Diff})
+		r := Request{ID: p.ID, Kind: "permission", Action: p.Action, Resources: p.Resources}
+		for _, f := range meta.Files {
+			r.Changes = append(r.Changes, Change{Path: f.File, Status: f.Status, Patch: f.Patch,
+				Additions: f.Additions, Deletions: f.Deletions})
+		}
+		switch p.Action {
+		case "read", "edit":
+			r.Paths = p.Resources
+		case "external_directory":
+			// The resource is a folder and everything in it: FOLDER/*.
+			for _, res := range p.Resources {
+				r.Paths = append(r.Paths, strings.TrimSuffix(res, "/*"))
+			}
+		case "grep", "glob":
+			if r.Folder = meta.Path; r.Folder == "" {
+				r.Folder = meta.Root
+			}
+		case "shell":
+			// The request does not say where the command runs; the tool
+			// call that asked does.
+			if msgs == nil {
+				if msgs, err = o.C.Messages(ctx, o.SessionID); err != nil {
+					return nil, err
+				}
+			}
+			r.Folder = workdir(msgs, p.Source.MessageID, p.Source.ID)
+		}
+		out = append(out, r)
 	}
 	forms, err := o.C.Forms(ctx, o.SessionID)
 	if err != nil {
@@ -100,6 +138,26 @@ func (o *OpenCode) Pending(ctx context.Context) ([]Request, error) {
 		out = append(out, r)
 	}
 	return out, nil
+}
+
+// workdir is the folder a shell tool call asked to run in, or "" if it named
+// none or the call is not found.
+func workdir(msgs []opencode.Message, messageID, callID string) string {
+	for _, m := range msgs {
+		if m.ID != messageID {
+			continue
+		}
+		for _, part := range m.Content {
+			if part.Type == "tool" && part.ID == callID {
+				var in struct {
+					Workdir string `json:"workdir"`
+				}
+				json.Unmarshal(part.State.Input, &in)
+				return in.Workdir
+			}
+		}
+	}
+	return ""
 }
 
 func notPending(err error) error {
@@ -136,7 +194,7 @@ func (o *OpenCode) Status(ctx context.Context) (Status, error) {
 	if err != nil || len(msgs) == 0 {
 		return Status{}, err
 	}
-	s := Status{LastActivity: time.UnixMilli(max(msgs[0].Time.Created, msgs[0].Time.Completed))}
+	s := Status{LastActivity: time.UnixMilli(lastActivity(msgs[0]))}
 	for _, m := range msgs {
 		if m.Type == "idle" {
 			s.LastOutcome = m.Outcome
@@ -155,8 +213,61 @@ func (o *OpenCode) Status(ctx context.Context) (Status, error) {
 				break
 			}
 		}
+		s.Turn, s.Repeats, s.Repeated = repeats(msgs)
 	}
 	return s, nil
+}
+
+// repeats looks at the running turn, newest message first: the message it
+// answers, and how many times in a row its newest tool call has been made
+// with the same arguments.
+func repeats(msgs []opencode.Message) (turn string, n int, what string) {
+	var name, input string
+	counting := true
+	for _, m := range msgs {
+		if m.Type == "user" {
+			return m.ID, n, what
+		}
+		for i := len(m.Content) - 1; i >= 0 && counting; i-- {
+			p := m.Content[i]
+			if p.Type != "tool" {
+				continue
+			}
+			switch {
+			case n == 0:
+				name, input = p.Name, string(p.State.Input)
+				what = name + " " + callText(p.State.Input)
+				n = 1
+			case p.Name == name && string(p.State.Input) == input:
+				n++
+			default:
+				counting = false
+			}
+		}
+	}
+	return "", n, what
+}
+
+// callText is a tool call's arguments for the room: a command itself, or
+// the arguments as they are.
+func callText(input json.RawMessage) string {
+	var in struct {
+		Command string `json:"command"`
+	}
+	if json.Unmarshal(input, &in) == nil && in.Command != "" {
+		return in.Command
+	}
+	return string(input)
+}
+
+// lastActivity is the latest time in a message: its own, or any of its tool
+// calls'.
+func lastActivity(m opencode.Message) int64 {
+	last := m.Time.Last()
+	for _, p := range m.Content {
+		last = max(last, p.Time.Last())
+	}
+	return last
 }
 
 func (o *OpenCode) LastText(ctx context.Context) (string, string, error) {

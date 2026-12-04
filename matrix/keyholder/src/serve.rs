@@ -255,6 +255,9 @@ fn holder_recovered_at(cfg: &Config) -> Result<i64> {
 
 pub(crate) async fn run(cfg: Config) -> Result<()> {
     let _lock = lock(&cfg)?;
+    for dir in [&cfg.files_dir, &cfg.send_dir].into_iter().flatten() {
+        crate::files::sweep(dir);
+    }
     let store = open_store(&cfg)?;
     let client = restore(&cfg, &store).await?;
     let owner = UserId::parse(

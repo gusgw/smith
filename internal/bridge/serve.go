@@ -12,7 +12,7 @@ import (
 // owner's messages, the key holder's reports, the agent's events and the
 // reminders. A message is acknowledged only once it is fully handled.
 func (b *Bridge) Serve(ctx context.Context, kh *KeyHolder, events <-chan Event) {
-	if err := b.Reconcile(ctx); err != nil {
+	if err := b.reconcile(ctx, reconnected); err != nil {
 		log.Printf("reading the agent's pending requests: %v", err)
 	}
 	go b.CatchUp(ctx)
@@ -38,13 +38,17 @@ func (b *Bridge) Serve(ctx context.Context, kh *KeyHolder, events <-chan Event) 
 				// begun or had begun without a reply: the same catch-up as
 				// at the bridge's own start, whose guards stop it asking
 				// twice.
-				if err := b.Reconcile(ctx); err != nil {
+				if err := b.reconcile(ctx, reconnected); err != nil {
 					log.Printf("reading the agent's pending requests: %v", err)
 				}
 				go b.CatchUp(ctx)
 			case "turn_ended":
 				b.TurnEnded(ctx)
-				if err := b.Reconcile(ctx); err != nil {
+				cause := requestsChanged
+				if e.Outcome == "interrupted" {
+					cause = turnStopped
+				}
+				if err := b.reconcile(ctx, cause); err != nil {
 					log.Printf("reading the agent's pending requests: %v", err)
 				}
 			default:

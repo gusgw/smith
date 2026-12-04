@@ -15,6 +15,10 @@ tokens you grant it, and you grant them only at the machine's terminal.
   later, with `systemd-nspawn`. On Debian, Ubuntu and Fedora, `systemd-nspawn`
   comes in the package `systemd-container`; on Arch Linux it comes with
   systemd. `systemctl --version` shows systemd's version on its first line.
+- **Linux 6.7 or later**, for the kernel's Landlock feature, with which smith
+  keeps each agent's commands away from what they do not need. `uname -r`
+  shows the kernel's version; Debian 13, Ubuntu 24.04, Fedora and Arch all
+  have a new enough one. Set-up checks this, and says so if it is missing.
 - **sudo** on that machine, because smith runs a service as root to build the
   boxes.
 - **Your own Matrix account**, which you use in Element. Your Element sessions
@@ -271,9 +275,12 @@ A reply too long for one Matrix message arrives in numbered parts, marked
 
 The agent reads, edits and runs commands in its box without asking, since
 the box is what limits it. A few commands that could do great harm, such as
-a force push, ask in the room first. The request shows
-the real command, the folder it runs in, and a two-letter code, such as `KD`.
-Answer with the code:
+a force push, ask in the room first. The request shows the real command and
+the folder it runs in, or the file and what an edit would change in it. It
+says whether each file or folder is inside a folder you have granted,
+read-only or not, or outside them all; it goes by the path as the agent
+wrote it, so a link inside a granted folder counts as inside. Each request
+has a two-letter code, such as `KD`. Answer with the code:
 
 | Answer           | What it does                                           |
 |------------------|--------------------------------------------------------|
@@ -291,6 +298,12 @@ and your own words. `cancel KD` withdraws the question. A code is not used
 again until every other code has been used, so an old answer never answers a
 new request.
 
+Silence never allows anything. A request you have not answered is mentioned
+again after 10 minutes and after an hour, and refused after four hours. If a
+request goes before you answer it, because the agent's turn was stopped or
+it was answered at the terminal, its message in the room changes to say why.
+After a restart, smith lists the requests that still wait for you.
+
 Three commands go to smith rather than to the agent:
 
 | Command          | What it does                                           |
@@ -300,6 +313,42 @@ Three commands go to smith rather than to the agent:
 | `!stop`          | Stops the agent's current piece of work.               |
 |                  |                                                        |
 | `!now` and text  | Gives the agent the text at once, while it works.      |
+
+You can send the agent a file as you would send one to anyone: attach it in
+Element. smith fetches it, checks that it is the file your message vouches
+for, and puts it in the agent's inbox, a folder the agent can read but not
+change; the agent is told where it is, with any caption you wrote. A file
+larger than 25 MB is refused, and you are told. Files stay in the inbox for
+seven days. A caption is passed on as your words, but it is never taken as a
+command or as an answer to a request.
+
+A voice message is turned into words if you have set a speech-to-text
+service ([CONFIGURATION.md](CONFIGURATION.md) says how). smith shows you what
+was heard, and the agent gets those words, marked as a machine's hearing,
+with the recording. What was heard is never taken as a command or an answer
+either: you cannot approve a request by voice. Without such a service, or if
+it fails, the agent gets the recording as a file and you are told.
+
+The agent can send you a file too: ask it for one. It puts the file in its
+outbox and smith sends it to the room, encrypted like any other, with a
+caption if the agent wrote one. smith refuses a file larger than 25 MB, more
+than 20 files in an hour, and any file that holds a token or key you have
+granted that agent, in which case it tells you which one.
+
+If the agent seems stuck, smith tells you once: when nothing has happened
+for ten minutes while it works, or when it has made the same call five times
+in a row. It may only be busy with something long; the three commands above
+are how you find out, stop it or steer it.
+
+Messages you send while the agent is working reach it in order when it is
+ready. Messages that waited while the agent was away, for example while the
+machine was off, are different: if more than five have piled up, or any has
+waited more than an hour, smith keeps them back and asks first, with a code.
+`yes KD` passes them all on in order, and `no KD` drops them. Until you
+answer, new messages wait with them, though commands and answers to the
+agent's requests still work at once. They are dropped if you do not answer
+within a day. [CONFIGURATION.md](CONFIGURATION.md) says how to change what
+counts as too many or too old.
 
 ### At the terminal
 
@@ -408,7 +457,13 @@ Claude Code keeps its transcripts; `smith remove` deletes it with the rest of
 the agent's record. Everything else is limited. The key holder's store is
 encrypted, and its own records hold no message text. The bridge keeps a record
 of permission requests and your answers, readable only by its own account,
-for at most 90 days and 1 MB. The logs never contain message text.
+for at most 90 days and 1 MB. It keeps the text of messages only while they
+wait for you to say whether to pass them on: at most 100 messages, for a day
+at most. Files you send are kept, decrypted, in the agent's inbox under
+`/var/lib/smith/agents/helper/inbox`, which only your account and the bridge
+can read, for seven days and up to 1 GB. Files the agent means to send you
+stay in the `outbox` folder beside it until the agent removes them. The logs
+never contain message text.
 
 ## 5. When the agent holds your messages
 

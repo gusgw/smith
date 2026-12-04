@@ -121,11 +121,12 @@ type Record struct {
 	RoomsGroup, AllowsGroup, SSHKeysGroup int
 }
 
-func (r *Record) path() string       { return filepath.Join(r.Dir, "grants") }
-func (r *Record) logPath() string    { return filepath.Join(r.Dir, "grants.log") }
-func (r *Record) roomsPath() string  { return filepath.Join(r.Dir, "rooms") }
-func (r *Record) allowsPath() string { return filepath.Join(r.Dir, "allows") }
-func (r *Record) keysPath() string   { return filepath.Join(r.Dir, "ssh-keys") }
+func (r *Record) path() string        { return filepath.Join(r.Dir, "grants") }
+func (r *Record) logPath() string     { return filepath.Join(r.Dir, "grants.log") }
+func (r *Record) roomsPath() string   { return filepath.Join(r.Dir, "rooms") }
+func (r *Record) allowsPath() string  { return filepath.Join(r.Dir, "allows") }
+func (r *Record) foldersPath() string { return filepath.Join(r.Dir, "folders") }
+func (r *Record) keysPath() string    { return filepath.Join(r.Dir, "ssh-keys") }
 
 // Read returns the grants, in the order they were made.
 func (r *Record) Read() ([]Grant, error) {
@@ -231,11 +232,11 @@ func SameFolder(a, b Grant) bool {
 	return a.Kind == "bind" && b.Kind == "bind" && a.Folder() == b.Folder()
 }
 
-// WriteLists writes the room list the key holder reads and the standing
-// permissions the bridge reads, one value per line, each readable only by
-// root and its reader's group.
+// WriteLists writes the room list the key holder reads, and the standing
+// permissions and the granted folders the bridge reads, one value per
+// line, each readable only by root and its reader's group.
 func (r *Record) WriteLists(all []Grant) error {
-	var rooms, allows, keys strings.Builder
+	var rooms, allows, keys, folders strings.Builder
 	for _, g := range all {
 		switch g.Kind {
 		case "room":
@@ -244,7 +245,12 @@ func (r *Record) WriteLists(all []Grant) error {
 			allows.WriteString(g.Value + "\n")
 		case "ssh-key":
 			keys.WriteString(g.Value + "\n")
+		case "bind":
+			folders.WriteString(g.Value + "\n")
 		}
+	}
+	if err := writeAtomic(r.foldersPath(), folders.String(), 0o640, r.AllowsGroup); err != nil {
+		return err
 	}
 	if err := writeAtomic(r.roomsPath(), rooms.String(), 0o640, r.RoomsGroup); err != nil {
 		return err
@@ -263,6 +269,10 @@ func (r *Record) SSHKeysFile() string { return r.keysPath() }
 
 // AllowsFile is the standing permissions' path, for the bridge.
 func (r *Record) AllowsFile() string { return r.allowsPath() }
+
+// FoldersFile is the granted folders' path, for the bridge: each line a
+// folder, with :ro after it if it is granted read-only.
+func (r *Record) FoldersFile() string { return r.foldersPath() }
 
 // writeAtomic replaces a file by renaming a new one over it. As root, the
 // new file is given to root and the group gid.

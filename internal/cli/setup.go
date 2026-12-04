@@ -44,7 +44,8 @@ func setup(args []string, e *Env) error {
 	if err := checkMachine(e); err != nil {
 		return err
 	}
-	if err := setupAnswers(e, config.Read(e.Config), *keep, hs, owner, endpoint, model, token); err != nil {
+	old := config.Read(e.Config)
+	if err := setupAnswers(e, old, *keep, hs, owner, endpoint, model, token); err != nil {
 		return err
 	}
 	if _, err := user.LookupGroup(name.Group()); err != nil {
@@ -75,6 +76,10 @@ token_file = %[6]q
 version = %[7]q
 binary = %[8]q
 `, name.Command(), *owner, strings.TrimRight(*hs, "/"), *endpoint, *model, *token, pin.OpenCode.Version, bin)
+	// Settings set-up does not ask about are kept as they were.
+	if old != nil {
+		text += old.Optional()
+	}
 	if err := os.MkdirAll(name.ConfigDir(), 0o755); err != nil {
 		return err
 	}

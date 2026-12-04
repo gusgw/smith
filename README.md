@@ -4,10 +4,11 @@ smith runs coding agents in containers and lets their owner talk to them from
 Element, through end-to-end encrypted Matrix rooms. Each agent lives in its
 own systemd-nspawn container and can use only what its owner has granted at
 the terminal. The owner gives the agent work in Matrix and answers its
-permission requests there.
+permission requests there, and the two can send each other files.
 
-It needs a Linux machine with systemd 254 or later and root, a Matrix
-homeserver, and a model endpoint that speaks the OpenAI-compatible interface.
+It needs a Linux machine with systemd 254 or later, Linux 6.7 or later and
+root, a Matrix homeserver, and a model endpoint that speaks the
+OpenAI-compatible interface.
 Packages are built for Debian, Ubuntu and Fedora, with a package recipe for
 Arch Linux and a tarball for any other distribution.
 

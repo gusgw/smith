@@ -140,7 +140,7 @@ Restart=on-failure
 RestartSec=5
 # 74 store, 75 another copy, 77 device signed out, 78 configuration.
 RestartPreventExitStatus=74 75 77 78
-ReadWritePaths=%[4]s/keyholder
+ReadWritePaths=%[4]s/keyholder -%[4]s/files-in -%[4]s/files-out
 %[6]s
 `, n, name.KeyHolder(), KeyHolderUser("%i"), st, prog(name.KeyHolder()), hardening),
 
@@ -157,7 +157,7 @@ LoadCredential=opencode-password:%[5]s/opencode-password
 ExecStart=%[6]s
 Restart=always
 RestartSec=5
-ReadWritePaths=%[4]s/bridge
+ReadWritePaths=%[4]s/bridge -%[4]s/files-in -%[4]s/inbox -%[4]s/files-out
 %[7]s
 `, n, name.KeyHolder(), BridgeUser("%i"), st, run, prog(name.Bridge()), hardening),
 

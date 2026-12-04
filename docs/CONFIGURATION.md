@@ -42,6 +42,39 @@ problem in it is reported at once, by set-up and by `smith doctor`.
   the program that runs the agent inside its box, and where set-up
   downloaded it. Set-up writes both; leave them alone.
 
+Three more sections may be added by hand; set-up does not ask about them,
+and keeps them as they are:
+
+    [backlog]
+    messages = 5
+    minutes = 60
+
+    [files]
+    max_mb = 25
+    keep_days = 7
+
+    [speech]
+    endpoint = "https://speech.example.org/v1"
+    model = "whisper-1"
+    token_file = ""
+
+- **backlog.messages** and **backlog.minutes:** when messages have waited
+  while an agent was away, smith asks in the room before passing them on if
+  more than this many have piled up, or any has waited longer than this
+  many minutes. Left out, they are five messages and an hour. They apply
+  from each agent's next start.
+- **files.max_mb** and **files.keep_days:** the largest file an agent takes
+  from you or sends you, in megabytes, and how many days a file you sent
+  stays in its inbox. Left out, they are 25 MB and seven days. They apply
+  from each agent's next start.
+- **speech.endpoint**, **speech.model** and **speech.token_file:** a
+  speech-to-text service for your voice messages, of the common
+  OpenAI-compatible kind: smith posts each recording to the endpoint's
+  `/audio/transcriptions` with the model's name. The endpoint ends in `/v1`.
+  The token file holds the service's key, if it needs one, readable only by
+  root; each agent's bridge gets a copy. Without the section, voice messages
+  are not transcribed. It applies from each agent's next start.
+
 ## Each agent's settings
 
 These live in the agent's record under `/var/lib/smith/agents/NAME`, which

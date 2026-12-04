@@ -2,15 +2,16 @@
 //! their marks, deciding what to deliver, hold or refuse, and sending. It is
 //! the backend of the protocol session (src/protocol.rs).
 
-use crate::{Config, log, now, watch};
+use crate::{Config, files, log, now, watch};
 use anyhow::Result;
 use keyholder::protocol::{
-    Backend, Closed, FromKeyholder, Identity, Message, SendOutcome, SendRequest, Session,
-    StatusInfo,
+    Backend, Closed, FileRef, FromKeyholder, Identity, Message, SendFileRequest, SendOutcome,
+    SendRequest, Session, StatusInfo,
 };
 use keyholder::store::{Held, Mark, Replay, Store};
 use matrix_sdk::{
     Client, Room, RoomState,
+    attachment::AttachmentConfig,
     deserialized_responses::{
         AlgorithmInfo, DeviceLinkProblem, EncryptionInfo, TimelineEvent, TimelineEventKind,
         VerificationLevel, VerificationState,
@@ -20,7 +21,9 @@ use matrix_sdk::{
         api::client::{message::get_message_events, room::get_room_event},
         events::{
             AnyTimelineEvent,
-            room::message::{ReplacementMetadata, RoomMessageEventContent},
+            room::message::{
+                ReplacementMetadata, RoomMessageEventContent, TextMessageEventContent,
+            },
         },
         serde::Raw,
     },
@@ -33,10 +36,28 @@ pub(crate) enum Verdict {
         device: String,
         content: Value,
         ts: i64,
+        /// The message's file, once fetched and checked.
+        file: Option<FileRef>,
     },
     Hold(String),
     Refuse(String),
     Skip(String),
+}
+
+/// What a send finds when its checks pass: it was sent before, or the room
+/// to send to.
+enum Ready {
+    Done(String),
+    Room(Room),
+}
+
+/// What is delivered of a message, beyond the event itself.
+struct Delivery {
+    device: String,
+    content: Value,
+    ts: i64,
+    waiting: u64,
+    file: Option<FileRef>,
 }
 
 pub(crate) struct Holder {
@@ -69,6 +90,16 @@ impl Backend for Holder {
             Ok(event_id) => SendOutcome::Sent { event_id },
             Err((reason, retry)) => {
                 log(format!("send {} failed: {reason}", r.request));
+                SendOutcome::Failed { reason, retry }
+            }
+        }
+    }
+
+    async fn send_file(&mut self, r: SendFileRequest) -> SendOutcome {
+        match self.try_send_file(&r).await {
+            Ok(event_id) => SendOutcome::Sent { event_id },
+            Err((reason, retry)) => {
+                log(format!("send_file {} failed: {reason}", r.request));
                 SendOutcome::Failed { reason, retry }
             }
         }
@@ -169,7 +200,23 @@ impl Holder {
                 None => false,
             };
             let n = resp.chunk.len();
-            for (raw, id) in resp.chunk.into_iter().zip(ids) {
+            // How many of the owner's messages in this page come after each
+            // event, so that the bridge can tell a backlog from its first
+            // message. It is counted before anything is decrypted, so an
+            // edit counts as a message.
+            let mut behind = vec![0u64; n];
+            let mut count = 0;
+            for (i, raw) in resp.chunk.iter().enumerate().rev() {
+                behind[i] = count;
+                let kind = raw.get_field::<String>("type").ok().flatten();
+                if raw.get_field::<String>("sender").ok().flatten().as_deref()
+                    == Some(self.owner.as_str())
+                    && matches!(kind.as_deref(), Some("m.room.message" | "m.room.encrypted"))
+                {
+                    count += 1;
+                }
+            }
+            for ((raw, id), waiting) in resp.chunk.into_iter().zip(ids).zip(behind) {
                 let Some(id) = id else { continue };
                 if skipping {
                     if Some(id.as_str()) == mark.last.as_deref() {
@@ -182,9 +229,16 @@ impl Holder {
                         device,
                         content,
                         ts,
+                        file,
                     } => {
-                        self.deliver(&room, &raw, &id, device, content, ts, session)
-                            .await?;
+                        let what = Delivery {
+                            device,
+                            content,
+                            ts,
+                            waiting,
+                            file,
+                        };
+                        self.deliver(&room, &raw, &id, what, session).await?;
                         "delivered"
                     }
                     Verdict::Hold(reason) => {
@@ -332,7 +386,36 @@ impl Holder {
                 "the room has changed ({changes}); the owner must accept the change at the terminal"
             )));
         }
-        Ok(verdict)
+        // A message that would be delivered and carries a file: the file is
+        // fetched and checked first, and the message waits or is refused
+        // with it.
+        let Verdict::Deliver {
+            device,
+            mut content,
+            ts,
+            ..
+        } = verdict
+        else {
+            return Ok(verdict);
+        };
+        Ok(
+            match files::fetch(&self.cfg, &self.client, &mut content, id.as_str()).await? {
+                files::Fetched::Hold(reason) => Verdict::Hold(reason),
+                files::Fetched::Refuse(reason) => Verdict::Refuse(reason),
+                files::Fetched::None => Verdict::Deliver {
+                    device,
+                    content,
+                    ts,
+                    file: None,
+                },
+                files::Fetched::File(file) => Verdict::Deliver {
+                    device,
+                    content,
+                    ts,
+                    file: Some(file),
+                },
+            },
+        )
     }
 
     /// Compares a room with its baseline (watch.rs). The first sight of a
@@ -453,6 +536,7 @@ impl Holder {
                 .ok()
                 .flatten()
                 .unwrap_or(0),
+            file: None,
         };
         // The library fixes how far it trusts a sender when the room key
         // arrives, and never lowers it: after the owner resets their
@@ -539,15 +623,12 @@ impl Holder {
                 == Some(curve25519_key.as_str())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn deliver<W: AsyncWrite + Unpin>(
         &mut self,
         room: &Room,
         raw: &Raw<AnyTimelineEvent>,
         id: &OwnedEventId,
-        device: String,
-        content: Value,
-        ts: i64,
+        what: Delivery,
         session: &mut Session<W>,
     ) -> Result<()> {
         // The replay table: a room message is identified by its
@@ -559,7 +640,15 @@ impl Holder {
             .as_str()
             .and_then(|c| vodozemac::megolm::MegolmMessage::from_base64(c).ok())
             .map(|m| m.message_index());
+        // A message refused here leaves no file behind: a homeserver that
+        // replays a file's message many times must not fill the disk.
+        let discard = |file: &Option<FileRef>| {
+            if let Some(f) = file {
+                let _ = std::fs::remove_file(&f.path);
+            }
+        };
         let Some(index) = index.filter(|_| !megolm.is_empty()) else {
+            discard(&what.file);
             return self
                 .refuse(
                     room.room_id(),
@@ -572,6 +661,7 @@ impl Holder {
         if let Replay::Replayed { first_event } =
             self.store.check_replay(&megolm, index, id.as_str())?
         {
+            discard(&what.file);
             return self
                 .refuse(
                     room.room_id(),
@@ -585,10 +675,12 @@ impl Holder {
             room: room.room_id().to_string(),
             event_id: id.to_string(),
             sender: self.owner.to_string(),
-            device,
+            device: what.device,
             trust: "verified".into(),
-            ts,
-            content,
+            ts: what.ts,
+            content: what.content,
+            waiting: what.waiting,
+            file: what.file,
         };
         session.deliver(self, msg).await?;
         Ok(())
@@ -615,12 +707,15 @@ impl Holder {
     /// Sends a reply. The request id becomes the transaction id, so a retried
     /// send posts once; a request older than the homeserver keeps
     /// transaction ids is never resent.
-    async fn try_send(&mut self, r: &SendRequest) -> Result<String, (String, bool)> {
+    /// What every send checks first: the request id, that the room is
+    /// granted and has not changed, and whether this request was already
+    /// sent or is too old to send again safely.
+    async fn ready(&mut self, request: &str, room: &str) -> Result<Ready, (String, bool)> {
         let fail = |reason: &str, retry: bool| Err((reason.to_string(), retry));
-        if r.request.is_empty() || r.request.len() > 200 {
+        if request.is_empty() || request.len() > 200 {
             return fail("the request id must be 1 to 200 characters", false);
         }
-        let Ok(room_id) = RoomId::parse(&r.room) else {
+        let Ok(room_id) = RoomId::parse(room) else {
             return fail("not a room id", false);
         };
         if !self.granted().contains(&room_id) {
@@ -628,10 +723,10 @@ impl Holder {
         }
         let (first_tried, done) = self
             .store
-            .send_record(&r.request, &r.room, now())
+            .send_record(request, room, now())
             .map_err(|e| (format!("the key holder's records: {e}"), true))?;
         if let Some(event_id) = done {
-            return Ok(event_id);
+            return Ok(Ready::Done(event_id));
         }
         if let Some(room) = self.client.get_room(&room_id)
             && let Ok(Some(changes)) = self.room_changed(&room).await
@@ -646,8 +741,69 @@ impl Holder {
         if !resend_allowed(first_tried, now(), self.cfg.send_window) {
             return fail("too old to resend safely", false);
         }
-        let Some(room) = self.client.get_room(&room_id) else {
-            return fail("the agent is not in the room", false);
+        match self.client.get_room(&room_id) {
+            Some(room) => Ok(Ready::Room(room)),
+            None => fail("the agent is not in the room", false),
+        }
+    }
+
+    /// Posts a file the bridge has left in the key holder's folder for
+    /// files to send: encrypted and uploaded as the room requires, once for
+    /// a request, and only to a granted room. The file is named by one
+    /// name in that folder, never by a path, and is removed once sent.
+    async fn try_send_file(&mut self, r: &SendFileRequest) -> Result<String, (String, bool)> {
+        let fail = |reason: &str, retry: bool| Err((reason.to_string(), retry));
+        let room = match self.ready(&r.request, &r.room).await? {
+            Ready::Done(event_id) => return Ok(event_id),
+            Ready::Room(room) => room,
+        };
+        let Some(dir) = &self.cfg.send_dir else {
+            return fail("this key holder sends no files", false);
+        };
+        if r.file.is_empty() || r.file.starts_with('.') || r.file.contains(['/', '\\', '\0']) {
+            return fail("the file is not named by one plain name", false);
+        }
+        let path = dir.join(&r.file);
+        let regular = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+        if !regular {
+            return fail("there is no such file to send", false);
+        }
+        let data = match std::fs::read(&path) {
+            Ok(d) if d.len() as u64 > self.cfg.max_file => {
+                return fail("the file is larger than the limit", false);
+            }
+            Ok(d) => d,
+            Err(e) => return fail(&format!("reading the file: {e}"), true),
+        };
+        let mime = match r.mimetype.as_deref().map(str::parse) {
+            Some(Ok(m)) => m,
+            _ => "application/octet-stream"
+                .parse()
+                .expect("a well-formed type"),
+        };
+        let mut config =
+            AttachmentConfig::new().txn_id(OwnedTransactionId::from(r.request.as_str()));
+        if let Some(caption) = r.caption.as_deref().filter(|c| !c.trim().is_empty()) {
+            config = config.caption(Some(TextMessageEventContent::plain(caption)));
+        }
+        match room.send_attachment(&r.name, &mime, data, config).await {
+            Ok(resp) => {
+                let event_id = resp.event_id.to_string();
+                self.store
+                    .send_done(&r.request, &event_id)
+                    .map_err(|e| (format!("the key holder's records: {e}"), true))?;
+                let _ = std::fs::remove_file(&path);
+                Ok(event_id)
+            }
+            Err(e) => fail(&format!("the homeserver did not take it: {e}"), true),
+        }
+    }
+
+    async fn try_send(&mut self, r: &SendRequest) -> Result<String, (String, bool)> {
+        let fail = |reason: &str, retry: bool| Err((reason.to_string(), retry));
+        let room = match self.ready(&r.request, &r.room).await? {
+            Ready::Done(event_id) => return Ok(event_id),
+            Ready::Room(room) => room,
         };
         let mut content = match &r.html {
             Some(html) => RoomMessageEventContent::text_html(&r.body, html),
@@ -716,9 +872,16 @@ impl Holder {
                 device,
                 content,
                 ts,
+                file,
             } => {
-                self.deliver(&room, &raw, &id, device, content, ts, session)
-                    .await?;
+                let what = Delivery {
+                    device,
+                    content,
+                    ts,
+                    waiting: 0,
+                    file,
+                };
+                self.deliver(&room, &raw, &id, what, session).await?;
                 self.store
                     .set_examined(&h.room, &h.event_id, "delivered", now())?;
                 self.store.release(&h.event_id)

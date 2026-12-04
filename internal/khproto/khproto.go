@@ -44,6 +44,18 @@ type (
 		Type    string `json:"type"`
 		Request string `json:"request"`
 	}
+	// SendFile posts a file. File is its name in the folder where the
+	// bridge leaves files for the key holder, never a path, and Name is
+	// what the room is to call it.
+	SendFile struct {
+		Type     string `json:"type"`
+		Request  string `json:"request"`
+		Room     string `json:"room"`
+		File     string `json:"file"`
+		Name     string `json:"name"`
+		MimeType string `json:"mimetype,omitempty"`
+		Caption  string `json:"caption,omitempty"`
+	}
 )
 
 // Messages from the key holder.
@@ -64,6 +76,19 @@ type (
 		Trust   string          `json:"trust"`
 		TS      int64           `json:"ts"`
 		Content json.RawMessage `json:"content"`
+		// Waiting is how many more of the owner's messages the key holder
+		// has already fetched and will examine after this one: at least so
+		// many wait behind it.
+		Waiting int `json:"waiting,omitempty"`
+		// File is the message's file, fetched, checked against its hash
+		// and decrypted by the key holder, where the bridge can take it.
+		// The content then carries neither the file's key nor its address.
+		File *File `json:"file,omitempty"`
+	}
+	// File is a file the key holder has left for the bridge.
+	File struct {
+		Path string `json:"path"`
+		Size int64  `json:"size"`
 	}
 	Held struct {
 		Type    string `json:"type"`
@@ -126,7 +151,8 @@ const (
 var Types = map[string]reflect.Type{
 	"hello": reflect.TypeFor[Hello](), "ack": reflect.TypeFor[Ack](),
 	"send": reflect.TypeFor[Send](), "get_status": reflect.TypeFor[GetStatus](),
-	"welcome": reflect.TypeFor[Welcome](), "message": reflect.TypeFor[Message](),
+	"send_file": reflect.TypeFor[SendFile](),
+	"welcome":   reflect.TypeFor[Welcome](), "message": reflect.TypeFor[Message](),
 	"held": reflect.TypeFor[Held](), "lost": reflect.TypeFor[Lost](),
 	"refused": reflect.TypeFor[Refused](), "sent": reflect.TypeFor[Sent](),
 	"send_failed": reflect.TypeFor[SendFailed](), "status": reflect.TypeFor[Status](),

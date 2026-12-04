@@ -111,6 +111,33 @@ func (s *Server) setUpServices(ctx context.Context, a Agent) error {
 			return err
 		}
 	}
+	// Files from the owner pass through two folders. The key holder leaves
+	// each, decrypted, in the first, which is its own, for the bridge's
+	// group to take. The bridge puts it in the second, the inbox, which is
+	// the owner's, so that the owner's box can read it there and no one
+	// else on the machine can reach it. Files to the owner pass through
+	// two more, the other way: the agent puts one in the outbox, which is
+	// the owner's, for the bridge's group to read, and the bridge leaves a
+	// copy in a folder of its own for the key holder's group to send. New
+	// files in each take the folder's group.
+	owner, err := s.owner(a)
+	if err != nil {
+		return err
+	}
+	for _, d := range []struct {
+		path     string
+		uid, gid int
+	}{
+		{s.filesInDir(a.Name), kuid, bgid}, {s.inboxDir(a.Name), owner.UID, bgid},
+		{s.outboxDir(a.Name), owner.UID, bgid}, {s.filesOutDir(a.Name), buid, kgid},
+	} {
+		if err := os.MkdirAll(d.path, 0o770); err != nil {
+			return err
+		}
+		if err := ownedBy(d.path, d.uid, d.gid, os.ModeSetgid|0o770); err != nil {
+			return err
+		}
+	}
 	pass := filepath.Join(dir, "passphrase")
 	if _, err := os.Stat(pass); os.IsNotExist(err) {
 		p := make([]byte, 32)
@@ -120,7 +147,7 @@ func (s *Server) setUpServices(ctx context.Context, a Agent) error {
 		}
 	}
 	// The room list is read by the key holder, and the standing
-	// permissions by the bridge.
+	// permissions and the granted folders by the bridge.
 	rec := s.record(a.Name)
 	all, err := rec.Read()
 	if err != nil {
@@ -137,19 +164,65 @@ func (s *Server) setUpServices(ctx context.Context, a Agent) error {
 		"KEYHOLDER_ROOMS_FILE=" + rooms,
 		"KEYHOLDER_ACCEPTED_FILE=" + filepath.Join(dir, "accepted"),
 		"KEYHOLDER_BRIDGE_UID=" + strconv.Itoa(buid),
+		"KEYHOLDER_FILES_DIR=" + s.filesInDir(a.Name),
+		"KEYHOLDER_MAX_FILE_BYTES=" + strconv.Itoa(s.Config.Files.MaxBytes()),
+		"KEYHOLDER_SEND_DIR=" + s.filesOutDir(a.Name),
 	}, "\n") + "\n"
-	bridgeEnv := strings.Join([]string{
+	// The speech-to-text endpoint's key, if there is one, is copied for the
+	// bridge alone, which makes the requests.
+	speech := []string{"BRIDGE_SPEECH_ENDPOINT=" + s.Config.Speech.Endpoint, "BRIDGE_SPEECH_MODEL=" + s.Config.Speech.Model}
+	speechToken := filepath.Join(dir, "bridge", "speech-token")
+	os.Remove(speechToken)
+	if s.Config.Speech.Endpoint != "" && s.Config.Speech.TokenFile != "" {
+		token, err := os.ReadFile(s.Config.Speech.TokenFile)
+		if err != nil {
+			return fmt.Errorf("reading the speech endpoint's key: %w", err)
+		}
+		if err := os.WriteFile(speechToken, token, 0o400); err != nil {
+			return err
+		}
+		if err := ownedBy(speechToken, buid, bgid, 0o400); err != nil {
+			return err
+		}
+		speech = append(speech, "BRIDGE_SPEECH_TOKEN_FILE="+speechToken)
+	}
+	bridgeEnv := strings.Join(append([]string{
 		"BRIDGE_AGENT=" + a.Name,
 		"BRIDGE_STATE_DIR=" + filepath.Join(dir, "bridge"),
 		"BRIDGE_KEYHOLDER_SOCKET=" + units.KeyHolderSocket(a.Name),
 		"BRIDGE_OPENCODE_URL=http://127.0.0.1:" + strconv.Itoa(a.Port),
 		"BRIDGE_DIRECTORY=" + a.Folder,
 		"BRIDGE_ALLOWS_FILE=" + rec.AllowsFile(),
-	}, "\n") + "\n"
+		"BRIDGE_FOLDERS_FILE=" + rec.FoldersFile(),
+		"BRIDGE_BACKLOG_MESSAGES=" + strconv.Itoa(s.Config.Backlog.Messages),
+		"BRIDGE_BACKLOG_MINUTES=" + strconv.Itoa(s.Config.Backlog.Minutes),
+		"BRIDGE_INBOX_DIR=" + s.inboxDir(a.Name),
+		"BRIDGE_INBOX_DAYS=" + strconv.Itoa(s.Config.Files.KeepDays),
+		"BRIDGE_OUTBOX_DIR=" + s.outboxDir(a.Name),
+		"BRIDGE_SEND_DIR=" + s.filesOutDir(a.Name),
+		"BRIDGE_MAX_FILE_BYTES=" + strconv.Itoa(s.Config.Files.MaxBytes()),
+		"BRIDGE_SECRETS_FILE=" + s.leakCheckFile(a.Name),
+	}, speech...), "\n") + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "keyholder.env"), []byte(keyEnv), 0o644); err != nil {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dir, "bridge.env"), []byte(bridgeEnv), 0o644)
+}
+
+// filesInDir is where an agent's key holder leaves the owner's files for
+// its bridge, and inboxDir where the bridge puts them for the box.
+func (s *Server) filesInDir(agent string) string {
+	return filepath.Join(s.agentDir(agent), "files-in")
+}
+
+func (s *Server) inboxDir(agent string) string { return filepath.Join(s.agentDir(agent), "inbox") }
+
+// outboxDir is where an agent puts files for the owner, and filesOutDir
+// where its bridge leaves them for its key holder to send.
+func (s *Server) outboxDir(agent string) string { return filepath.Join(s.agentDir(agent), "outbox") }
+
+func (s *Server) filesOutDir(agent string) string {
+	return filepath.Join(s.agentDir(agent), "files-out")
 }
 
 // RoomChange is a room an agent has stopped acting on, as its key holder

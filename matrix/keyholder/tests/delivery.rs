@@ -82,6 +82,270 @@ async fn no_loss_across_a_long_gap() -> anyhow::Result<()> {
     kh.quiet(QUICK).await
 }
 
+/// Each message says how many more of the owner's wait behind it, so that
+/// the bridge can tell a backlog from its first message.
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_messages_are_counted() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let (s, kh) = setup(&url, &url, &[]).await?;
+    kh.kill().await?;
+    let texts: Vec<String> = (0..4).map(|i| format!("waiting message {i}")).collect();
+    for t in &texts {
+        s.owner.send(&s.room, t).await?;
+    }
+    let mut kh = s.kh.start().await?;
+    for (i, t) in texts.iter().enumerate() {
+        let m = kh.take(t).await?;
+        assert_eq!(
+            m["waiting"].as_u64().unwrap_or(0),
+            (texts.len() - 1 - i) as u64,
+            "{t}: {m}"
+        );
+    }
+    // A message that arrives with nothing behind it says nothing.
+    s.owner.send(&s.room, "alone").await?;
+    let m = kh.take("alone").await?;
+    assert!(m.get("waiting").is_none(), "{m}");
+    kh.quiet(QUICK).await
+}
+
+/// A file the owner sends is fetched, checked against its hash and
+/// decrypted, and left where the bridge can take it; the message that goes
+/// on carries the file's name, but neither its key nor its address.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_fetched_checked_and_decrypted() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let files = tempfile::tempdir()?;
+    let dir = files.path().to_str().unwrap();
+    let (s, mut kh) = setup(&url, &url, &[("KEYHOLDER_FILES_DIR", dir)]).await?;
+    let data: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+    s.owner
+        .send_file(&s.room, "report.pdf", "application/pdf", data.clone())
+        .await?;
+    let m = kh.take("report.pdf").await?;
+    assert_eq!(m["content"]["msgtype"], "m.file", "{m}");
+    assert_eq!(m["content"]["info"]["mimetype"], "application/pdf", "{m}");
+    assert!(m["content"].get("file").is_none(), "the key went on: {m}");
+    assert_eq!(m["file"]["size"], data.len());
+    let path = std::path::PathBuf::from(m["file"]["path"].as_str().unwrap());
+    assert!(path.starts_with(files.path()), "{m}");
+    assert_eq!(std::fs::read(&path)?, data);
+    let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path)?.permissions());
+    assert_eq!(mode & 0o777, 0o640);
+    // Nothing else is left behind, and an ordinary message still carries
+    // no file.
+    assert_eq!(std::fs::read_dir(files.path())?.count(), 1);
+    // A homeserver that sends the file's message again as a new event is
+    // refused, as for any replay, and the file fetched for it is not kept.
+    s.owner
+        .replay(&s.room, &m["event_id"].as_str().unwrap().try_into()?)
+        .await?;
+    let r = kh.expect("refused").await?;
+    assert!(
+        r["reason"].as_str().unwrap().starts_with("replay of"),
+        "{r}"
+    );
+    assert_eq!(std::fs::read_dir(files.path())?.count(), 1);
+    s.owner.send(&s.room, "and some words").await?;
+    let m = kh.take("and some words").await?;
+    assert!(m.get("file").is_none(), "{m}");
+    kh.quiet(QUICK).await
+}
+
+/// A file larger than the limit is refused: by the size its message gives,
+/// and, if the message understates it, as soon as the download passes the
+/// limit. Nothing of it is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_too_large_is_refused() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let files = tempfile::tempdir()?;
+    let env = [
+        ("KEYHOLDER_FILES_DIR", files.path().to_str().unwrap()),
+        ("KEYHOLDER_MAX_FILE_BYTES", "1000"),
+    ];
+    let (s, mut kh) = setup(&url, &url, &env).await?;
+    s.owner
+        .send_file(
+            &s.room,
+            "big.bin",
+            "application/octet-stream",
+            vec![7; 5000],
+        )
+        .await?;
+    let r = kh.expect("refused").await?;
+    assert!(
+        r["reason"]
+            .as_str()
+            .unwrap()
+            .contains("larger than the limit of 1 MB"),
+        "{r}"
+    );
+    let file = s.owner.upload_encrypted(&vec![7; 5000]).await?;
+    s.owner
+        .send_content(
+            &s.room,
+            json!({"msgtype": "m.file", "body": "small.bin", "file": file, "info": {"size": 10}}),
+        )
+        .await?;
+    let r = kh.expect("refused").await?;
+    assert!(
+        r["reason"]
+            .as_str()
+            .unwrap()
+            .contains("larger than the limit"),
+        "{r}"
+    );
+    assert_eq!(std::fs::read_dir(files.path())?.count(), 0);
+    // One within the limit still arrives.
+    s.owner
+        .send_file(&s.room, "small.txt", "text/plain", b"hello".to_vec())
+        .await?;
+    let m = kh.take("small.txt").await?;
+    assert_eq!(
+        std::fs::read(m["file"]["path"].as_str().unwrap())?,
+        b"hello"
+    );
+    kh.quiet(QUICK).await
+}
+
+/// A file whose bytes are not those the owner's message vouches for, one
+/// that was never encrypted, one whose address is not an address, and one
+/// the homeserver does not have are all refused, each for its reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_cannot_be_trusted_is_refused() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let files = tempfile::tempdir()?;
+    let dir = files.path().to_str().unwrap();
+    let (s, mut kh) = setup(&url, &url, &[("KEYHOLDER_FILES_DIR", dir)]).await?;
+    let good = s.owner.upload_encrypted(b"the real bytes").await?;
+    let other = s.owner.upload_encrypted(b"some other bytes").await?;
+
+    // The homeserver gives other bytes than the message's hash vouches for.
+    let mut swapped = good.clone();
+    swapped["url"] = other["url"].clone();
+    // The message names no encrypted file, only a plain address.
+    let plain = json!({"msgtype": "m.file", "body": "plain.txt", "url": good["url"]});
+    let mut odd = good.clone();
+    odd["url"] = json!("mxc://example.org/../../etc/passwd");
+    let mut gone = good.clone();
+    let server = good["url"].as_str().unwrap().rsplit_once('/').unwrap().0;
+    gone["url"] = json!(format!("{server}/doesnotexist"));
+    for (content, want) in [
+        (
+            json!({"msgtype": "m.file", "body": "swapped.txt", "file": swapped}),
+            "does not match the hash",
+        ),
+        (plain, "was not encrypted"),
+        (
+            json!({"msgtype": "m.image", "body": "odd.png", "file": odd}),
+            "address cannot be read",
+        ),
+        (
+            json!({"msgtype": "m.file", "body": "gone.txt", "file": gone}),
+            "the homeserver does not have it",
+        ),
+    ] {
+        s.owner.send_content(&s.room, content).await?;
+        let r = kh.expect("refused").await?;
+        assert!(r["reason"].as_str().unwrap().contains(want), "{want}: {r}");
+    }
+    assert_eq!(std::fs::read_dir(files.path())?.count(), 0);
+    // The untouched file still arrives.
+    s.owner
+        .send_content(
+            &s.room,
+            json!({"msgtype": "m.file", "body": "good.txt", "file": good}),
+        )
+        .await?;
+    let m = kh.take("good.txt").await?;
+    assert_eq!(
+        std::fs::read(m["file"]["path"].as_str().unwrap())?,
+        b"the real bytes"
+    );
+    kh.quiet(QUICK).await
+}
+
+/// A file the bridge leaves for the key holder is encrypted, uploaded and
+/// posted once for a request, to a granted room only, and then removed;
+/// the owner can fetch and decrypt it. The file is named by one name in the
+/// key holder's own folder, never by a path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_sent_encrypted_once() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let out = tempfile::tempdir()?;
+    let env = [
+        ("KEYHOLDER_SEND_DIR", out.path().to_str().unwrap()),
+        ("KEYHOLDER_MAX_FILE_BYTES", "100000"),
+    ];
+    let (s, mut kh) = setup(&url, &url, &env).await?;
+    let data: Vec<u8> = (0..50_000u32).map(|i| (i % 249) as u8).collect();
+    std::fs::write(out.path().join("f1"), &data)?;
+    let send = json!({"type": "send_file", "request": "file-1", "room": s.room, "file": "f1",
+        "name": "results.csv", "mimetype": "text/csv", "caption": "The results you asked for."});
+    kh.write(send.clone()).await?;
+    let first = kh.expect("sent").await?;
+    kh.write(send).await?;
+    let second = kh.expect("sent").await?;
+    assert_eq!(first["event_id"], second["event_id"]);
+    assert!(!out.path().join("f1").exists(), "the sent file was left");
+    let event = first["event_id"].as_str().unwrap().try_into()?;
+    let content = s.owner.read(&s.room, &event).await?;
+    assert_eq!(content["msgtype"], "m.file", "{content}");
+    assert_eq!(content["filename"], "results.csv", "{content}");
+    assert_eq!(content["body"], "The results you asked for.", "{content}");
+    assert_eq!(content["info"]["mimetype"], "text/csv", "{content}");
+    assert!(
+        content["file"]["url"].is_string(),
+        "not encrypted: {content}"
+    );
+    assert_eq!(s.owner.fetch_file(&content).await?, data);
+
+    // Each of these is refused, and nothing is posted.
+    std::fs::write(out.path().join("f2"), b"small")?;
+    std::fs::write(out.path().join("big"), vec![1u8; 200_000])?;
+    std::os::unix::fs::symlink("/etc/hostname", out.path().join("link"))?;
+    let outside = out.path().parent().unwrap().join("outside-the-folder");
+    std::fs::write(&outside, b"not for sending")?;
+    let up = format!("../{}", outside.file_name().unwrap().to_str().unwrap());
+    for (room, file, want) in [
+        ("!other:localhost", "f2", "the room is not granted"),
+        (
+            s.room.as_str(),
+            up.as_str(),
+            "the file is not named by one plain name",
+        ),
+        (
+            s.room.as_str(),
+            outside.to_str().unwrap(),
+            "the file is not named by one plain name",
+        ),
+        (s.room.as_str(), "link", "there is no such file to send"),
+        (s.room.as_str(), "missing", "there is no such file to send"),
+        (s.room.as_str(), "big", "the file is larger than the limit"),
+    ] {
+        kh.write(
+            json!({"type": "send_file", "request": format!("bad-{file}-{}", room.len()),
+            "room": room, "file": file, "name": "x.txt"}),
+        )
+        .await?;
+        let r = kh.expect("send_failed").await?;
+        assert_eq!(r["reason"], want, "{file}: {r}");
+        assert_eq!(r["retry"], false, "{r}");
+    }
+    std::fs::remove_file(&outside)?;
+    kh.quiet(QUICK).await
+}
+
 /// Killed after handing a message over but before the acknowledgement:
 /// the message comes again once, with the same event id, and nothing else
 /// is lost or doubled.

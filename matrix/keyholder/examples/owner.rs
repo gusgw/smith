@@ -16,8 +16,11 @@
 //!     {"cmd":"verify","user":"@a"}   -> {"emoji":[...]}, then waits for
 //!     {"cmd":"confirm"} or {"cmd":"cancel"}           -> {"verified":true}
 //!     {"cmd":"send","room":"!r","text":"..."}         -> {"event":"$e"}
+//!     {"cmd":"send_file","room":"!r","name":"a.txt","mime":"text/plain",
+//!      "text":"..."} (or "path":"/a/file")            -> {"event":"$e"}
 //!     {"cmd":"wait_message","room":"!r","from":"@a","timeout":120}
-//!                                     -> {"event":"$e","body":"...","edits":"$x"}
+//!                                     -> {"event":"$e","body":"...","edits":"$x",
+//!                                         "file":{"name","size","sha256","text"}}
 //!     {"cmd":"devices","user":"@a"}                   -> {"devices":[...]}
 //!     {"cmd":"logout"}                                -> {"logged_out":true}
 //!     {"cmd":"quit"}
@@ -41,7 +44,7 @@ use matrix_sdk::{
     ruma::{
         OwnedRoomId, OwnedUserId,
         api::client::uiaa,
-        events::room::message::{OriginalSyncRoomMessageEvent, Relation},
+        events::room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
     },
 };
 use serde_json::{Value, json};
@@ -59,6 +62,9 @@ struct Seen {
     event: String,
     body: String,
     edits: Option<String>,
+    /// A file the message brought, fetched and decrypted: its name, size
+    /// and SHA-256, and its words if it is short text.
+    file: Option<Value>,
 }
 
 #[tokio::main]
@@ -170,26 +176,60 @@ async fn main() -> Result<()> {
     }
     let seen: Arc<Mutex<VecDeque<Seen>>> = Arc::default();
     let s = seen.clone();
-    client.add_event_handler(move |ev: OriginalSyncRoomMessageEvent, room: Room| {
-        let s = s.clone();
-        async move {
-            let edits = match &ev.content.relates_to {
-                Some(Relation::Replacement(r)) => Some(r.event_id.to_string()),
-                _ => None,
-            };
-            let body = match &ev.content.relates_to {
-                Some(Relation::Replacement(r)) => r.new_content.msgtype.body().to_string(),
-                _ => ev.content.msgtype.body().to_string(),
-            };
-            s.lock().await.push_back(Seen {
-                room: room.room_id().to_string(),
-                sender: ev.sender.to_string(),
-                event: ev.event_id.to_string(),
-                body,
-                edits,
-            });
-        }
-    });
+    client.add_event_handler(
+        move |ev: OriginalSyncRoomMessageEvent, room: Room, client: Client| {
+            let s = s.clone();
+            async move {
+                // A file is fetched and decrypted as Element would, which also
+                // checks it against its hash.
+                let media = client.media();
+                let fetched = match &ev.content.msgtype {
+                    MessageType::File(c) => {
+                        Some((c.filename().to_owned(), media.get_file(c, false).await))
+                    }
+                    MessageType::Image(c) => {
+                        Some((c.filename().to_owned(), media.get_file(c, false).await))
+                    }
+                    MessageType::Audio(c) => {
+                        Some((c.filename().to_owned(), media.get_file(c, false).await))
+                    }
+                    MessageType::Video(c) => {
+                        Some((c.filename().to_owned(), media.get_file(c, false).await))
+                    }
+                    _ => None,
+                };
+                let file = fetched.map(|(name, data)| match data {
+                    Ok(Some(d)) => {
+                        use sha2::Digest;
+                        let sum: String = sha2::Sha256::digest(&d)
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect();
+                        let text = std::str::from_utf8(&d).ok().filter(|t| t.len() <= 2000);
+                        json!({"name": name, "size": d.len(), "sha256": sum, "text": text})
+                    }
+                    Ok(None) => json!({"name": name, "error": "the message names no file"}),
+                    Err(e) => json!({"name": name, "error": e.to_string()}),
+                });
+                let edits = match &ev.content.relates_to {
+                    Some(Relation::Replacement(r)) => Some(r.event_id.to_string()),
+                    _ => None,
+                };
+                let body = match &ev.content.relates_to {
+                    Some(Relation::Replacement(r)) => r.new_content.msgtype.body().to_string(),
+                    _ => ev.content.msgtype.body().to_string(),
+                };
+                s.lock().await.push_back(Seen {
+                    room: room.room_id().to_string(),
+                    sender: ev.sender.to_string(),
+                    event: ev.event_id.to_string(),
+                    body,
+                    edits,
+                    file,
+                });
+            }
+        },
+    );
     // The sync starts again after any failure, such as the homeserver
     // being unreachable for a while, so that the owner never goes deaf.
     let sync = client.clone();
@@ -351,6 +391,25 @@ async fn handle(
                 .await?;
             json!({"event": resp.response.event_id})
         }
+        // A file as Element sends one: encrypted, uploaded, and named in
+        // an encrypted message. Its bytes are "text", or a file's at "path".
+        "send_file" => {
+            let r = room(client, field(cmd, "room")?).await?;
+            let data = match cmd["path"].as_str() {
+                Some(p) => std::fs::read(p)?,
+                None => field(cmd, "text")?.as_bytes().to_vec(),
+            };
+            let mime = cmd["mime"].as_str().unwrap_or("application/octet-stream");
+            let resp = r
+                .send_attachment(
+                    field(cmd, "name")?,
+                    &mime.parse()?,
+                    data,
+                    matrix_sdk::attachment::AttachmentConfig::new(),
+                )
+                .await?;
+            json!({"event": resp.event_id})
+        }
         "wait_message" => {
             let room_id = field(cmd, "room")?.to_string();
             let from = field(cmd, "from")?.to_string();
@@ -361,7 +420,7 @@ async fn handle(
                     let mut q = seen.lock().await;
                     if let Some(i) = q.iter().position(|m| m.room == room_id && m.sender == from) {
                         let m = q.remove(i).unwrap();
-                        break json!({"event": m.event, "body": m.body, "edits": m.edits});
+                        break json!({"event": m.event, "body": m.body, "edits": m.edits, "file": m.file});
                     }
                 }
                 if tokio::time::Instant::now() > deadline {

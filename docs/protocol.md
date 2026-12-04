@@ -41,8 +41,10 @@ moment.
 |             |        |                     |                                 |
 | message     | key    | room, event_id,     | A message from the owner,       |
 |             | holder | sender, device,     | decrypted and checked.          |
-|             |        | trust, ts, content  | `content` is the event content  |
-|             |        |                     | as Matrix gives it.             |
+|             |        | trust, ts, content; | `content` is the event content  |
+|             |        | waiting if any      | as Matrix gives it.             |
+|             |        | wait; file if it    |                                 |
+|             |        | brings one          |                                 |
 |             |        |                     |                                 |
 | ack         | bridge | event_id            | The bridge has durably handed   |
 |             |        |                     | the message on.                 |
@@ -71,6 +73,11 @@ moment.
 |             |        |                     | again under the same id may     |
 |             |        |                     | succeed.                        |
 |             |        |                     |                                 |
+| send_file   | bridge | request, room,      | Post a file the bridge has left |
+|             |        | file, name;         | in the key holder's folder for  |
+|             |        | mimetype and        | files to send. Answered with    |
+|             |        | caption if wanted   | `sent` or `send_failed`.        |
+|             |        |                     |                                 |
 | get_status  | bridge | request             | Ask for the key holder's state. |
 |             |        |                     |                                 |
 | status      | key    | request, synced,    | The key holder's state.         |
@@ -96,9 +103,31 @@ room's history, except that a held message comes when it can be delivered,
 after newer ones. `held`, `lost`, `refused`, `sent`, `send_failed`, `status`
 and `error` need no acknowledgement.
 
+A `message` may carry `waiting`: how many more of the owner's messages the
+key holder has already fetched from the room and will examine after this
+one. At least that many wait behind it; more may, beyond what it has
+fetched, and one it counts may turn out to be an edit or be refused. The
+bridge uses it to tell from the first message that a backlog has built up,
+as after the machine was off.
+
 While a message waits for its acknowledgement, the bridge may still send
 `send` and `get_status`, and the key holder answers them at once. An `ack`
 that names no waiting message is ignored.
+
+## Files
+
+When the owner sends a file, its bytes are on the homeserver, encrypted, and
+its key and the hash of those bytes are in the owner's encrypted message. The
+key holder fetches the bytes, stopping at a limit on size and on time, checks
+them against the hash, decrypts them, and writes the file into a folder that
+only the bridge can read. The `message` then carries `file`, with the file's
+`path` and `size`, and its `content` keeps the file's name and type but no
+longer its key or its address. The bridge takes the file from there; one never
+taken is removed after a day.
+
+A file that is too large, does not match its hash, was not encrypted, or is
+not on the homeserver is never delivered: the message is `refused` with the
+reason. One that cannot be fetched for now is `held` and tried again.
 
 ## Sending
 
@@ -108,6 +137,14 @@ and is answered with the same event id. A request first tried more than
 24 hours ago is refused with `retry` false, because the homeserver may have
 forgotten the transaction id by then. A send to a room that is not granted is
 refused with `retry` false.
+
+To send a file, the bridge writes it into a folder of its own that only the
+key holder can read besides, and asks with `send_file`: `file` is the file's
+one plain name in that folder, never a path, and `name` is what the room is
+to call it. The key holder encrypts and uploads the file and posts it, under
+the same rules as `send`: once for a request id, and only to a granted room.
+It then removes the file. A name that is a path, a link, a missing file, or
+one over the size limit is refused with `retry` false.
 
 ## Errors
 

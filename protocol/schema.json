@@ -17,6 +17,9 @@
         },
         {
           "$ref": "#/$defs/get_status"
+        },
+        {
+          "$ref": "#/$defs/send_file"
         }
       ]
     },
@@ -153,6 +156,50 @@
       ],
       "additionalProperties": true
     },
+    "send_file": {
+      "title": "send_file",
+      "description": "Post a file to a granted room, encrypted and uploaded as the room requires. Sent once per request id, however often it is asked, and answered with sent or send_failed.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "send_file"
+        },
+        "request": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "The bridge's id for this request; the key holder echoes it."
+        },
+        "room": {
+          "type": "string",
+          "description": "The room id, such as !abc:example.org."
+        },
+        "file": {
+          "type": "string",
+          "description": "The file's name in the folder where the bridge leaves files for the key holder: one plain name, never a path."
+        },
+        "name": {
+          "type": "string",
+          "description": "What the room is to call the file."
+        },
+        "mimetype": {
+          "type": "string",
+          "description": "The file's type, such as text/csv, if the bridge knows it."
+        },
+        "caption": {
+          "type": "string",
+          "description": "Words to go with the file."
+        }
+      },
+      "required": [
+        "type",
+        "request",
+        "room",
+        "file",
+        "name"
+      ],
+      "additionalProperties": true
+    },
     "welcome": {
       "title": "welcome",
       "description": "The handshake succeeded.",
@@ -224,6 +271,31 @@
         "content": {
           "type": "object",
           "description": "The decrypted event content, as Matrix gives it (msgtype, body and so on)."
+        },
+        "waiting": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many more of the owner's messages the key holder has already fetched and will examine after this one: at least so many wait behind it. Left out when none do."
+        },
+        "file": {
+          "type": "object",
+          "description": "The message's file, fetched, checked against the hash in the owner's message and decrypted, in a folder the bridge can read. The content then carries neither the file's key nor its address.",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "Where the key holder left the file."
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The decrypted file's size in bytes."
+            }
+          },
+          "required": [
+            "path",
+            "size"
+          ],
+          "additionalProperties": true
         }
       },
       "required": [

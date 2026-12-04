@@ -19,7 +19,10 @@ it and compare emoji. Then the owner's message must be answered in the
 room. It fails if the steps grow beyond MAX_STEPS. With --upgrade-to, it then
 gives the agent two more grants, installs the newer package as the guide
 says, restarts the agent, and checks that it kept its grants, its Matrix
-device and its room, and answers again. Last, it uninstalls with --purge,
+device and its room, and answers again. Where the release has an inbox, the
+owner then sends a file, which the agent's commands must be able to read
+there and not to change; and where it has an outbox, the agent sends a file
+back, which the owner must receive, while a link in the outbox is refused. Last, it uninstalls with --purge,
 removes the package, and checks that nothing is left behind. The machine is
 destroyed afterwards unless KEEP=1.
 """
@@ -220,6 +223,85 @@ def ask(owner, room, text, what):
     check(what, ANSWER in ans.get("body", ""), ans)
 
 
+def tool_results(seen):
+    """What the agent's tools answered in the newest request the stand-in
+    model received, for a failure's report."""
+    try:
+        last = json.loads(seen)[-1]
+        return "\n".join(str(msg.get("content"))[:300] for msg in last.get("messages", []) if msg.get("role") == "tool")
+    except (ValueError, IndexError, AttributeError):
+        return seen[-800:]
+
+
+def a_file(m, owner, room, name, mport):
+    """The owner sends a file. It must reach the agent's inbox, where the
+    agent's commands can read it and cannot change it. Nothing is checked if
+    the installed release has no inbox."""
+    inbox = f"/var/lib/{name}/agents/{AGENT}/inbox"
+    has, _ = m.sh(f"sudo test -d {inbox}")
+    if not has:
+        log("this release has no inbox; the file is not tried")
+        return
+    words = "words from the owner " + secrets.token_hex(4)
+    script = {"replies": [{"tool_calls": [{"name": "shell", "arguments": {
+        "command": f"cat /run/{name}/inbox/*; touch /run/{name}/inbox/new", "description": "read the inbox"}}]}],
+        "fallback": ANSWER}
+    standin = f"http://127.0.0.1:{mport}/_standin/"
+
+    def post(s):
+        urllib.request.urlopen(urllib.request.Request(standin + "script", data=json.dumps(s).encode(), method="POST",
+                                                      headers={"Content-Type": "application/json"}), timeout=30).read()
+    post(script)
+    while not owner.cmd(cmd="wait_message", room=room, **{"from": AGENT_ID}, timeout=3).get("timeout"):
+        pass
+    sent = owner.cmd(cmd="send_file", room=room, name="notes for the agent.txt", mime="text/plain", text=words)
+    ans = owner.cmd(cmd="wait_message", room=room, **{"from": AGENT_ID}, timeout=300)
+    check("a file from the owner is answered", sent.get("event") and ANSWER in ans.get("body", ""), (sent, ans))
+    with urllib.request.urlopen(standin + "requests", timeout=30) as r:
+        seen = r.read().decode()
+    check("the agent was told where the file is", f"/run/{name}/inbox/" in seen and "-notes_for_the_agent.txt (text/plain" in seen,
+          seen[-600:])
+    check("the agent's commands read the file in the inbox, and cannot write there",
+          words in seen and "Read-only file system" in seen, seen[-600:])
+    _, out = m.sh(f"sudo ls -l {inbox}; sudo find /var/lib/{name}/agents/{AGENT}/files-in -type f | wc -l")
+    check("the inbox holds the one file, and the key holder's copy is gone",
+          out.count("-notes_for_the_agent.txt") == 1 and out.strip().endswith("\n0"), out)
+    post({"fallback": ANSWER})
+    has, _ = m.sh(f"sudo test -d /var/lib/{name}/agents/{AGENT}/outbox")
+    if not has:
+        log("this release has no outbox; no file is sent back")
+        return
+
+    # The other way: the agent writes a file in its outbox and sends it;
+    # a link there, to a file outside, is refused.
+    back = "words from the agent " + secrets.token_hex(4)
+    outbox = f"/run/{name}/outbox"
+    post({"replies": [
+        {"tool_calls": [{"name": "shell", "arguments": {
+            "command": f"echo '{back}' > {outbox}/back.txt; ln -sf /etc/hostname {outbox}/link; ls {outbox}",
+            "description": "write the outbox"}}]},
+        {"tool_calls": [{"name": "matrix_send_file", "arguments": {"path": "link"}}]},
+        {"tool_calls": [{"name": "matrix_send_file", "arguments": {"path": "back.txt", "caption": "From the agent."}}]},
+    ], "fallback": ANSWER})
+    while not owner.cmd(cmd="wait_message", room=room, **{"from": AGENT_ID}, timeout=3).get("timeout"):
+        pass
+    owner.cmd(cmd="send", room=room, text="send me a file back")
+    files = []
+    for _ in range(4):
+        ans = owner.cmd(cmd="wait_message", room=room, **{"from": AGENT_ID}, timeout=300)
+        if ans.get("file"):
+            files.append(ans)
+        if ans.get("timeout") or ANSWER in ans.get("body", ""):
+            break
+    check("the owner receives the agent's file, with its caption",
+          len(files) == 1 and files[0]["file"].get("name") == "back.txt" and (files[0]["file"].get("text") or "").strip() == back
+          and files[0].get("body") == "From the agent.", files or "no file arrived")
+    with urllib.request.urlopen(standin + "requests", timeout=30) as r:
+        seen = r.read().decode()
+    check("a link in the outbox is not followed", "is a link, or goes through one" in seen, tool_results(seen))
+    post({"fallback": ANSWER})
+
+
 def remake(m, owner, server, name, made):
     """Removes the agent and makes it again with the same name, folder and
     Matrix account, as after removing it by mistake, typing the password and
@@ -245,7 +327,7 @@ def remake(m, owner, server, name, made):
     ask(owner, room, "hello once more", "the remade agent answers in the room")
 
 
-def upgrade(m, owner, server, room, name, kind, new):
+def upgrade(m, owner, server, room, name, kind, new, mport):
     """Upgrades to the newer package as the guide says, and checks that the
     agent kept its grants, its device and its room. Returns the package
     file's name, which uninstalling needs for a tarball."""
@@ -279,6 +361,7 @@ def upgrade(m, owner, server, room, name, kind, new):
     ask(owner, room, "hello again", "the owner's message is answered after the upgrade")
     ok, out = m.sh(f"sudo cat {records}/keyholder/version {records}/bridge/version")
     check(f"the agent's key holder and bridge run {nver}", out.split() == [nver, nver], out)
+    a_file(m, owner, room, name, mport)
     return nbase
 
 
@@ -380,7 +463,9 @@ def main():
         check(f"a person takes {len(steps)} steps, no more than {MAX_STEPS}", len(steps) <= MAX_STEPS,
               "\n".join(steps))
         if a.upgrade_to and room:
-            base = upgrade(m, owner, server, room, name, kind, Path(a.upgrade_to).resolve())
+            base = upgrade(m, owner, server, room, name, kind, Path(a.upgrade_to).resolve(), mport)
+        elif room:
+            a_file(m, owner, room, name, mport)
         if a.remake and room:
             remake(m, owner, server, name, made)
 

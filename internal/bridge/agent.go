@@ -56,8 +56,24 @@ type Request struct {
 	Kind      string // "permission" or "question"
 	Action    string // for a permission: shell, read, edit and so on
 	Resources []string
-	Detail    string // for an edit, its diff, if the agent gives one
+	// Paths names, for each resource in turn, the file or folder it stands
+	// for, as the agent wrote it, or "" if it stands for none, as a
+	// command does. The room is told where each lies.
+	Paths []string
+	// Folder is the folder a command runs in or a search looks in, if the
+	// agent named one; otherwise it is the agent's own.
+	Folder string
+	// Changes are what an edit would change, file by file.
+	Changes   []Change
 	Questions []Question
+}
+
+// Change is what an edit would do to one file.
+type Change struct {
+	Path                 string
+	Status               string // "added", "modified" or "deleted"
+	Patch                string // a unified diff
+	Additions, Deletions int
 }
 
 // Question is one question in a form, with its set answers.
@@ -68,12 +84,19 @@ type Question struct {
 	Multiple bool     `json:"multiple,omitempty"`
 }
 
-// Status is the agent's state, for !status.
+// Status is the agent's state, for !status and for the alert when it seems
+// stuck.
 type Status struct {
 	Busy         bool
 	Running      string // the tool running now, if any
 	LastActivity time.Time
 	LastOutcome  string // how the last turn ended
+	// Turn is the message the running turn answers. Repeats is how many
+	// times in a row the turn's newest tool call has been made with the
+	// same arguments, and Repeated says what it is.
+	Turn     string
+	Repeats  int
+	Repeated string
 }
 
 // Event is something the agent tells the bridge.

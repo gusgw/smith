@@ -429,6 +429,61 @@ func TestTheServicesCanReachTheirFolders(t *testing.T) {
 			t.Errorf("%s: %v %v, want %v", path, fi.Mode().Perm(), err, want)
 		}
 	}
+	// The folders that files pass through, to the agent and from it, are
+	// closed to others, and new files in them take the folder's group. The
+	// key holder and the bridge are told theirs, and the box sees the inbox
+	// read-only and the outbox to write.
+	dir := filepath.Join(r.s.StateDir, "agents", "alice")
+	for _, f := range []string{"files-in", "inbox", "outbox", "files-out"} {
+		fi, err := os.Stat(filepath.Join(dir, f))
+		if err != nil || fi.Mode().Perm() != 0o770 || fi.Mode()&os.ModeSetgid == 0 {
+			t.Errorf("%s: %v %v", f, fi.Mode(), err)
+		}
+	}
+	kh, _ := os.ReadFile(filepath.Join(dir, "keyholder.env"))
+	br, _ := os.ReadFile(filepath.Join(dir, "bridge.env"))
+	if !strings.Contains(string(kh), "KEYHOLDER_FILES_DIR="+filepath.Join(dir, "files-in")+"\n") ||
+		!strings.Contains(string(kh), "KEYHOLDER_MAX_FILE_BYTES=26214400\n") ||
+		!strings.Contains(string(kh), "KEYHOLDER_SEND_DIR="+filepath.Join(dir, "files-out")+"\n") ||
+		!strings.Contains(string(br), "BRIDGE_INBOX_DIR="+filepath.Join(dir, "inbox")+"\n") ||
+		!strings.Contains(string(br), "BRIDGE_OUTBOX_DIR="+filepath.Join(dir, "outbox")+"\n") ||
+		!strings.Contains(string(br), "BRIDGE_SEND_DIR="+filepath.Join(dir, "files-out")+"\n") ||
+		!strings.Contains(string(br), "BRIDGE_SECRETS_FILE="+filepath.Join(dir, "leak-check")+"\n") {
+		t.Errorf("settings:\n%s\n%s", kh, br)
+	}
+	a, _ := r.s.readAgent("alice")
+	spec, _, err := r.s.spec(*a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(spec.Binds, box.Bind{Source: filepath.Join(dir, "inbox"), Target: box.Inbox, ReadOnly: true}) ||
+		!slices.Contains(spec.Binds, box.Bind{Source: filepath.Join(dir, "outbox"), Target: box.Outbox}) {
+		t.Errorf("the box does not see the inbox read-only and the outbox: %+v", spec.Binds)
+	}
+	// A speech-to-text endpoint's key is copied for the bridge alone, and
+	// taken away again when the endpoint is.
+	if strings.Contains(string(br), "BRIDGE_SPEECH_TOKEN_FILE") || !strings.Contains(string(br), "BRIDGE_SPEECH_ENDPOINT=\n") {
+		t.Errorf("speech settings without an endpoint:\n%s", br)
+	}
+	key := filepath.Join(t.TempDir(), "key")
+	os.WriteFile(key, []byte("speech-key\n"), 0o600)
+	r.s.Config.Speech = config.Speech{Endpoint: "https://speech.example/v1", Model: "whisper", TokenFile: key}
+	if err := r.s.setUpServices(context.Background(), *a); err != nil {
+		t.Fatal(err)
+	}
+	copied := filepath.Join(dir, "bridge", "speech-token")
+	br, _ = os.ReadFile(filepath.Join(dir, "bridge.env"))
+	got, _ := os.ReadFile(copied)
+	fi, _ := os.Stat(copied)
+	if string(got) != "speech-key\n" || fi.Mode().Perm() != 0o400 ||
+		!strings.Contains(string(br), "BRIDGE_SPEECH_ENDPOINT=https://speech.example/v1\nBRIDGE_SPEECH_MODEL=whisper\nBRIDGE_SPEECH_TOKEN_FILE="+copied+"\n") {
+		t.Errorf("speech settings: key %q %v\n%s", got, fi.Mode(), br)
+	}
+	r.s.Config.Speech = config.Speech{}
+	r.s.setUpServices(context.Background(), *a)
+	if _, err := os.Stat(copied); err == nil {
+		t.Error("the key stayed after the endpoint was taken out")
+	}
 }
 
 // An account another agent uses is refused, whether written in full or by

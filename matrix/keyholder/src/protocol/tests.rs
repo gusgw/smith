@@ -135,6 +135,12 @@ impl Backend for Scripted {
             .and_then(VecDeque::pop_front)
             .unwrap_or_else(|| panic!("unexpected send {r:?}"))
     }
+    async fn send_file(&mut self, r: SendFileRequest) -> SendOutcome {
+        self.sends
+            .get_mut(&r.request)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or_else(|| panic!("unexpected send_file {r:?}"))
+    }
     async fn status(&mut self) -> StatusInfo {
         self.statuses.pop_front().expect("unexpected get_status")
     }
@@ -251,6 +257,9 @@ async fn lines_longer_than_one_mebibyte_close_the_connection() {
             }
         }
         async fn send(&mut self, _: SendRequest) -> SendOutcome {
+            unreachable!()
+        }
+        async fn send_file(&mut self, _: SendFileRequest) -> SendOutcome {
             unreachable!()
         }
         async fn status(&mut self) -> StatusInfo {

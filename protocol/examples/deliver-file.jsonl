@@ -1,0 +1,5 @@
+{"note": "A file from the owner: the key holder has fetched, checked and decrypted it, and the content names it but no longer carries its key or its address."}
+{"from": "bridge", "line": {"type": "hello", "versions": [1]}}
+{"from": "keyholder", "line": {"type": "welcome", "version": 1, "user_id": "@agent:example.org", "device_id": "KEYHOLDER1", "owner": "@owner:example.org"}}
+{"from": "keyholder", "line": {"type": "message", "room": "!room:example.org", "event_id": "$f1", "sender": "@owner:example.org", "device": "OWNERPHONE", "trust": "verified", "ts": 1794100000000, "content": {"msgtype": "m.file", "body": "report.pdf", "info": {"mimetype": "application/pdf", "size": 70000}}, "file": {"path": "/var/lib/agent/files-in/3fa9c2d17b0e4a55a1c09d7e2b6f8c41", "size": 70000}}}
+{"from": "bridge", "line": {"type": "ack", "event_id": "$f1"}}

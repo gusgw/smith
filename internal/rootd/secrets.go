@@ -354,6 +354,9 @@ func (s *Server) applySecretsLive(ctx context.Context, agent string, g grants.Gr
 		return false, nil
 	}
 	warnings, err := writeSecrets(filepath.Join(s.RunDir, "boxes", agent, "secrets"), o, all)
+	if err == nil {
+		err = s.writeLeakCheck(agent, o, all)
+	}
 	if err != nil {
 		log.Printf("applying %s to the running box of %s: %v", g, agent, err)
 		return false, nil

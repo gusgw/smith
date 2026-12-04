@@ -761,6 +761,14 @@ func (s *Server) spec(a Agent) (box.Spec, []string, error) {
 		return box.Spec{}, nil, err
 	}
 	binds = append(binds, box.Bind{Source: s.attachDir(a.Name), Target: boxAttach})
+	// The owner's files, which the bridge puts there; the box only reads.
+	if _, err := os.Stat(s.inboxDir(a.Name)); err == nil {
+		binds = append(binds, box.Bind{Source: s.inboxDir(a.Name), Target: box.Inbox, ReadOnly: true})
+	}
+	// Where the agent puts a file for the owner, for the bridge to take.
+	if _, err := os.Stat(s.outboxDir(a.Name)); err == nil {
+		binds = append(binds, box.Bind{Source: s.outboxDir(a.Name), Target: box.Outbox})
+	}
 	spec := box.Spec{
 		Machine: name.Machine(a.Name), Unit: name.BoxUnit(a.Name), Root: root, Owner: owner,
 		Workdir: a.Folder, Binds: binds, Properties: props,
@@ -775,6 +783,9 @@ func (s *Server) spec(a Agent) (box.Spec, []string, error) {
 	}
 	more, err := writeSecrets(filepath.Join(runDir, "secrets"), owner, all)
 	if err != nil {
+		return box.Spec{}, nil, err
+	}
+	if err := s.writeLeakCheck(a.Name, owner, all); err != nil {
 		return box.Spec{}, nil, err
 	}
 	spec.Binds = append(spec.Binds, ocBinds...)

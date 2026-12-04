@@ -8,13 +8,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"log"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 // Room is where the bridge posts: the key holder, or a fake in tests.
 type Room interface {
 	Send(ctx context.Context, s khproto.Send) (string, error)
+	SendFile(ctx context.Context, s khproto.SendFile) (string, error)
 }
 
 // Config describes the agent the bridge serves.
@@ -39,7 +41,32 @@ type Config struct {
 	// AllowsFile holds the owner's standing permissions, one ACTION:PATTERN
 	// per line, written by the root service when an allow grant changes.
 	AllowsFile string
-	Now        func() time.Time
+	// FoldersFile holds the folders the owner has granted, one PATH or
+	// PATH:ro per line, written by the root service when a folder grant
+	// changes. A request says where each of its paths lies among them.
+	FoldersFile string
+	// BacklogMessages and BacklogAge say what counts as a backlog: more
+	// waiting messages than the one, or any that waited longer than the
+	// other. Zero means DefaultBacklogMessages and DefaultBacklogAge.
+	BacklogMessages int
+	BacklogAge      time.Duration
+	// InboxDir is the folder where the bridge puts the owner's files, and
+	// InboxBox the same folder as the box sees it, read-only. A file is
+	// kept InboxDays days, or DefaultInboxDays if that is zero.
+	InboxDir, InboxBox string
+	InboxDays          int
+	// Speech transcribes the owner's voice messages; nil if no
+	// speech-to-text endpoint is set.
+	Speech *Speech
+	// OutboxDir is the folder where the agent puts files for the owner,
+	// and OutboxBox the same folder as the box sees it. SendDir is where
+	// the bridge leaves a file for the key holder to send. A file larger
+	// than MaxFileBytes is not sent, nor one that holds a secret listed in
+	// SecretsFile, which the root service writes.
+	OutboxDir, OutboxBox, SendDir string
+	MaxFileBytes                  int64
+	SecretsFile                   string
+	Now                           func() time.Time
 	// Durable makes the agent's acceptance of a message last through a
 	// power cut before the message is acknowledged: OpenCode's database is
 	// safe from a crash, not from a cut. Nil does
@@ -87,12 +114,29 @@ type Bridge struct {
 	// toolsUp is closed once OpenCode has connected to the reply tool.
 	toolsUp   chan struct{}
 	toolsOnce sync.Once
-	// rules records the rules last given to the agent, and allowsErr the
-	// last failure to read the standing permissions, logged once.
-	rules, allowsErr string
-	refusal          struct {
+	// rules records the rules last given to the agent, and allowsErr and
+	// foldersErr the last failure to read the standing permissions and the
+	// granted folders, each logged once.
+	rules, allowsErr, foldersErr string
+	refusal                      struct {
 		code string
 		at   time.Time
+	}
+	// stopped is when the owner last stopped the agent's turn from the
+	// room, and relisted the requests last listed again, and when.
+	stopped time.Time
+	// active is the latest moment the bridge itself knows the agent was
+	// not stuck: the bridge's own start, or a request settled.
+	active time.Time
+	// releasing is set while held messages are being passed on.
+	releasing bool
+	// swept is when the inbox was last cleared of old files, and sends
+	// when the agent's files of the last hour were sent.
+	swept    time.Time
+	sends    []time.Time
+	relisted struct {
+		codes string
+		at    time.Time
 	}
 }
 
@@ -101,7 +145,8 @@ func New(cfg Config, agent Agent, state *State, records *Records) *Bridge {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Bridge{cfg: cfg, agent: agent, state: state, judge: AskOwner, records: records, toolsUp: make(chan struct{})}
+	return &Bridge{cfg: cfg, agent: agent, state: state, judge: AskOwner, records: records, toolsUp: make(chan struct{}),
+		active: cfg.Now()}
 }
 
 // SetOwner records the owner's Matrix id, which the key holder reports.
@@ -214,11 +259,7 @@ func (b *Bridge) say(ctx context.Context, room, request, text string) {
 // message is fully handled, after which the caller acknowledges it; an
 // error means it was not, and it will come again.
 func (b *Bridge) HandleMessage(ctx context.Context, m *khproto.Message) error {
-	var content struct {
-		MsgType string `json:"msgtype"`
-		Body    string `json:"body"`
-	}
-	json.Unmarshal(m.Content, &content)
+	msgtype, text := textOf(m)
 	b.mu.Lock()
 	b.state.LastRoom = m.Room
 	err := b.state.Save()
@@ -226,19 +267,41 @@ func (b *Bridge) HandleMessage(ctx context.Context, m *khproto.Message) error {
 	if err != nil {
 		return err
 	}
-	switch content.MsgType {
-	case "m.text", "m.notice", "m.emote":
+	// Only the owner's own typed words can be a command or an answer: a
+	// file's caption never is, nor what a machine heard in a recording.
+	var body string
+	promptOnly := false
+	switch {
+	case slices.Contains([]string{"m.text", "m.notice", "m.emote"}, msgtype):
+		body = stripReplyFallback(text)
+		if strings.TrimSpace(body) == "" {
+			log.Printf("passed over %s: it is empty", m.EventID)
+			return nil
+		}
+	case slices.Contains(fileTypes, msgtype):
+		var ok bool
+		if body, ok, err = b.takeFile(ctx, m, msgtype); err != nil || !ok {
+			return err
+		}
+		promptOnly = true
 	default:
-		log.Printf("passed over %s: messages of type %q are not handled yet", m.EventID, content.MsgType)
+		log.Printf("passed over %s: messages of type %q are not handled", m.EventID, msgtype)
+		b.say(ctx, m.Room, "notype-"+m.EventID, "That kind of message cannot be passed on to the agent, which has not seen it.")
 		return nil
 	}
-	body := stripReplyFallback(content.Body)
-	if strings.TrimSpace(body) == "" {
-		log.Printf("passed over %s: it is empty", m.EventID)
-		return nil
-	}
-	if handled, err := b.command(ctx, m, body); handled || err != nil {
+	if kept, err := b.keepBack(ctx, m, body, promptOnly); kept || err != nil {
 		return err
+	}
+	return b.pass(ctx, m, body, promptOnly)
+}
+
+// pass acts on a message as it arrives: a command or an answer is carried
+// out, and anything else becomes a prompt for the agent.
+func (b *Bridge) pass(ctx context.Context, m *khproto.Message, body string, promptOnly bool) error {
+	if !promptOnly {
+		if handled, err := b.command(ctx, m, body); handled || err != nil {
+			return err
+		}
 	}
 	b.newPrompt(m.EventID)
 	b.setUnacked(true)
@@ -291,6 +354,7 @@ func (b *Bridge) newPrompt(turn string) {
 	b.replied = false
 	b.state.Turn = turn
 	b.state.Sent = nil
+	b.state.SentFiles = nil
 	b.state.Save()
 	b.repeats = 0
 }
@@ -353,6 +417,9 @@ func (b *Bridge) command(ctx context.Context, m *khproto.Message, body string) (
 		if err := b.agent.Interrupt(ctx); err != nil {
 			reply("I could not stop the agent: " + err.Error())
 		} else {
+			b.mu.Lock()
+			b.stopped = b.cfg.Now()
+			b.mu.Unlock()
 			reply("Stopped the agent's current turn. " + Parked)
 		}
 		return true, nil
@@ -366,6 +433,9 @@ func (b *Bridge) command(ctx context.Context, m *khproto.Message, body string) (
 		b.mu.Lock()
 		p := b.state.Pending[code]
 		b.mu.Unlock()
+		if p != nil && p.Kind == "backlog" {
+			return true, b.answerBacklog(ctx, m, strings.ToLower(g[1]), p)
+		}
 		if p != nil {
 			b.answer(ctx, m, strings.ToLower(g[1]), p, strings.TrimSpace(g[3]))
 			return true, nil
@@ -458,6 +528,7 @@ func (b *Bridge) settle(ctx context.Context, p *Pending, outcome string, err err
 	b.mu.Lock()
 	delete(b.state.Pending, p.Code)
 	b.state.Save()
+	b.active = b.cfg.Now()
 	b.mu.Unlock()
 	b.records.Add(p, outcome)
 	b.update(ctx, p, outcome)
@@ -507,13 +578,34 @@ func (b *Bridge) answerQuestion(ctx context.Context, m *khproto.Message, p *Pend
 	b.settle(ctx, p, "answered: "+text, b.agent.Answer(ctx, p.RequestID, answers))
 }
 
+// Why a reconciliation is made, which says why a request has gone.
+const (
+	requestsChanged = ""
+	turnStopped     = "stopped"
+	reconnected     = "reconnected"
+)
+
 // Reconcile rebuilds the bridge's view from the agent's own lists: it posts
 // requests not yet posted and settles those that have gone.
-func (b *Bridge) Reconcile(ctx context.Context) error {
+func (b *Bridge) Reconcile(ctx context.Context) error { return b.reconcile(ctx, requestsChanged) }
+
+// reconcile is Reconcile for a cause. After a stopped turn or a
+// reconnection, it also lists again the requests that still wait, so that
+// the owner knows which codes still stand.
+func (b *Bridge) reconcile(ctx context.Context, cause string) error {
 	reqs, err := b.agent.Pending(ctx)
 	if err != nil {
 		return err
 	}
+	b.mu.Lock()
+	before := map[string]bool{}
+	for code, p := range b.state.Pending {
+		before[code] = p.Posted != ""
+	}
+	if cause == requestsChanged && b.cfg.Now().Sub(b.stopped) < time.Minute {
+		cause = turnStopped
+	}
+	b.mu.Unlock()
 	live := map[string]bool{}
 	for _, r := range reqs {
 		live[r.ID] = true
@@ -527,23 +619,70 @@ func (b *Bridge) Reconcile(ctx context.Context) error {
 			b.post(ctx, p, r) // posted before a crash, or not at all
 		}
 	}
+	// The question about held messages is the bridge's own, not the
+	// agent's: it never goes this way, and is posted if it was not.
 	b.mu.Lock()
 	var gone []*Pending
+	held := b.state.backlog()
 	for _, p := range b.state.Pending {
-		if !live[p.RequestID] {
+		if p != held && !live[p.RequestID] {
 			gone = append(gone, p)
 		}
 	}
 	refusal := b.refusal
 	b.mu.Unlock()
+	if held != nil && held.Posted == "" {
+		b.postBacklog(ctx, held)
+	}
 	for _, p := range gone {
 		outcome := "no longer waiting: answered at the terminal, or cancelled"
-		if refusal.code != "" && b.cfg.Now().Sub(refusal.at) < time.Minute {
+		switch {
+		case refusal.code != "" && b.cfg.Now().Sub(refusal.at) < time.Minute:
 			outcome = "refused together with " + refusal.code
+		case cause == turnStopped:
+			outcome = "withdrawn: the agent's turn was stopped"
+		case cause == reconnected:
+			outcome = "no longer waiting after a reconnection; the agent asks again if it still needs it"
 		}
 		b.settle(ctx, p, outcome, nil)
 	}
+	if cause != requestsChanged {
+		b.relist(ctx, before)
+	}
 	return nil
+}
+
+// relist posts, once for each room, the requests that waited before a
+// stopped turn or a reconnection and still wait. The same list is not
+// posted twice within a minute, as when the bridge's two connections are
+// made one after the other at its start.
+func (b *Bridge) relist(ctx context.Context, before map[string]bool) {
+	b.mu.Lock()
+	byRoom := map[string][]string{}
+	var codes []string
+	for code := range b.state.Pending {
+		if before[code] {
+			codes = append(codes, code)
+		}
+	}
+	slices.Sort(codes)
+	for _, code := range codes {
+		p := b.state.Pending[code]
+		byRoom[p.Room] = append(byRoom[p.Room], p.Summary)
+	}
+	key := strings.Join(codes, " ")
+	now := b.cfg.Now()
+	again := key == b.relisted.codes && now.Sub(b.relisted.at) < time.Minute
+	if len(codes) > 0 && !again {
+		b.relisted.codes, b.relisted.at = key, now
+	}
+	b.mu.Unlock()
+	if len(codes) == 0 || again {
+		return
+	}
+	for room, summaries := range byRoom {
+		b.say(ctx, room, randomID("relist-"), "Still waiting for your answer:\n  "+strings.Join(summaries, "\n  "))
+	}
 }
 
 // ask passes a new request to the judge, which for now always asks the
@@ -599,8 +738,9 @@ func shorten(s string, n int) string {
 	return s[:n] + "…"
 }
 
-// requestText shows what will happen: the real command or path, the
-// working folder, a diff for edits, and the answers.
+// requestText shows what will happen: the real command or path, where each
+// path lies among the granted folders, the folder a command runs in, an
+// edit's diff, and the answers.
 func (b *Bridge) requestText(p *Pending, r Request) (string, string) {
 	var t, h strings.Builder
 	if r.Kind == "question" {
@@ -630,15 +770,31 @@ func (b *Bridge) requestText(p *Pending, r Request) (string, string) {
 	}
 	fmt.Fprintf(&t, "Permission needed (code %s): the agent wants to %s.\n\n", p.Code, what)
 	fmt.Fprintf(&h, "<p>Permission needed (code <b>%s</b>): the agent wants to %s.</p>", p.Code, html.EscapeString(what))
-	for _, res := range r.Resources {
+	folders := b.folders()
+	for i, res := range r.Resources {
 		fmt.Fprintf(&t, "    %s\n", shorten(res, 2000))
 		fmt.Fprintf(&h, "<pre><code>%s</code></pre>", html.EscapeString(shorten(res, 2000)))
+		if i < len(r.Paths) && r.Paths[i] != "" {
+			where := place(folders, b.abs(r.Paths[i]))
+			fmt.Fprintf(&t, "    (%s)\n", where)
+			fmt.Fprintf(&h, "<p>(%s)</p>", html.EscapeString(where))
+		}
 	}
-	fmt.Fprintf(&t, "\nin %s\n", b.cfg.Directory)
-	fmt.Fprintf(&h, "<p>in <code>%s</code></p>", html.EscapeString(b.cfg.Directory))
-	if r.Detail != "" {
-		fmt.Fprintf(&t, "\n%s\n", shorten(r.Detail, 3000))
-		fmt.Fprintf(&h, "<pre><code>%s</code></pre>", html.EscapeString(shorten(r.Detail, 3000)))
+	// The agent's own folder needs no saying where it lies; another does.
+	in := filepath.Clean(b.cfg.Directory)
+	if r.Folder != "" && b.abs(r.Folder) != in {
+		in = b.abs(r.Folder)
+		where := place(folders, in)
+		fmt.Fprintf(&t, "\nin %s (%s)\n", in, where)
+		fmt.Fprintf(&h, "<p>in <code>%s</code> (%s)</p>", html.EscapeString(in), html.EscapeString(where))
+	} else {
+		fmt.Fprintf(&t, "\nin %s\n", in)
+		fmt.Fprintf(&h, "<p>in <code>%s</code></p>", html.EscapeString(in))
+	}
+	if len(r.Changes) > 0 {
+		change := shorten(changeText(r.Changes), 3000)
+		fmt.Fprintf(&t, "\n%s\n", change)
+		fmt.Fprintf(&h, "<pre><code>%s</code></pre>", html.EscapeString(change))
 	}
 	how := fmt.Sprintf("Answer \"yes %s\" to allow it once, \"run %s\" to allow this command until the box stops, or \"no %s\" with a reason to refuse.", p.Code, p.Code, p.Code)
 	if r.Action != "shell" {
@@ -715,7 +871,8 @@ func (b *Bridge) standing() []string {
 }
 
 // Tick sends reminders at 10 and 60 minutes, refuses a request left for
-// four hours, and drops expired "run" allowances.
+// four hours, drops held messages left for a day and expired "run"
+// allowances, and posts an alert if the agent seems stuck.
 func (b *Bridge) Tick(ctx context.Context) {
 	now := b.cfg.Now()
 	b.mu.Lock()
@@ -725,10 +882,26 @@ func (b *Bridge) Tick(ctx context.Context) {
 	}
 	b.mu.Unlock()
 	b.RefreshRules(ctx)
+	b.Alert(ctx)
+	b.mu.Lock()
+	sweep := now.Sub(b.swept) >= time.Hour
+	if sweep {
+		b.swept = now
+	}
+	b.mu.Unlock()
+	if sweep {
+		b.SweepInbox()
+	}
 	for _, p := range due {
 		age := now.Sub(p.Created)
+		expiry, fate := Expiry, "It is refused after four hours."
+		if p.Kind == "backlog" {
+			expiry, fate = BacklogExpiry, "They are dropped after a day."
+		}
 		switch {
-		case age >= Expiry:
+		case age >= expiry && p.Kind == "backlog":
+			b.settleBacklog(ctx, p, "dropped after a day without an answer; send again what you still want")
+		case age >= expiry:
 			var err error
 			if p.Kind == "question" {
 				err = b.agent.Cancel(ctx, p.RequestID, "Nobody answered within four hours.")
@@ -746,7 +919,7 @@ func (b *Bridge) Tick(ctx context.Context) {
 			b.state.Save()
 			b.mu.Unlock()
 			b.say(ctx, p.Room, fmt.Sprintf("remind-%s-%d", p.Code, n),
-				fmt.Sprintf("Still waiting for an answer to %s (%s). It is refused after four hours.", p.Code, p.Summary))
+				fmt.Sprintf("Still waiting for an answer to %s (%s). %s", p.Code, p.Summary, fate))
 		}
 	}
 }

@@ -83,7 +83,7 @@ func TestChangesAreIdempotentLoggedAndKeepTheRoomList(t *testing.T) {
 	if keys, _ := os.ReadFile(r.SSHKeysFile()); string(keys) != "forge\n" {
 		t.Fatalf("ssh keys %q", keys)
 	}
-	for _, f := range []string{"grants", "rooms", "allows", "ssh-keys"} {
+	for _, f := range []string{"grants", "rooms", "allows", "ssh-keys", "folders"} {
 		fi, _ := os.Stat(filepath.Join(r.Dir, f))
 		if fi.Mode().Perm()&0o007 != 0 {
 			t.Errorf("%s is readable by others: %v", f, fi.Mode())
@@ -146,5 +146,22 @@ func TestTheSameFolderIsOneGrant(t *testing.T) {
 		if all, _ := r.Read(); !slices.Equal(all, step.left) {
 			t.Fatalf("%v %v: record %v", step.add, step.g, all)
 		}
+	}
+}
+
+// The bridge's list of granted folders follows the folder grants, each with
+// its mode, so that a request can say where its paths lie.
+func TestTheFoldersListFollowsTheFolderGrants(t *testing.T) {
+	r := &Record{Dir: t.TempDir(), Now: time.Now}
+	rw, _ := Parse("bind", "/home/a/src/p")
+	ro, _ := Parse("bind", "/data/ref:ro")
+	r.Change(true, rw, "test grant")
+	r.Change(true, ro, "test grant")
+	if got, _ := os.ReadFile(r.FoldersFile()); string(got) != "/home/a/src/p\n/data/ref:ro\n" {
+		t.Fatalf("folders %q", got)
+	}
+	r.Change(false, rw, "test grant")
+	if got, _ := os.ReadFile(r.FoldersFile()); string(got) != "/data/ref:ro\n" {
+		t.Fatalf("folders after a revocation %q", got)
 	}
 }

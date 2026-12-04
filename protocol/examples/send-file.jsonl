@@ -1,0 +1,7 @@
+{"note": "A file from the agent: the bridge has left it in the key holder's folder under one plain name, and the key holder posts it once, however often it is asked."}
+{"from": "bridge", "line": {"type": "hello", "versions": [1]}}
+{"from": "keyholder", "line": {"type": "welcome", "version": 1, "user_id": "@agent:example.org", "device_id": "KEYHOLDER1", "owner": "@owner:example.org"}}
+{"from": "bridge", "line": {"type": "send_file", "request": "file-1", "room": "!room:example.org", "file": "0f3a9c41d2e87b65", "name": "results.csv", "mimetype": "text/csv", "caption": "The results you asked for."}}
+{"from": "keyholder", "line": {"type": "sent", "request": "file-1", "event_id": "$out1"}}
+{"from": "bridge", "line": {"type": "send_file", "request": "file-1", "room": "!room:example.org", "file": "0f3a9c41d2e87b65", "name": "results.csv", "mimetype": "text/csv", "caption": "The results you asked for."}}
+{"from": "keyholder", "line": {"type": "sent", "request": "file-1", "event_id": "$out1"}}

@@ -178,27 +178,50 @@ func (c *Client) Interrupt(ctx context.Context, sessionID string) error {
 // Message is one stored message. Type is "user", "assistant", "idle" and
 // so on; an "idle" message marks the end of a turn and carries its Outcome.
 type Message struct {
-	ID      string `json:"id"`
-	Type    string `json:"type"`
-	Outcome string `json:"outcome,omitempty"`
-	Time    struct {
-		Created   int64 `json:"created"`
-		Completed int64 `json:"completed,omitempty"`
-	} `json:"time"`
+	ID      string          `json:"id"`
+	Type    string          `json:"type"`
+	Outcome string          `json:"outcome,omitempty"`
+	Time    Times           `json:"time"`
 	Content []Part          `json:"content,omitempty"`
 	Raw     json.RawMessage `json:"-"`
 }
 
-// Part is one piece of a message: text, or a tool call with its state.
+// Part is one piece of a message: text, or a tool call with its state, its
+// arguments as the model gave them, and its times.
 type Part struct {
 	Type  string `json:"type"`
 	Text  string `json:"text,omitempty"`
 	ID    string `json:"id,omitempty"`
 	Name  string `json:"name,omitempty"`
 	State struct {
-		Status string `json:"status"`
+		Status string          `json:"status"`
+		Input  json.RawMessage `json:"input,omitempty"`
 	} `json:"state"`
+	Time Times `json:"time"`
 }
+
+// Times are when a message or a tool call was made, streamed, run and
+// ended, in milliseconds, and zero where OpenCode gives none. Times in a
+// shape this client does not know are read as zero, not as an error.
+type Times struct {
+	Created, Streamed, Ran, Completed int64
+}
+
+func (t *Times) UnmarshalJSON(b []byte) error {
+	var v struct {
+		Created   int64 `json:"created"`
+		Streamed  int64 `json:"streamed"`
+		Ran       int64 `json:"ran"`
+		Completed int64 `json:"completed"`
+	}
+	if json.Unmarshal(b, &v) == nil {
+		*t = Times(v)
+	}
+	return nil
+}
+
+// Last is the latest of the times.
+func (t Times) Last() int64 { return max(t.Created, t.Streamed, t.Ran, t.Completed) }
 
 // Text joins the message's text parts.
 func (m Message) Text() string {

@@ -194,7 +194,13 @@ do as they ask: matrix_reply reaches the room the owner last wrote from.
 
 When you need permission for something, the owner is asked in the room, and
 can answer there or at the terminal; you wait for the answer.
-`, a.Name, name.Name, s.OwnerOf(a))
+
+The owner can send you files. Each arrives in %s, which you can read but not
+change, and the message that brings it names its path. Files there are
+removed after some days: copy one into your own folder if you need to keep it.
+To send the owner a file, put it in %s and call the matrix_send_file tool
+with its path there.
+`, a.Name, name.Name, s.OwnerOf(a), box.Inbox, box.Outbox)
 	if extra, err := os.ReadFile(filepath.Join(name.ConfigDir(), "standing.md")); err == nil {
 		text += "\n# The owner's standing instructions\n\n" + string(extra)
 	}

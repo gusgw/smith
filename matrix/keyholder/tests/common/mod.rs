@@ -8,18 +8,24 @@
 use anyhow::{Context, Result, anyhow, bail};
 use matrix_sdk::{
     Client, Room,
+    attachment::AttachmentConfig,
     config::SyncSettings,
     encryption::EncryptionSettings,
+    media::{MediaFormat, MediaRequestParameters},
     ruma::{
         OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, TransactionId,
         api::client::{message::send_message_event, room::create_room, room::get_room_event},
         events::{
             InitialStateEvent,
-            room::{encryption::RoomEncryptionEventContent, message::RoomMessageEventContent},
+            room::{
+                EncryptedFile, MediaSource, encryption::RoomEncryptionEventContent,
+                message::RoomMessageEventContent,
+            },
         },
         serde::Raw,
     },
 };
+use matrix_sdk_base::crypto::AttachmentEncryptor;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -345,6 +351,49 @@ impl Owner {
         Ok(self.client.send(req).await?.event_id)
     }
 
+    /// Sends a file as Element does: encrypted, uploaded, and named in an
+    /// encrypted message that carries its key and hash.
+    pub async fn send_file(
+        &self,
+        room: &OwnedRoomId,
+        name: &str,
+        mime: &str,
+        data: Vec<u8>,
+    ) -> Result<OwnedEventId> {
+        let r = self.room(room).await?;
+        Ok(
+            r.send_attachment(name, &mime.parse()?, data, AttachmentConfig::new())
+                .await?
+                .event_id,
+        )
+    }
+
+    /// Encrypts and uploads a file without sending a message for it, and
+    /// returns what a message would say of it: its address, key and hash.
+    pub async fn upload_encrypted(&self, data: &[u8]) -> Result<Value> {
+        let mut plain = std::io::Cursor::new(data.to_vec());
+        let mut encryptor = AttachmentEncryptor::new(&mut plain);
+        let mut encrypted = Vec::new();
+        std::io::Read::read_to_end(&mut encryptor, &mut encrypted)?;
+        let mut file = serde_json::to_value(encryptor.finish())?;
+        let uploaded = self
+            .client
+            .media()
+            .upload(&"application/octet-stream".parse()?, encrypted, None)
+            .await?;
+        file["url"] = json!(uploaded.content_uri);
+        Ok(file)
+    }
+
+    /// Sends an encrypted room message with any content.
+    pub async fn send_content(&self, room: &OwnedRoomId, content: Value) -> Result<OwnedEventId> {
+        let r = self.room(room).await?;
+        Ok(r.send_raw("m.room.message", content)
+            .await?
+            .response
+            .event_id)
+    }
+
     /// Sends a message without encryption, bypassing the library.
     pub async fn send_unencrypted(&self, room: &OwnedRoomId, text: &str) -> Result<OwnedEventId> {
         self.send_unencrypted_content(room, json!({"msgtype": "m.text", "body": text}))
@@ -411,6 +460,21 @@ impl Owner {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         Err(anyhow!("the owner could not decrypt {event}"))
+    }
+
+    /// Fetches and decrypts the file a message's content names, as the
+    /// owner's Element would, checking it against its hash.
+    pub async fn fetch_file(&self, content: &Value) -> Result<Vec<u8>> {
+        let file: EncryptedFile = serde_json::from_value(content["file"].clone())?;
+        let request = MediaRequestParameters {
+            source: MediaSource::Encrypted(Box::new(file)),
+            format: MediaFormat::File,
+        };
+        Ok(self
+            .client
+            .media()
+            .get_media_content(&request, false)
+            .await?)
     }
 }
 

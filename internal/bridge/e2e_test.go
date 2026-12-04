@@ -33,6 +33,9 @@ type e2e struct {
 	model *standin.Server
 	b     *Bridge
 	agent *OpenCode
+	// outbox is where the agent puts files for the owner, and sendDir
+	// where the bridge leaves them for the key holder.
+	outbox, sendDir string
 }
 
 func startE2E(t *testing.T) *e2e {
@@ -106,9 +109,11 @@ func startE2E(t *testing.T) *e2e {
 		t.Fatal(err)
 	}
 	state, _ := LoadState(t.TempDir())
-	b := New(Config{Agent: "alice", Command: "tool", Directory: work}, agent, state, nil)
+	outbox, sendDir := dir("outbox"), dir("files-out")
+	b := New(Config{Agent: "alice", Command: "tool", Directory: work, OutboxDir: outbox, OutboxBox: outbox, SendDir: sendDir}, agent, state, nil)
+	// No list of granted secrets is set, so none is looked for.
 	ready := make(chan struct{}, 1)
-	go oc.ServeTools(ctx, opencode.ToolServer{Name: "matrix", Directory: work, Tools: []opencode.Tool{b.ReplyTool()},
+	go oc.ServeTools(ctx, opencode.ToolServer{Name: "matrix", Directory: work, Tools: []opencode.Tool{b.ReplyTool(), b.FileTool()},
 		OnConnect: func() { b.ToolsConnected(); ready <- struct{}{} }})
 	<-ready
 	events := make(chan Event, 64)
@@ -126,7 +131,7 @@ func startE2E(t *testing.T) *e2e {
 			k.Close()
 		}
 	}()
-	return &e2e{kh: kh, model: model, b: b, agent: agent}
+	return &e2e{kh: kh, model: model, b: b, agent: agent, outbox: outbox, sendDir: sendDir}
 }
 
 var e2eCount int
@@ -304,5 +309,154 @@ func TestEndToEndATurnFromTheTerminalStaysThere(t *testing.T) {
 	}
 	if from, err := e.agent.FromRoom(ctx); err != nil || from {
 		t.Fatalf("FromRoom %v %v", from, err)
+	}
+}
+
+// With the real OpenCode: an edit's request carries its diff and says where
+// the file lies, and a command's request names the folder it really runs
+// in, which the request itself does not carry.
+func TestEndToEndARequestShowsTheDiffAndTheRealFolder(t *testing.T) {
+	e := startE2E(t)
+	ctx := context.Background()
+	rules := append(DefaultRules(nil, nil), opencode.Rule{Action: "edit", Resource: "*", Effect: "ask"})
+	if err := e.agent.C.SetPermissions(ctx, e.agent.SessionID, rules); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := t.TempDir()
+	e.model.SetScript(standin.Script{Replies: []standin.Reply{
+		{ToolCalls: []standin.ToolCall{{Name: "write", Arguments: map[string]any{"path": "notes/a.txt", "content": "hello\nworld\n"}}}},
+		{ToolCalls: []standin.ToolCall{{Name: "shell", Arguments: map[string]any{"command": "git push --force origin main",
+			"workdir": elsewhere, "description": "push"}}}},
+		{Text: "Done."},
+	}})
+	e.owner("write the notes, then push")
+	edit := e.waitSend(t, `Permission needed \(code [A-Z]{2}\): the agent wants to change a file`)
+	for _, want := range []string{"    notes/a.txt\n    (inside the granted folder " + e.agent.Directory + ")\n",
+		"A new file (+2 -0 lines):\n@@ -0,0 +1,2 @@\n+hello\n+world\n"} {
+		if !strings.Contains(edit.Body, want) {
+			t.Fatalf("no %q in the edit's request:\n%s", want, edit.Body)
+		}
+	}
+	e.owner("yes " + codeRe.FindStringSubmatch(edit.Body)[1])
+	push := e.waitSend(t, `the agent wants to run a command`)
+	if want := "    git push --force origin main\n\nin " + elsewhere + " (outside the granted folders)\n"; !strings.Contains(push.Body, want) {
+		t.Fatalf("no %q in the command's request:\n%s", want, push.Body)
+	}
+	e.owner("no " + codeRe.FindStringSubmatch(push.Body)[1] + " not from there")
+	e.waitSend(t, `refused\.$`)
+}
+
+// With the real OpenCode: stopping a turn that waits for permission takes
+// the request away, and its message in the room says why.
+func TestEndToEndAStoppedTurnWithdrawsItsRequest(t *testing.T) {
+	e := startE2E(t)
+	e.model.SetScript(standin.Script{
+		Replies: []standin.Reply{{ToolCalls: []standin.ToolCall{{Name: "shell",
+			Arguments: map[string]any{"command": "git push --force origin main", "description": "push"}}}}},
+		Fallback: "Stopped.",
+	})
+	e.owner("please force-push")
+	req := e.waitSend(t, `Permission needed \(code [A-Z]{2}\)`)
+	code := codeRe.FindStringSubmatch(req.Body)[1]
+	e.owner("!stop")
+	update := e.waitSend(t, `^Permission `+code+`: .* — withdrawn: the agent's turn was stopped\.$`)
+	if update.Replaces == "" {
+		t.Fatalf("not an update of the request's message: %+v", update)
+	}
+	e.owner("yes " + code)
+	e.waitSend(t, `^No request is waiting with code `+code+`\.$`)
+}
+
+// With the real OpenCode: the status names the running turn and counts the
+// same call made again and again, and the alert follows.
+func TestEndToEndTheSameCallAgainAndAgainIsAlerted(t *testing.T) {
+	e := startE2E(t)
+	var replies []standin.Reply
+	for range RepeatAlert + 2 {
+		replies = append(replies, standin.Reply{ToolCalls: []standin.ToolCall{{Name: "shell",
+			Arguments: map[string]any{"command": "sleep 2", "description": "wait"}}}})
+	}
+	e.model.SetScript(standin.Script{Replies: replies, Fallback: "Done."})
+	e.owner("wait, again and again")
+	ctx := context.Background()
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		s, _ := e.agent.Status(ctx)
+		if s.Busy && s.Repeats >= RepeatAlert {
+			if s.Repeated != "shell sleep 2" || s.Turn == "" {
+				t.Fatalf("status %+v", s)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the repeats were never counted: %+v", s)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	e.b.Alert(ctx)
+	e.b.Alert(ctx)
+	e.waitSend(t, `^The agent has made the same call \d+ times in a row, and may be going round in circles:\n\n    shell sleep 2\n\n!status`)
+	alerts := 0
+	for _, s := range e.kh.Sends() {
+		if strings.HasPrefix(s.Request, "alert-") {
+			alerts++
+		}
+	}
+	if alerts != 1 {
+		t.Fatalf("%d alerts for one turn", alerts)
+	}
+	e.owner("!stop")
+	e.waitSend(t, `^Stopped the agent's current turn\.`)
+}
+
+// With the real OpenCode and the bridge's own loop: a message that waited
+// two hours is acknowledged and kept back, and reaches the agent only when
+// the owner says so.
+func TestEndToEndAMessageThatWaitedIsKeptBack(t *testing.T) {
+	e := startE2E(t)
+	e.model.SetScript(standin.Script{Fallback: "Here I am."})
+	e.kh.Deliver(khproto.Message{Room: "!r:x", EventID: "$stale", Sender: "@owner:example.org", Device: "D", Trust: "verified",
+		TS: time.Now().Add(-2 * time.Hour).UnixMilli(), Content: json.RawMessage(`{"msgtype":"m.text","body":"are you there?"}`)})
+	ask := e.waitSend(t, `^1 message from you waited while the agent was away, the oldest for 2 hours \(code [A-Z]{2}\)`)
+	deadline := time.Now().Add(30 * time.Second)
+	for len(e.kh.Acks()) < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the kept message was not acknowledged")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	time.Sleep(2 * time.Second)
+	for _, s := range e.kh.Sends() {
+		if s.Body == "Here I am." {
+			t.Fatal("the agent answered before the owner said to pass the message on")
+		}
+	}
+	e.owner("yes " + codeRe.FindStringSubmatch(ask.Body)[1])
+	e.waitSend(t, `^Here I am\.$`)
+	e.waitSend(t, `^Waiting messages [A-Z]{2} — passed on to the agent\.$`)
+}
+
+// With the real OpenCode: the agent is offered the tool for sending a file
+// beside the reply tool, and a call to it leaves the file for the key
+// holder and asks for it to be sent to the room.
+func TestEndToEndTheAgentSendsAFile(t *testing.T) {
+	e := startE2E(t)
+	if err := os.WriteFile(filepath.Join(e.outbox, "summary.txt"), []byte("All done.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.model.SetScript(standin.Script{Replies: []standin.Reply{
+		{ToolCalls: []standin.ToolCall{{Name: "matrix_send_file", Arguments: map[string]any{"path": "summary.txt", "caption": "The summary."}}}},
+		{ToolCalls: []standin.ToolCall{{Name: "matrix_reply", Arguments: map[string]any{"text": "Sent you the summary."}}}},
+		{Text: "Done."},
+	}})
+	e.owner("send me the summary")
+	e.waitSend(t, `^Sent you the summary\.$`)
+	files := e.kh.Files()
+	if len(files) != 1 || files[0].Room != "!r:x" || files[0].Name != "summary.txt" || files[0].MimeType != "text/plain" || files[0].Caption != "The summary." {
+		t.Fatalf("asked of the key holder: %+v", files)
+	}
+	data, err := os.ReadFile(filepath.Join(e.sendDir, files[0].File))
+	if err != nil || string(data) != "All done.\n" {
+		t.Fatalf("left for the key holder: %q, %v", data, err)
 	}
 }

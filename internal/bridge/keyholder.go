@@ -155,6 +155,24 @@ func (k *KeyHolder) Send(ctx context.Context, s khproto.Send) (string, error) {
 	return "", fmt.Errorf("unexpected answer %T", reply)
 }
 
+// SendFile posts a file the bridge has left for the key holder, and
+// returns its event id. The request id makes a repeated send post once.
+func (k *KeyHolder) SendFile(ctx context.Context, s khproto.SendFile) (string, error) {
+	reply, err := k.call(ctx, s.Request, s)
+	if err != nil {
+		return "", err
+	}
+	switch m := reply.(type) {
+	case *khproto.Sent:
+		return m.EventID, nil
+	case *khproto.SendFailed:
+		return "", &SendError{Reason: m.Reason, Retry: m.Retry}
+	case *khproto.Error:
+		return "", m
+	}
+	return "", fmt.Errorf("unexpected answer %T", reply)
+}
+
 // Status asks for the key holder's state.
 func (k *KeyHolder) Status(ctx context.Context, request string) (*khproto.Status, error) {
 	reply, err := k.call(ctx, request, khproto.GetStatus{Request: request})
