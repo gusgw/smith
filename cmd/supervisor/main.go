@@ -27,6 +27,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -39,6 +40,7 @@ import (
 	"time"
 
 	"smith/internal/attach"
+	"smith/internal/box"
 	"smith/internal/name"
 	"smith/internal/opencode"
 	"smith/internal/version"
@@ -86,7 +88,8 @@ func run() int {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	if sock := os.Getenv("SUPERVISOR_ATTACH_SOCKET"); sock != "" {
-		if err := serveAttach(sock, bin, port, os.Getenv("SUPERVISOR_SESSION"), dir, env); err != nil {
+		if err := serveAttach(sock, bin, port, os.Getenv("SUPERVISOR_SESSION"),
+			os.Getenv("SUPERVISOR_TERMINAL_DIR"), os.Getenv("SUPERVISOR_TERMINAL_RUN"), env); err != nil {
 			log.Printf("attached terminals are not available: %v", err)
 		}
 	}
@@ -133,8 +136,15 @@ func run() int {
 }
 
 // serveAttach serves attached terminals on sock, each running OpenCode's
-// interface connected to the agent's server and session.
-func serveAttach(sock, bin, port, session, dir string, env []string) error {
+// interface connected to the agent's server and session. The interface is
+// not restricted and holds OpenCode's password, so it never runs in the
+// agent's folder, from which it would load whatever the agent had put there
+// as a plugin: it keeps its settings in terminal and runs in runsIn, both
+// its own.
+func serveAttach(sock, bin, port, session, terminal, runsIn string, env []string) error {
+	if terminal == "" || runsIn == "" {
+		return errors.New("SUPERVISOR_TERMINAL_DIR and SUPERVISOR_TERMINAL_RUN are not both set")
+	}
 	os.Remove(sock)
 	old := syscall.Umask(0o077)
 	l, err := net.Listen("unix", sock)
@@ -144,13 +154,12 @@ func serveAttach(sock, bin, port, session, dir string, env []string) error {
 	}
 	s := &attach.Server{
 		Command: func(term string) *exec.Cmd {
-			args := []string{"--server", "http://127.0.0.1:" + port}
-			if session != "" {
-				args = append(args, "--session", session)
-			}
-			cmd := exec.Command(bin, append(args, dir)...)
-			cmd.Dir = dir
-			cmd.Env = append(append([]string{}, env...), "TERM="+term)
+			// Not to be listed: OpenCode's server then tells the interface
+			// that it is in the agent's folder, where the server runs.
+			os.Chmod(runsIn, box.TerminalRunMode)
+			cmd := exec.Command(bin, opencode.TerminalArgs(port, session)...)
+			cmd.Dir = runsIn
+			cmd.Env = opencode.TerminalEnv(env, terminal, runsIn, term)
 			return cmd
 		},
 		Log:          log.Printf,

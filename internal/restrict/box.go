@@ -22,24 +22,26 @@ var PATH = []string{"/usr/local/bin", "/usr/bin", "/bin"}
 
 // Commands is the restriction on every command the agent runs: it hides
 // OpenCode's password, its database, its settings and standing context,
-// the attach socket's folder and the model key, none of which a command
-// needs. The ports are closed by OpenCode's restriction, which every
-// command inherits.
+// the attach socket's folder, the terminal interface's folder and the model
+// key, none of which a command needs. The ports are closed by OpenCode's
+// restriction, which every command inherits.
 func Commands() Policy {
 	return Policy{Root: "/", Hide: []string{
-		box.PasswordFile, box.ModelTokenFile, box.Config, box.Data, box.Attach,
+		box.PasswordFile, box.ModelTokenFile, box.Config, box.Data, box.Attach, box.Terminal,
 	}}
 }
 
 // OpenCode is the restriction on OpenCode itself, and so on everything it
 // starts: it hides the password file, which OpenCode is given at start,
-// and the attach socket's folder; it refuses connections to every agent's
+// the attach socket's folder, and the terminal interface's folder, where
+// the interface would load whatever OpenCode's tools wrote as its own
+// settings and plugins; it refuses connections to every agent's
 // OpenCode server, which only the bridge may reach; and it refuses
 // abstract Unix sockets outside the box's restriction, such as the host's.
 func OpenCode() Policy {
 	return Policy{
 		Root:            "/",
-		Hide:            []string{box.PasswordFile, box.Attach},
+		Hide:            []string{box.PasswordFile, box.Attach, box.Terminal},
 		FirstPort:       FirstPort,
 		LastPort:        LastPort,
 		AbstractSockets: true,

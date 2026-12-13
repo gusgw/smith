@@ -41,3 +41,22 @@ func TestCheckSettingsRefusesRemoteAccess(t *testing.T) {
 		}
 	}
 }
+
+// OpenCode's terminal interface is not started in, or pointed at, any
+// folder but its own: it changes into a folder it is given, and loads as
+// plugins whatever is under .opencode/plugins where it runs.
+func TestTheTerminalInterfaceRunsInItsOwnFolder(t *testing.T) {
+	args := TerminalArgs("41001", "ses_1")
+	if strings.Join(args, " ") != "--server http://127.0.0.1:41001 --session ses_1" {
+		t.Fatalf("arguments %q", args)
+	}
+	if got := TerminalArgs("41001", ""); strings.Join(got, " ") != "--server http://127.0.0.1:41001" {
+		t.Fatalf("arguments with no session %q", got)
+	}
+	env := TerminalEnv([]string{"OPENCODE_CONFIG_DIR=/settings/opencode", "PWD=/work", "TERM=dumb",
+		"XDG_DATA_HOME=/data", "OPENCODE_PASSWORD=p"}, "/terminal", "/terminal/run", "xterm")
+	want := []string{"XDG_DATA_HOME=/data", "OPENCODE_PASSWORD=p", "OPENCODE_CONFIG_DIR=/terminal", "PWD=/terminal/run", "TERM=xterm"}
+	if strings.Join(env, " ") != strings.Join(want, " ") {
+		t.Fatalf("environment %q", env)
+	}
+}

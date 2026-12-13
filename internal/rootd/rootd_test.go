@@ -321,6 +321,21 @@ func TestStartPreparesOpenCode(t *testing.T) {
 		if spec.Command[0] != "/usr/bin/sleep" {
 			t.Fatalf("command %v", spec.Command)
 		}
+		// The terminal interface's folder is the owner's alone, lasts in
+		// the agent's record, and is the box's to write.
+		terminal := filepath.Join(r.s.StateDir, "agents", agent, "terminal")
+		if fi, err := os.Stat(terminal); err != nil || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("%s: the terminal's folder: %v %v", agent, fi, err)
+		}
+		if !slices.Contains(spec.Binds, box.Bind{Source: terminal, Target: box.Terminal}) ||
+			!slices.Contains(spec.Env, "SUPERVISOR_TERMINAL_DIR="+box.Terminal) ||
+			!slices.Contains(spec.Env, "SUPERVISOR_TERMINAL_RUN="+box.TerminalRun) {
+			t.Fatalf("%s: the terminal's folder is not bound or named: %+v %v", agent, spec.Binds, spec.Env)
+		}
+		// The folder it runs in is inside, and no one may list it.
+		if fi, err := os.Stat(filepath.Join(terminal, "run")); err != nil || fi.Mode().Perm() != box.TerminalRunMode {
+			t.Fatalf("%s: the folder the terminal runs in: %v %v", agent, fi, err)
+		}
 		var port int
 		for _, e := range spec.Env {
 			if v, ok := strings.CutPrefix(e, "SUPERVISOR_PORT="); ok {

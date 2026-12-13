@@ -168,3 +168,14 @@ func TestCommandEnvDropsOpenCodesFolders(t *testing.T) {
 		t.Fatalf("got %v, want %v", got, keep)
 	}
 }
+
+// The terminal interface's folder is hidden from the agent's commands and
+// from OpenCode alike: whatever either wrote there, the interface would
+// take as its own settings and plugins.
+func TestBothRestrictionsHideTheTerminalsFolder(t *testing.T) {
+	for what, p := range map[string]Policy{"commands": Commands(), "OpenCode": OpenCode()} {
+		if !slices.Contains(p.Hide, box.Terminal) {
+			t.Errorf("the restriction on %s does not hide %s", what, box.Terminal)
+		}
+	}
+}

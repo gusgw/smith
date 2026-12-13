@@ -360,6 +360,11 @@ agent answers what you type here in the window, and what you write in the room
 in the room. If you set it a long task here and are going out, tell it to
 report in Matrix; it writes to the room you last wrote from.
 
+What you change in the interface itself is kept for that agent and survives
+restarts: hiding the sidebar with Ctrl+X then B, for example, or the theme.
+The interface does not run in the agent's working folder, and loads no plugin
+or theme from it; [SECURITY-MODEL.md](SECURITY-MODEL.md) says why.
+
 ### Granting things to the agent
 
 Grants are made only at the terminal. Each command says whether the change
@@ -465,8 +470,10 @@ wait for you to say whether to pass them on: at most 100 messages, for a day
 at most. Files you send are kept, decrypted, in the agent's inbox under
 `/var/lib/smith/agents/helper/inbox`, which only your account and the bridge
 can read, for seven days and up to 1 GB. Files the agent means to send you
-stay in the `outbox` folder beside it until the agent removes them. The logs
-never contain message text.
+stay in the `outbox` folder beside it until the agent removes them. What you
+change in OpenCode's interface at the terminal is kept in the `terminal`
+folder there, which only your account can read. The logs never contain
+message text.
 
 ## 5. When the agent holds your messages
 

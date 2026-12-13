@@ -118,3 +118,31 @@ func Env() []string {
 		"OPENCODE_DISABLE_MODELS_FETCH=1",
 	}
 }
+
+// TerminalArgs are the arguments that run OpenCode's terminal interface on
+// an agent's server and session. No folder is named: OpenCode changes into
+// a folder it is given, and its interface loads as plugins whatever it
+// finds under .opencode/plugins in the folder it runs in.
+func TerminalArgs(port, session string) []string {
+	args := []string{"--server", "http://127.0.0.1:" + port}
+	if session != "" {
+		args = append(args, "--session", session)
+	}
+	return args
+}
+
+// TerminalEnv is the environment of OpenCode's terminal interface. Its
+// settings folder is settings, a folder of its own that the agent cannot
+// write, so that it keeps its preferences there and not in OpenCode's own
+// settings, which nothing in the box can change. It runs in runsIn.
+func TerminalEnv(env []string, settings, runsIn, term string) []string {
+	out := make([]string, 0, len(env)+3)
+	for _, e := range env {
+		switch k, _, _ := strings.Cut(e, "="); k {
+		case "OPENCODE_CONFIG_DIR", "PWD", "TERM":
+		default:
+			out = append(out, e)
+		}
+	}
+	return append(out, "OPENCODE_CONFIG_DIR="+settings, "PWD="+runsIn, "TERM="+term)
+}

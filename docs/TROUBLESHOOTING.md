@@ -160,6 +160,10 @@ it:`. These are the failures that need more than that line.
 - **`smith attach helper` answers "attach as the owner, not as root"**: run
   it without `sudo`. **"is not running, or its box has no terminal
   service"**: start the agent first.
+- **OpenCode's interface says it failed to update its CLI config** when you
+  change something in it, such as hiding the sidebar: the agent still runs
+  programs from before release 0.2.11, which gave the interface nowhere to
+  keep its preferences. `smith restart helper`.
 - **A key holder that will not start** says why in `smith logs helper`.
   "the homeserver no longer accepts this device's login" means its device
   was signed out of Matrix; "opening the store" or "restoring the session"

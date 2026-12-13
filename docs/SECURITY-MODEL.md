@@ -36,6 +36,17 @@ own user id inside a user namespace.
   test command checks all of this from inside, and the agent does not start
   if any check fails. `smith doctor` checks that the kernel's Landlock is
   version 4 or later (Linux 6.7).
+- **The terminal you attach.** `smith attach` runs OpenCode's own interface
+  in the box. The interface is not restricted as the agent's commands are,
+  and it holds OpenCode's password, because it must reach OpenCode's server.
+  OpenCode's interface loads plugins, which are code, from the folder it
+  runs in, so smith does not run it in the agent's working folder: it runs
+  in an empty folder of its own and keeps its preferences in another, and
+  neither the agent's commands nor OpenCode's server and tools can write
+  either. A plugin or theme that an agent puts in its working folder is
+  therefore never loaded. Releases before 0.2.11 ran the interface in the
+  working folder, where an agent could plant a plugin that ran, with
+  OpenCode's password, when you attached.
 - **A side effect.** Because each command is restricted on its own, a
   command cannot trace or debug a process that an earlier command started,
   for example with `strace -p` or `gdb -p`, and cannot read its environment.

@@ -63,7 +63,9 @@ func (s *Server) BridgePassword(agent string) string {
 //   - OpenCode's settings and the standing context, read-only, with project
 //     settings switched off, so the agent cannot change them; the
 //     settings are checked for remote access before every start;
-//   - OpenCode's own lasting state, and the programs, read-only.
+//   - OpenCode's own lasting state, and the programs, read-only;
+//   - a lasting folder for OpenCode's terminal interface, which an attached
+//     terminal runs: its preferences are kept there.
 func (s *Server) prepareOpenCode(a Agent, owner box.Owner, runDir string) ([]box.Bind, []string, error) {
 	if s.Config == nil {
 		return nil, nil, fmt.Errorf("the root service has no configuration")
@@ -145,10 +147,25 @@ func (s *Server) prepareOpenCode(a Agent, owner box.Owner, runDir string) ([]box
 		return nil, nil, err
 	}
 
+	// The terminal interface's own folder, which lasts as the data does,
+	// and in it the folder the interface runs in.
+	terminal := filepath.Join(s.StateDir, "agents", a.Name, "terminal")
+	runsIn := filepath.Join(terminal, filepath.Base(box.TerminalRun))
+	if err := os.MkdirAll(runsIn, 0o700); err != nil {
+		return nil, nil, err
+	}
+	if err := ownedBy(terminal, owner.UID, owner.GID, 0o700); err != nil {
+		return nil, nil, err
+	}
+	if err := ownedBy(runsIn, owner.UID, owner.GID, box.TerminalRunMode); err != nil {
+		return nil, nil, err
+	}
+
 	binds := []box.Bind{
 		{Source: secrets, Target: boxSecrets, ReadOnly: true},
 		{Source: cfgDir, Target: boxConfig, ReadOnly: true},
 		{Source: data, Target: boxData},
+		{Source: terminal, Target: box.Terminal},
 		{Source: s.Config.OpenCode.Binary, ReadOnly: true},
 		{Source: s.Supervisor, ReadOnly: true},
 		{Source: s.Restrict, ReadOnly: true},
@@ -161,6 +178,8 @@ func (s *Server) prepareOpenCode(a Agent, owner box.Owner, runDir string) ([]box
 		"SUPERVISOR_RESTRICT=" + s.Restrict,
 		"SUPERVISOR_WORKDIR=" + a.Folder,
 		"SUPERVISOR_ATTACH_SOCKET=" + boxAttach + "/" + units.AttachSocketName,
+		"SUPERVISOR_TERMINAL_DIR=" + box.Terminal,
+		"SUPERVISOR_TERMINAL_RUN=" + box.TerminalRun,
 		"SUPERVISOR_SESSION=" + name.Session(a.Name),
 		"XDG_CONFIG_HOME=" + boxConfig,
 		"OPENCODE_CONFIG_DIR=" + boxConfig + "/opencode",

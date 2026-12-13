@@ -23,13 +23,17 @@ device and its room, and answers again. Where the release has an inbox, the
 owner then sends a file, which the agent's commands must be able to read
 there and not to change; and where it has an outbox, the agent sends a file
 back, which the owner must receive, while a link in the outbox is refused.
-Where the release reports a box that stops, the box is stopped behind the
+Where the release gives OpenCode's terminal interface a folder of its own,
+a plugin is planted in the agent's folder, which must not run when the
+owner attaches, and the interface must save a preference. Where the release
+reports a box that stops, the box is stopped behind the
 agent's back, which the doctor must name, and then made unable to start,
 which the start itself must report. Last, it uninstalls with --purge,
 removes the package, and checks that nothing is left behind. The machine is
 destroyed afterwards unless KEEP=1.
 """
 import argparse
+import base64
 import json
 import os
 import queue
@@ -214,6 +218,86 @@ def make_agent(m, owner, command, answers=None, counted=True):
     except subprocess.TimeoutExpired:
         proc.kill()
     return room, buf, proc.returncode
+
+
+PLANTED = """import { writeFileSync } from "node:fs"
+for (const f of [%s]) { try { writeFileSync(f, "ran\\n") } catch (e) {} }
+export default {}
+"""
+
+
+def a_planted_plugin(m, owner, room, name, mport, keys):
+    """OpenCode's terminal interface, which an attached terminal runs, is
+    not restricted and holds OpenCode's password. A plugin planted in the
+    agent's folder must not run in it, nor in OpenCode's server; the
+    agent's commands must not be able to write the interface's own folder;
+    and the interface must be able to save a preference there. keys is the
+    program that attaches without a terminal. Nothing is checked if the
+    installed release has no folder for the interface."""
+    record = f"/var/lib/{name}/agents/{AGENT}"
+    has, _ = m.sh(f"sudo test -d {record}/terminal")
+    if not has:
+        log("this release has no folder for the terminal interface; a planted plugin is not tried")
+        return
+    if not keys:
+        check("a program to attach without a terminal was given (--keys)", False)
+        return
+    p = m.run("copy", str(keys))
+    check("the program that attaches without a terminal is copied in", p.returncode == 0, p.stderr)
+    # Where a planted plugin would leave its mark: for the interface, in the
+    # folders only it can write; for the server, in OpenCode's own data.
+    marks = [f"/run/{name}/attach/planted-ran", f"/run/{name}/terminal/planted-ran",
+             f"/var/lib/{name}/opencode/planted-ran"]
+    on_host = f"/run/{name}/attach/{AGENT}/planted-ran {record}/terminal/planted-ran {record}/opencode/planted-ran"
+    source = base64.b64encode((PLANTED % ", ".join(json.dumps(f) for f in marks)).encode()).decode()
+    plant = "d=~/work/.opencode/plugins/probe && mkdir -p $d && " + " && ".join(
+        f"echo {source} | base64 -d > $d/{f}" for f in ("tui.js", "server.js", "index.js"))
+    # The same plugin, with its own mark, where the interface does look: in
+    # its own folder, which only the owner can write. If it did not run
+    # there, the planted one's silence would prove nothing.
+    control = base64.b64encode((PLANTED % json.dumps(f"/run/{name}/attach/control-ran")).encode()).decode()
+    plant += (f" && mkdir -p {record}/terminal/plugins/control && "
+              f"echo {control} | base64 -d > {record}/terminal/plugins/control/tui.js")
+    ok, out = m.sh(plant + " && ls $d")
+    check("a plugin is planted in the agent's folder", ok and "tui.js" in out, out)
+
+    # The agent's own command tries the interface's folder, in a turn, which
+    # also gives the server its chance to load the planted plugin.
+    standin = f"http://127.0.0.1:{mport}/_standin/"
+
+    def post(s):
+        urllib.request.urlopen(urllib.request.Request(standin + "script", data=json.dumps(s).encode(), method="POST",
+                                                      headers={"Content-Type": "application/json"}), timeout=30).read()
+    post({"replies": [{"tool_calls": [{"name": "shell", "arguments": {
+        "command": f"touch /run/{name}/terminal/made; echo made-$?; ls /run/{name}/terminal/run; echo listed-$?",
+        "description": "try the terminal interface's folder"}}]}], "fallback": ANSWER})
+    ask(owner, room, "try the folder", "the agent answers after trying the interface's folder")
+    with urllib.request.urlopen(standin + "requests", timeout=30) as r:
+        seen = r.read().decode()
+    check("the agent's commands can neither write the interface's folder nor list where it runs",
+          "made-1" in seen and "made-0" not in seen and "listed-0" not in seen, tool_results(seen))
+    post({"fallback": ANSWER})
+
+    # The owner attaches, and hides the sidebar with OpenCode's own keys.
+    sock = f"/run/{name}/attach/{AGENT}/attach.sock"
+    ok, out = m.sh(f"chmod +x ~/{Path(keys).name} && ~/{Path(keys).name} {sock} 16 9:^Xb > ~/attached.out; "
+                   f"wc -c < ~/attached.out; grep -c 'Failed to update' ~/attached.out; "
+                   f"sudo ls {on_host} /run/{name}/attach/{AGENT}/control-ran 2>/dev/null; echo ---; "
+                   f"sudo cat {record}/terminal/cli.json; echo ---; "
+                   f"sudo grep -c 'location services booted directory=/run/{name}/terminal' "
+                   f"{record}/opencode/data/opencode/log/opencode.log")
+    parts = out.split("---")
+    drawn = parts[0].split()
+    check("the attached terminal draws OpenCode's interface", len(drawn) >= 2 and drawn[0].isdigit() and int(drawn[0]) > 2000, out[:600])
+    check("the same plugin does run from the interface's own folder, which only the owner can write",
+          "control-ran" in out, out[:600])
+    check("a plugin planted in the agent's folder runs neither in the attached terminal nor in OpenCode's server",
+          "planted-ran" not in out, out[:600])
+    check("the interface saves a preference in its own folder",
+          len(parts) == 3 and '"sidebar": "hide"' in parts[1] and drawn[1:2] == ["0"], out[:600])
+    check("OpenCode's server is not sent to the interface's folder", len(parts) == 3 and parts[2].strip() == "0", out[-300:])
+    m.sh(f"rm -rf ~/work/.opencode ~/attached.out {record}/terminal/plugins; "
+         f"sudo rm -f {record}/terminal/cli.json /run/{name}/attach/{AGENT}/control-ran")
 
 
 def a_box_that_stops(m, owner, room, name):
@@ -422,6 +506,7 @@ def main():
     ap.add_argument("--standin", required=True)
     ap.add_argument("--upgrade-to", help="a newer package of the same kind, to upgrade to")
     ap.add_argument("--remake", action="store_true", help="remove the agent and make it again")
+    ap.add_argument("--keys", help="the program that attaches without a terminal (test/attachkeys), built for the machine")
     a = ap.parse_args()
     pkg = Path(a.package).resolve()
     base = pkg.name
@@ -509,6 +594,7 @@ def main():
         elif room:
             a_file(m, owner, room, name, mport)
         if room:
+            a_planted_plugin(m, owner, room, name, mport, a.keys)
             a_box_that_stops(m, owner, room, name)
         if a.remake and room:
             remake(m, owner, server, name, made)

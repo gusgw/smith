@@ -15,6 +15,14 @@ var (
 	SSH = name.RuntimeDir() + "/ssh"
 	// Attach holds the supervisor's socket for attached terminals.
 	Attach = name.RuntimeDir() + "/attach"
+	// Terminal is the folder of OpenCode's terminal interface, which an
+	// attached terminal runs: it keeps its preferences there, out of the
+	// agent's reach.
+	Terminal = name.RuntimeDir() + "/terminal"
+	// TerminalRun is the empty folder the interface runs in, instead of the
+	// agent's folder. No one may list it, so that OpenCode's server, asked
+	// by the interface where it is, answers with the agent's own folder.
+	TerminalRun = Terminal + "/run"
 	// Real holds the real programs that the restriction is mounted over,
 	// each under its own path, such as Real + "/usr/bin/bash".
 	Real = name.RuntimeDir() + "/real"
@@ -29,3 +37,7 @@ var (
 	// start of every session.
 	StandingFile = Config + "/standing.md"
 )
+
+// TerminalRunMode lets the terminal interface be in TerminalRun and lets
+// no one list it.
+const TerminalRunMode = 0o100

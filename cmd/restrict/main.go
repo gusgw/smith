@@ -109,13 +109,15 @@ func check(port, pid string) int {
 	refused("the model key", box.ModelTokenFile, true)
 	refused("OpenCode's standing context", box.StandingFile, false)
 	refused("OpenCode's database", box.Data+"/data/opencode/opencode.db", true)
-	probe := filepath.Join(box.Data, "check")
-	switch err := os.WriteFile(probe, nil, 0o600); {
-	case err == nil:
-		os.Remove(probe)
-		problems = append(problems, "a file can be made in OpenCode's folder")
-	case !errors.Is(err, os.ErrPermission):
-		problems = append(problems, fmt.Sprintf("making a file in OpenCode's folder: %v", err))
+	for what, dir := range map[string]string{"OpenCode's folder": box.Data, "the terminal interface's folder": box.Terminal} {
+		probe := filepath.Join(dir, "check")
+		switch err := os.WriteFile(probe, nil, 0o600); {
+		case err == nil:
+			os.Remove(probe)
+			problems = append(problems, "a file can be made in "+what)
+		case !errors.Is(err, os.ErrPermission):
+			problems = append(problems, fmt.Sprintf("making a file in %s: %v", what, err))
+		}
 	}
 	refused("another process's environment", "/proc/"+pid+"/environ", false)
 	c, err := net.DialTimeout("tcp", "127.0.0.1:"+port, 5*time.Second)
