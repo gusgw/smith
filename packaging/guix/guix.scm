@@ -31,6 +31,9 @@
     #~'(("bin/" "lib/smith/")
         ("uninstall.sh" "lib/smith/")
         ("GUIDE.md" "share/doc/smith/")
+        ("SECURITY-MODEL.md" "share/doc/smith/")
+        ("CONFIGURATION.md" "share/doc/smith/")
+        ("TROUBLESHOOTING.md" "share/doc/smith/")
         ("README.md" "share/doc/smith/")
         ("LICENSE" "share/doc/smith/"))
     #:phases

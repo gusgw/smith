@@ -447,6 +447,9 @@ features the boxes need, the configuration, the root service, whether the
 homeserver and the model endpoint answer, and, for each agent, its services,
 its rooms, its ssh filter, its model and its grants. Run it first when
 something is wrong; it says "No problems." when there are none.
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md) says more about each thing it can
+report, about commands that fail, and about what an agent says in its room
+when it cannot pass a message on.
 
 ### What smith keeps on disk
 

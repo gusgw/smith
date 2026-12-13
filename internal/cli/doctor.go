@@ -94,7 +94,7 @@ func installation(e *Env) []doctor.Finding {
 		if isFail {
 			out = append(out, trouble(f.What, f.Fix))
 		} else {
-			out = append(out, trouble("the root service: "+err.Error(), "see "+name.Command()+" logs, or systemctl status "+name.RootService()))
+			out = append(out, trouble("the root service: "+err.Error(), "see sudo journalctl -u "+name.RootService()+", or systemctl status "+name.RootService()))
 		}
 	} else {
 		out = append(out, fine("the root service answers"))
@@ -143,13 +143,17 @@ func httpGet(url string) (int, error) {
 	return resp.StatusCode, nil
 }
 
-// agentFindings checks one agent: its services when it runs, its
+// agentFindings checks one agent: its box and its services, its
 // self-check, rooms it stopped acting in, its ssh filter, its model, and
 // each of its grants.
 func agentFindings(e *Env, a rootd.AgentStatus) []doctor.Finding {
 	var out []doctor.Finding
 	who := a.Name + ": "
-	if !a.Running {
+	if !a.Running && (a.KeyHolder == "active" || a.Bridge == "active") {
+		// Stopped as a whole, an agent has no key holder or bridge either.
+		out = append(out, trouble(who+"its box is not running, though its key holder or bridge is: the box stopped by itself",
+			"see "+name.Command()+" logs "+a.Name+" for why, then "+name.Command()+" restart "+a.Name))
+	} else if !a.Running {
 		out = append(out, fine(who+"stopped; start it with "+name.Command()+" start "+a.Name))
 	} else if a.KeyHolder != "" && (a.KeyHolder != "active" || a.Bridge != "active") {
 		out = append(out, trouble(fmt.Sprintf("%srunning, but its key holder is %s and its bridge %s", who, orDash(a.KeyHolder), orDash(a.Bridge)),

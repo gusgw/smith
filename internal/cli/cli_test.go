@@ -663,6 +663,26 @@ func TestTheRootServiceRefusesACommandOfAnotherVersion(t *testing.T) {
 	}
 }
 
+// An agent whose box stopped by itself, leaving its key holder or bridge
+// running, is a problem; one stopped as a whole is not.
+func TestTheDoctorNamesABoxThatStoppedByItself(t *testing.T) {
+	e, _, _ := env(t, "")
+	first := func(a rootd.AgentStatus) doctor.Finding { return agentFindings(e, a)[0] }
+	a := rootd.AgentStatus{Name: "alice", Model: "m", KeyHolder: "active", Bridge: "activating"}
+	if f := first(a); f.OK || !strings.Contains(f.What, "alice: its box is not running") ||
+		!strings.Contains(f.Fix, "logs alice") || !strings.Contains(f.Fix, "restart alice") {
+		t.Fatalf("a box that stopped by itself: %+v", f)
+	}
+	a.KeyHolder, a.Bridge = "inactive", "inactive"
+	if f := first(a); !f.OK || !strings.Contains(f.What, "alice: stopped") {
+		t.Fatalf("an agent stopped as a whole: %+v", f)
+	}
+	a.Running, a.KeyHolder, a.Bridge = true, "active", "active"
+	if f := first(a); !f.OK || !strings.Contains(f.What, "alice: running") {
+		t.Fatalf("a running agent: %+v", f)
+	}
+}
+
 // An agent still running older programs after an upgrade is named, with
 // the fix, in status and by the doctor.
 func TestAnAgentRunningOlderProgramsIsNamed(t *testing.T) {

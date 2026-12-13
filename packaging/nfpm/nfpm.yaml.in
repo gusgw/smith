@@ -77,6 +77,8 @@ contents:
     dst: /usr/share/doc/@NAME@/SECURITY-MODEL.md
   - src: dist/@RELEASE@/CONFIGURATION.md
     dst: /usr/share/doc/@NAME@/CONFIGURATION.md
+  - src: dist/@RELEASE@/TROUBLESHOOTING.md
+    dst: /usr/share/doc/@NAME@/TROUBLESHOOTING.md
   - src: dist/@RELEASE@/LICENSE
     dst: /usr/share/doc/@NAME@/LICENSE
 scripts:

@@ -19,7 +19,9 @@ with anything that matters.
 
 - To install it and make an agent, follow [docs/GUIDE.md](docs/GUIDE.md),
   which is also in every release package as `GUIDE.md`. Every setting is
-  described in [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+  described in [docs/CONFIGURATION.md](docs/CONFIGURATION.md), and what to
+  do when something goes wrong in
+  [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 - To contribute, see [CONTRIBUTING.md](CONTRIBUTING.md); to report a security
   fault, see [SECURITY.md](SECURITY.md).
 

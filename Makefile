@@ -81,7 +81,7 @@ RELEASE := $(NAME)-$(VERSION)-linux-x86_64
 release: build
 	rm -rf dist/$(RELEASE) && mkdir -p dist/$(RELEASE)/bin
 	cp bin/$(NAME) bin/$(NAME)d bin/$(NAME)-bridge bin/$(NAME)-matrix bin/$(NAME)-supervisor bin/$(NAME)-restrict bin/$(NAME)-ssh dist/$(RELEASE)/bin/
-	cp scripts/install.sh scripts/uninstall.sh README.md LICENSE docs/GUIDE.md docs/SECURITY-MODEL.md docs/CONFIGURATION.md dist/$(RELEASE)/
+	cp scripts/install.sh scripts/uninstall.sh README.md LICENSE docs/GUIDE.md docs/SECURITY-MODEL.md docs/CONFIGURATION.md docs/TROUBLESHOOTING.md dist/$(RELEASE)/
 	sed 's/@VERSION@/$(VERSION)/' packaging/guix/guix.scm > dist/$(RELEASE)/guix.scm
 	tar -C dist --owner=0 --group=0 -czf dist/$(RELEASE).tar.gz $(RELEASE)
 	cd dist && sha256sum $(RELEASE).tar.gz > $(RELEASE).tar.gz.sha256

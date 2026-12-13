@@ -186,6 +186,9 @@ type Server struct {
 	// Units starts and stops the agent's key holder and bridge, and runs
 	// key holder commands; nil in tests of the box alone.
 	Units Runner
+	// StartCheck is how long a box is watched after it starts, for a sign
+	// that it stays up or that it has stopped; zero looks once.
+	StartCheck time.Duration
 	// LibDir is where the programs are installed.
 	LibDir string
 	// Now is the time; nil means the clock.
@@ -373,6 +376,9 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 			log.Printf("starting %s: %s", a.Name, w)
 		}
 		s.writeView(a.Name)
+		// The last run's socket would pass for this one's.
+		os.Remove(s.provedSign(a.Name))
+		began := time.Now()
 		if err := s.Engine.Start(ctx, spec); err != nil {
 			if errors.Is(err, engine.ErrRunning) {
 				return fail("%s is already running", r.Agent)
@@ -384,6 +390,18 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 				name.KeyHolder()+"@"+r.Agent+".service", name.Bridge()+"@"+r.Agent+".service"); err != nil {
 				return fail("the box started, but its key holder or bridge did not: %v: %s", err, strings.TrimSpace(string(out)))
 			}
+		}
+		// A box that cannot run its agent safely stops within a moment of
+		// starting, as when the kernel lacks what the restriction needs.
+		// That is said here, with the box's own reason, and its key holder
+		// and bridge are not left running without it.
+		if stopped, why := s.stoppedAtOnce(ctx, r.Agent, began); stopped {
+			if s.Units != nil {
+				s.Units.Run(ctx, "systemctl", "stop", name.Bridge()+"@"+r.Agent+".service",
+					name.KeyHolder()+"@"+r.Agent+".service", name.KeyHolder()+"@"+r.Agent+".socket")
+			}
+			return fail("%s stopped as soon as it started: %s; %s logs %s shows more, and %s doctor checks the machine",
+				r.Agent, why, name.Command(), r.Agent, name.Command())
 		}
 		return Response{OK: true, Changed: true, Warnings: warnings}
 
@@ -794,6 +812,67 @@ func (s *Server) spec(a Agent) (box.Spec, []string, error) {
 	return spec, append(warnings, more...), nil
 }
 
+// DefaultStartCheck is how long a real box is watched after it starts. A
+// box is seldom watched for so long: it shows within a moment that it stays
+// up or that it has stopped.
+const DefaultStartCheck = 10 * time.Second
+
+// provedSign is the supervisor's socket for attached terminals, as the host
+// sees it. The supervisor opens it only once it has proved the restriction,
+// so a new one shows that the box stays up.
+func (s *Server) provedSign(agent string) string {
+	return filepath.Join(s.attachDir(agent), units.AttachSocketName)
+}
+
+// stoppedAtOnce reports whether an agent's box, started at began, stopped
+// as soon as it started, and what its log last said. It watches until the
+// box stops, the supervisor shows that it stays up, or StartCheck has
+// passed.
+func (s *Server) stoppedAtOnce(ctx context.Context, agent string, began time.Time) (bool, string) {
+	deadline := time.Now().Add(s.StartCheck)
+	for {
+		if running, _ := s.Engine.Running(ctx, name.Machine(agent)); !running {
+			return true, s.boxSaid(ctx, agent, began)
+		}
+		if _, err := os.Lstat(s.provedSign(agent)); err == nil || !time.Now().Before(deadline) {
+			return false, ""
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// boxSaid is the last thing the supervisor in an agent's box has logged
+// since a time, or failing that the box's last line, for a failure's
+// reason.
+func (s *Server) boxSaid(ctx context.Context, agent string, since time.Time) string {
+	nothing := "its log says nothing"
+	if s.Units == nil {
+		return nothing
+	}
+	// A second is allowed for, since the time is given in whole seconds.
+	out, _ := s.Units.Run(ctx, "journalctl", "--no-pager", "-o", "cat", "-n", "20", "-u", name.BoxUnit(agent),
+		"--since", fmt.Sprintf("@%d", since.Unix()-1))
+	last := ""
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "":
+		case strings.Contains(line, name.Supervisor()+": "):
+			last = line
+		case !strings.Contains(last, name.Supervisor()+": "):
+			last = line
+		}
+	}
+	// A line that ends at a colon had nothing more to say after it.
+	if last = strings.TrimRight(last, ": "); last == "" {
+		return nothing
+	}
+	if len(last) > 400 {
+		last = last[:400] + "…"
+	}
+	return last
+}
+
 // Allowed checks a caller: root, or a member of the program's group, and never a
 // process inside a box, because the agent runs with the owner's user id.
 func (s *Server) Allowed(c Caller) error {
@@ -937,12 +1016,21 @@ func Call(path string, r Request) (Response, error) {
 		return Response{}, err
 	}
 	defer conn.Close()
+	return exchange(conn, r)
+}
+
+// exchange sends a request on a connection and reads its answer. A caller
+// the service refuses is answered at once, and the service may hang up
+// before the request is written: the answer is read all the same, so that
+// the caller learns why.
+func exchange(conn net.Conn, r Request) (Response, error) {
 	b, _ := json.Marshal(r)
-	if _, err := conn.Write(append(b, '\n')); err != nil {
-		return Response{}, err
-	}
+	_, werr := conn.Write(append(b, '\n'))
 	line, err := bufio.NewReader(conn).ReadBytes('\n')
 	if err != nil {
+		if werr != nil {
+			return Response{}, werr
+		}
 		return Response{}, err
 	}
 	var resp Response

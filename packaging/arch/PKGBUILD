@@ -52,6 +52,6 @@ package() {
   done
   install -m 0755 scripts/uninstall.sh "$pkgdir/usr/lib/$pkgname/uninstall.sh"
   ln -s "/usr/lib/$pkgname/$pkgname" "$pkgdir/usr/bin/$pkgname"
-  install -Dm 0644 -t "$pkgdir/usr/share/doc/$pkgname" docs/GUIDE.md docs/SECURITY-MODEL.md docs/CONFIGURATION.md README.md
+  install -Dm 0644 -t "$pkgdir/usr/share/doc/$pkgname" docs/GUIDE.md docs/SECURITY-MODEL.md docs/CONFIGURATION.md docs/TROUBLESHOOTING.md README.md
   install -Dm 0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

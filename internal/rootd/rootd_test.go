@@ -29,12 +29,25 @@ type fakeEngine struct {
 	mu      sync.Mutex
 	running map[string]box.Spec
 	binds   []string
+	// dies makes a box stop as soon as it has started, and diesAfter a
+	// moment later.
+	dies      bool
+	diesAfter time.Duration
 }
 
 func (f *fakeEngine) Start(_ context.Context, s box.Spec) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.running[s.Machine] = s
+	if !f.dies {
+		f.running[s.Machine] = s
+	}
+	if f.diesAfter > 0 {
+		time.AfterFunc(f.diesAfter, func() {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			delete(f.running, s.Machine)
+		})
+	}
 	return nil
 }
 func (f *fakeEngine) Stop(_ context.Context, unit string) error {
@@ -216,6 +229,43 @@ func TestRequestsOverTheSocket(t *testing.T) {
 	}
 }
 
+// A caller the service refuses still learns why if the service hangs up
+// before the request is written.
+func TestARefusalIsReadThoughTheServiceHungUp(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "root.sock")
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		c.Write([]byte(`{"ok":false,"error":"refused, with the reason"}` + "\n"))
+		c.Close()
+	}()
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	<-gone
+	resp, err := exchange(conn, Request{Op: "status"})
+	if err != nil || resp.OK || resp.Error != "refused, with the reason" {
+		t.Fatalf("%+v %v", resp, err)
+	}
+	// With no answer at all, the failure to write is what is reported.
+	a, b := net.Pipe()
+	b.Close()
+	if _, err := exchange(a, Request{Op: "status"}); err == nil {
+		t.Fatal("no error with no answer")
+	}
+}
+
 // Each start prepares OpenCode: a fresh password for the box and the
 // bridge, the agent's own model token and model, read-only settings that pass
 // the remote-access check, the standing context, and lasting state.
@@ -326,7 +376,9 @@ func TestKeyholderCommandsAreChecked(t *testing.T) {
 type fakeUnits struct {
 	mu     sync.Mutex
 	whoami string
-	calls  []string
+	// journal is what a box's log holds.
+	journal string
+	calls   []string
 }
 
 func (f *fakeUnits) Run(_ context.Context, argv ...string) ([]byte, error) {
@@ -336,7 +388,79 @@ func (f *fakeUnits) Run(_ context.Context, argv ...string) ([]byte, error) {
 	if argv[len(argv)-1] == "whoami" {
 		return []byte("a log line\n" + f.whoami + "\n"), nil
 	}
+	if argv[0] == "journalctl" {
+		return []byte(f.journal), nil
+	}
 	return nil, nil
+}
+
+// A box that stops as soon as it starts is not reported as started: the
+// start fails with the box's own reason, and the agent's key holder and
+// bridge are stopped again.
+func TestABoxThatStopsAtOnceIsNotStarted(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	r := newRig(t)
+	why := name.Supervisor() + ": refusing to start OpenCode: the kernel's Landlock is not available"
+	u := &fakeUnits{whoami: `{"logged_in":true,"owner":"@o:example.org"}`,
+		journal: "Started the box.\n" + why + ": \nMain process exited, code=exited, status=78/CONFIG\n"}
+	r.s.Units = u
+	r.do(t, Request{Op: "new", Agent: "alice", Folder: r.folder})
+	r.e.dies = true
+	resp := r.do(t, Request{Op: "start", Agent: "alice"})
+	if resp.OK || !strings.Contains(resp.Error, "alice stopped as soon as it started: "+why+";") ||
+		!strings.Contains(resp.Error, "logs alice shows more") {
+		t.Fatalf("the start: %+v", resp)
+	}
+	if !slices.ContainsFunc(u.calls, func(c string) bool { return strings.HasPrefix(c, "systemctl stop ") }) {
+		t.Fatalf("the key holder and bridge were left running: %v", u.calls)
+	}
+	// With a log that says nothing, the failure still says what happened.
+	u.journal = ""
+	if resp := r.do(t, Request{Op: "start", Agent: "alice"}); resp.OK || !strings.Contains(resp.Error, "its log says nothing") {
+		t.Fatalf("with an empty log: %+v", resp)
+	}
+	r.e.dies = false
+	if resp := r.do(t, Request{Op: "start", Agent: "alice"}); !resp.OK {
+		t.Fatal(resp.Error)
+	}
+}
+
+// A new box is watched until it stops or its supervisor shows that it
+// stays up, whichever is first. A sign left by the last run does not count.
+func TestANewBoxIsWatchedUntilItShowsItStaysUp(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	r := newRig(t)
+	r.s.StartCheck = time.Minute
+	r.do(t, Request{Op: "new", Agent: "alice", Folder: r.folder})
+	sign := r.s.provedSign("alice")
+
+	// The box stops a moment after starting, with the last run's sign there.
+	if err := os.MkdirAll(filepath.Dir(sign), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(sign, nil, 0o600)
+	r.e.diesAfter = 150 * time.Millisecond
+	if resp := r.do(t, Request{Op: "start", Agent: "alice"}); resp.OK || !strings.Contains(resp.Error, "stopped as soon as it started") {
+		t.Fatalf("a box that stopped after a moment: %+v", resp)
+	}
+	if _, err := os.Lstat(sign); err == nil {
+		t.Fatal("the last run's sign was left")
+	}
+
+	// The box stays up and shows it: the start does not wait out the watch.
+	r.e.diesAfter = 0
+	time.AfterFunc(150*time.Millisecond, func() { os.WriteFile(sign, nil, 0o600) })
+	began := time.Now()
+	if resp := r.do(t, Request{Op: "start", Agent: "alice"}); !resp.OK {
+		t.Fatal(resp.Error)
+	}
+	if took := time.Since(began); took > 20*time.Second {
+		t.Fatalf("the start waited %s", took)
+	}
 }
 
 // An agent whose key holder is not logged in, or has not compared emoji

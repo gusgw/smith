@@ -78,6 +78,7 @@ func main() {
 		TokensDir:  filepath.Join(name.ConfigDir(), "tokens"),
 		Accounts:   rootd.SystemAccounts{R: engine.Exec{}},
 		Units:      engine.Exec{},
+		StartCheck: rootd.DefaultStartCheck,
 		LibDir:     filepath.Dir(self),
 		InBox:      rootd.InBox,
 		Users:      func(uid uint32) (*user.User, error) { return user.LookupId(strconv.FormatUint(uint64(uid), 10)) },

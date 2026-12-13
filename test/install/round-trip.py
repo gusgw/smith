@@ -22,7 +22,10 @@ says, restarts the agent, and checks that it kept its grants, its Matrix
 device and its room, and answers again. Where the release has an inbox, the
 owner then sends a file, which the agent's commands must be able to read
 there and not to change; and where it has an outbox, the agent sends a file
-back, which the owner must receive, while a link in the outbox is refused. Last, it uninstalls with --purge,
+back, which the owner must receive, while a link in the outbox is refused.
+Where the release reports a box that stops, the box is stopped behind the
+agent's back, which the doctor must name, and then made unable to start,
+which the start itself must report. Last, it uninstalls with --purge,
 removes the package, and checks that nothing is left behind. The machine is
 destroyed afterwards unless KEEP=1.
 """
@@ -211,6 +214,45 @@ def make_agent(m, owner, command, answers=None, counted=True):
     except subprocess.TimeoutExpired:
         proc.kill()
     return room, buf, proc.returncode
+
+
+def a_box_that_stops(m, owner, room, name):
+    """A box that stops is reported: by the doctor if it stops by itself,
+    and by the start if it stops as soon as it starts. Nothing is checked if
+    the installed release does not report it."""
+    _, out = m.sh(f"for d in /usr/lib/{name} /usr/libexec/{name} /usr/local/lib/{name}; do "
+                  f"test -e $d/{name}-restrict && echo $d; done")
+    lib = out.strip().splitlines()[-1] if out.strip() else ""
+    has, _ = m.sh(f"grep -q 'stopped as soon as it started' {lib}/{name}d")
+    if not lib or not has:
+        log("this release does not report a box that stops; it is not tried")
+        return
+    services = f"{name}-matrix@{AGENT}.service {name}-bridge@{AGENT}.service"
+
+    # By itself: the box is stopped behind the agent's back.
+    _, out = m.sh(f"sudo systemctl stop {name}-box@{AGENT}.service; sleep 2; {name} doctor; true")
+    check("the doctor names a box that stopped by itself", f"PROBLEM  {AGENT}: its box is not running" in out, out)
+    ok, out = m.sh(f"{name} restart {AGENT}")
+    check("the agent restarts after its box stopped", ok, out)
+    ask(owner, room, "hello after the box stopped", "the owner's message is answered after that")
+
+    # As soon as it starts: the box cannot run the program that restricts
+    # the agent's commands, so it cannot prove the restriction and stops.
+    _, out = m.sh(f"{name} stop {AGENT}; sudo chmod a-x {lib}/{name}-restrict; {name} start {AGENT}; s=$?; "
+                  f"sudo chmod a+x {lib}/{name}-restrict; echo status $s; systemctl is-active {services}; true")
+    check("a box that stops as soon as it starts fails the start, with the box's own reason",
+          f"{AGENT} stopped as soon as it started" in out and "refusing to start OpenCode" in out and "status 0" not in out,
+          out)
+    # The two states follow the status; the start's own words come last.
+    states = out.split("status ")[-1].split()[1:3]
+    check("its key holder and bridge are not left running",
+          len(states) == 2 and "active" not in states and "activating" not in states, out)
+    # A start that stays up is known by the supervisor's sign, long before
+    # the ten seconds for which a box is watched at most.
+    _, out = m.sh(f"s=$(date +%s%N); {name} start {AGENT}; e=$(date +%s%N); echo took $(( (e - s) / 1000000 )) ms")
+    took = re.search(r"took (\d+) ms", out)
+    check("an ordinary start does not wait out the watch", took and int(took.group(1)) < 8000, out)
+    ask(owner, room, "hello after the failed start", "the agent starts and answers once the fault is mended")
 
 
 def ask(owner, room, text, what):
@@ -466,6 +508,8 @@ def main():
             base = upgrade(m, owner, server, room, name, kind, Path(a.upgrade_to).resolve(), mport)
         elif room:
             a_file(m, owner, room, name, mport)
+        if room:
+            a_box_that_stops(m, owner, room, name)
         if a.remake and room:
             remake(m, owner, server, name, made)
 
