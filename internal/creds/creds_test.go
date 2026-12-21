@@ -1,12 +1,14 @@
 package creds
 
 import (
+	"encoding/base64"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"smith/internal/signing"
 	"smith/internal/sshfilter"
 )
 
@@ -68,6 +70,8 @@ func TestEachGrantIsCheckedWithoutItsValue(t *testing.T) {
 		{"ssh-key", "absent", Missing, "add it on the host with ssh-add"},
 		{"ssh-key", "nokey", Missing, "no ~/.ssh/id_ed25519-nokey"},
 		{"room", "!r:x", OK, "Matrix room"},
+		{"hide", filepath.Join(home, "project"), OK, "covered in the box"},
+		{"hide", filepath.Join(home, "gone"), Missing, "does not exist"},
 		{"allow", "shell:make *", OK, "standing permission"},
 	} {
 		s := Check(c.kind, c.value, e)
@@ -77,6 +81,63 @@ func TestEachGrantIsCheckedWithoutItsValue(t *testing.T) {
 		if strings.Contains(s.Line(), "SECRET") {
 			t.Errorf("%s=%s shows a value: %q", c.kind, c.value, s.Line())
 		}
+	}
+	// The sign grant names the agent's own key once it is made, and says
+	// whether git signs when asked or always.
+	if s := Check("sign", "yes", e); s.State != OK || !strings.Contains(s.Detail, "made at its next start") ||
+		!strings.Contains(s.Detail, "git signs when asked") {
+		t.Errorf("sign before the key is made: %s %q", s.State, s.Detail)
+	}
+	keyDir := filepath.Join(home, "signing-key")
+	line, err := signing.Make(keyDir, "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.SigningPublic = func() (string, error) { return signing.PublicLine(keyDir) }
+	blob, _ := base64.StdEncoding.DecodeString(strings.Fields(line)[1])
+	if s := Check("sign", "always", e); s.State != OK || !strings.Contains(s.Detail, "its own key "+sshfilter.Fingerprint(blob)) ||
+		!strings.Contains(s.Detail, "git signs every commit") {
+		t.Errorf("sign with the key: %s %q", s.State, s.Detail)
+	}
+	// The card, the display and perf.
+	DevDir, PerfParanoidFile = t.TempDir(), filepath.Join(t.TempDir(), "paranoid")
+	defer func() { DevDir, PerfParanoidFile = "/dev", "/proc/sys/kernel/perf_event_paranoid" }()
+	if s := Check("gpu", "true", e); s.State != Missing || !strings.Contains(s.Detail, "no NVIDIA device files") {
+		t.Errorf("gpu with no card: %s %q", s.State, s.Detail)
+	}
+	// A control file with no card is no card.
+	os.WriteFile(filepath.Join(DevDir, "nvidiactl"), nil, 0o666)
+	if s := Check("gpu", "true", e); s.State != Missing {
+		t.Errorf("gpu with a control file and no card: %s %q", s.State, s.Detail)
+	}
+	os.WriteFile(filepath.Join(DevDir, "nvidia0"), nil, 0o666)
+	if s := Check("gpu", "true", e); s.State != OK || !strings.Contains(s.Detail, "NVIDIA card(s), 1") {
+		t.Errorf("gpu with a card: %s %q", s.State, s.Detail)
+	}
+	// A setting that cannot be read is no refusal.
+	if s := Check("perf", "true", e); s.State != OK {
+		t.Errorf("perf with no setting to read: %s %q", s.State, s.Detail)
+	}
+	os.WriteFile(PerfParanoidFile, []byte("3\n"), 0o644)
+	if s := Check("perf", "true", e); s.State != Missing || !strings.Contains(s.Detail, "paranoid is 3") {
+		t.Errorf("perf refused by the kernel: %s %q", s.State, s.Detail)
+	}
+	os.WriteFile(PerfParanoidFile, []byte("2\n"), 0o644)
+	if s := Check("perf", "true", e); s.State != OK {
+		t.Errorf("perf allowed: %s %q", s.State, s.Detail)
+	}
+	e.Display = ""
+	if s := Check("wayland", "true", e); s.State != Missing || !strings.Contains(s.Detail, "no Wayland socket in this session") {
+		t.Errorf("wayland without a display: %s %q", s.State, s.Detail)
+	}
+	e.Display = "/run/user/1000/wayland-0"
+	if s := Check("wayland", "true", e); s.State != OK || !strings.Contains(s.Detail, "wayland-0") {
+		t.Errorf("wayland with a display: %s %q", s.State, s.Detail)
+	}
+	// The root service has no session: it cannot judge the display.
+	e.Session = false
+	if s := Check("wayland", "true", e); s.State != OK || !strings.Contains(s.Detail, "the session that starts the agent") {
+		t.Errorf("wayland seen by the root service: %s %q", s.State, s.Detail)
 	}
 	// The root service cannot ask the owner's ssh agent.
 	e.Key = nil

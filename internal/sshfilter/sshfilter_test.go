@@ -2,6 +2,7 @@ package sshfilter
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"io"
 	"log"
 	"net"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"smith/internal/signing"
 )
 
 // rig is a real OpenSSH agent holding two keys, "granted" and "other", and
@@ -143,6 +146,70 @@ func (r *rig) sign(t *testing.T, key, namespace string) error {
 	return err
 }
 
+// With the sign grant the agent's own key is listed, signs git's commits
+// and tags, which OpenSSH then verifies, and signs nothing else; without
+// the grant it is neither listed nor used.
+func TestTheAgentsOwnKeySignsOnlyGit(t *testing.T) {
+	r := newRig(t)
+	keyDir := filepath.Join(r.dir, "agent-signing")
+	line, err := signing.Make(keyDir, "the agent's key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	granted := false
+	r.f.Signing = func() (ed25519.PrivateKey, error) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if !granted {
+			return nil, nil
+		}
+		return signing.Load(keyDir)
+	}
+	pub := filepath.Join(r.dir, "own.pub")
+	os.WriteFile(pub, []byte(line), 0o600)
+	msg := filepath.Join(r.dir, "commit")
+	os.WriteFile(msg, []byte("tree 0000\n\na commit\n"), 0o600)
+	signWith := func(namespace string) error {
+		os.Remove(msg + ".sig")
+		out, err := r.through(t, "ssh-keygen", "-Y", "sign", "-n", namespace, "-f", pub, msg)
+		if err != nil {
+			t.Logf("ssh-keygen -Y sign: %s", out)
+		}
+		return err
+	}
+	listed := func() string { out, _ := r.through(t, "ssh-add", "-L"); return out }
+	key := strings.Fields(line)[1]
+
+	if strings.Contains(listed(), key) || signWith("git") == nil {
+		t.Fatal("the agent's own key was listed or used without the grant")
+	}
+	r.mu.Lock()
+	granted = true
+	r.mu.Unlock()
+	if !strings.Contains(listed(), key) || !strings.Contains(listed(), "granted") {
+		t.Fatalf("with the grant, the agent's own key and the owner's granted key are not both listed:\n%s", listed())
+	}
+	if err := signWith("git"); err != nil {
+		t.Fatalf("the agent's own key did not sign a commit: %v", err)
+	}
+	signers := filepath.Join(r.dir, "allowed")
+	os.WriteFile(signers, []byte("agent@example.org "+line), 0o600)
+	cmd := exec.Command("ssh-keygen", "-Y", "verify", "-f", signers, "-I", "agent@example.org", "-n", "git", "-s", msg+".sig")
+	cmd.Stdin, _ = os.Open(msg)
+	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "Good") {
+		t.Fatalf("OpenSSH does not accept the signature: %v %s", err, out)
+	}
+	if signWith("file") == nil {
+		t.Fatal("the agent's own key signed outside git's namespace")
+	}
+	for _, want := range []string{"signed a git commit or tag with the agent's own key (SHA256:",
+		"refused to sign with the agent's own key (SHA256:"} {
+		if !strings.Contains(r.logged(), want) {
+			t.Errorf("no %q in the log:\n%s", want, r.logged())
+		}
+	}
+}
+
 // Only granted keys are listed, and a grant or revoke applies at the next
 // request.
 func TestOnlyGrantedKeysAreListed(t *testing.T) {
@@ -184,7 +251,7 @@ func TestSigningIsLimitedAndLogged(t *testing.T) {
 		t.Fatal("a git commit was signed")
 	}
 	logs := r.logged()
-	for _, want := range []string{"it is not granted to this agent", "refused to sign a git commit with granted"} {
+	for _, want := range []string{"it is not granted to this agent", "refused to sign a git commit or tag with granted"} {
 		if !strings.Contains(logs, want) {
 			t.Errorf("no %q in the log:\n%s", want, logs)
 		}
@@ -280,5 +347,24 @@ func TestAgentFingerprints(t *testing.T) {
 	}
 	if _, err := AgentFingerprints(filepath.Join(r.dir, "none.sock")); err == nil {
 		t.Fatal("no error for a missing agent")
+	}
+}
+
+// A malformed request closes its own connection and nothing else: the
+// filter goes on answering.
+func TestTheFilterSurvivesAMalformedRequest(t *testing.T) {
+	r := newRig(t)
+	for _, junk := range [][]byte{{0xff, 0xff, 0xff, 0xff, 1}, {0, 0, 0, 0}, {0, 0, 0, 3, signRequest, 0, 0}} {
+		c, err := net.Dial("unix", r.socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Write(junk)
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		io.ReadAll(c)
+		c.Close()
+	}
+	if out, err := r.through(t, "ssh-add", "-l"); err != nil || !strings.Contains(out, "granted") {
+		t.Fatalf("after malformed requests: %v %s", err, out)
 	}
 }

@@ -15,10 +15,15 @@ own user id inside a user namespace.
   host's `/usr` read-only. It sees none of your other files. The rest of its
   root folder is made afresh at every start.
 - **Privileges.** Every process in the box, including a terminal you attach
-  with `smith attach`, runs with no new privileges, under a system-call
-  filter that refuses mounting, rebooting, loading kernel modules and the
-  like, with a short list of socket families, and with no devices but
-  terminals.
+  with `smith attach` and a shell you open with `smith shell`, runs with no
+  new privileges, under a system-call filter that refuses mounting, rebooting,
+  loading kernel modules and the like, with a short list of socket families,
+  and with no devices but terminals.
+- **The card, the display and perf.** A box has no graphics card, no display
+  and no clipboard, and cannot use `perf`, unless you grant each. With the
+  display it can read your clipboard and talk to your desktop; with the card,
+  use all of it alongside everything else; with perf, reach the kernel's
+  performance counters, which have had their share of faults.
 - **Limits.** You can cap the box's memory and processor time with grants.
 - **What the agent's commands cannot reach.** Every command the agent runs
   is restricted by the kernel's Landlock feature, and nothing it starts can
@@ -31,8 +36,10 @@ own user id inside a user namespace.
   otherwise share with the host; on older kernels, such as Ubuntu 24.04's
   6.8, it can.
   Folder names can still be listed. OpenCode itself cannot read the
-  password file, which it is given at start. A terminal can be attached
-  only from the host, never from inside the box. When the box starts, a
+  password file, which it is given at start. A shell you open with
+  `smith shell` is restricted exactly as the agent's commands are. A
+  terminal or a shell can be opened only from the host, never from inside
+  the box. When the box starts, a
   test command checks all of this from inside, and the agent does not start
   if any check fails. `smith doctor` checks that the kernel's Landlock is
   version 4 or later (Linux 6.7).
@@ -55,8 +62,16 @@ own user id inside a user namespace.
 
 - **ssh keys.** The private half of a key never enters the box. The agent
   asks its own ssh filter, which signs only with the keys you have granted
-  that agent, refuses to sign git commits, and logs every signature and
-  refusal. A key your ssh agent holds locked is refused, never prompted for.
+  that agent, never signs a git commit or tag with any of them, and logs
+  every signature and refusal. A key your ssh agent holds locked is refused,
+  never prompted for.
+- **Hidden files.** A file or folder you hide inside a granted folder is
+  covered in the box by an empty one that nothing there can open, OpenCode
+  included. A copy of it elsewhere, or a version in git's history, is not.
+- **Signing commits.** An agent signs commits only with a sign grant, and
+  only with a key of its own, made for it and kept in its record outside the
+  box. Its ssh filter holds the key and signs with it git's commits and tags
+  and nothing else; a revoke stops it at once.
 - **Tokens.** A token you grant is a file the box can read but not change.
   `smith creds` shows what an agent holds and whether each grant is in
   order, and never shows a value.

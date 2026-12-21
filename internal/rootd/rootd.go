@@ -49,6 +49,10 @@ type Request struct {
 	Args []string `json:"args,omitempty"`
 	// Version is the command's version, which must be the root service's.
 	Version string `json:"version,omitempty"`
+	// Display is the Wayland socket of the session that starts the agent,
+	// for the op "start": the owner's, given to an agent with the wayland
+	// grant.
+	Display string `json:"display,omitempty"`
 }
 
 // Response answers it.
@@ -183,6 +187,8 @@ type Server struct {
 	// Accounts makes each agent's system accounts; nil in tests of the box
 	// alone.
 	Accounts Accounts
+	// DevDir is where the host's device files are; empty is /dev.
+	DevDir string
 	// Units starts and stops the agent's key holder and bridge, and runs
 	// key holder commands; nil in tests of the box alone.
 	Units Runner
@@ -368,7 +374,7 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 				return fail("%s is not ready: %s; run %s new %s to finish setting it up", a.Name, why, name.Command(), a.Name)
 			}
 		}
-		spec, warnings, err := s.spec(*a)
+		spec, warnings, err := s.spec(*a, r.Display)
 		if err != nil {
 			return fail("%v", err)
 		}
@@ -567,7 +573,8 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		return resp
 
 	case "grant", "revoke":
-		if _, err := s.readAgent(r.Agent); err != nil {
+		a, err := s.readAgent(r.Agent)
+		if err != nil {
 			return fail("%v", err)
 		}
 		g, err := grants.Parse(r.Kind, r.Value)
@@ -582,6 +589,11 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		}
 		add := r.Op == "grant"
 		before, _ := s.record(r.Agent).Read()
+		if g.Kind == "hide" && add {
+			if why := hideable(*a, before, g.Value); why != "" {
+				return fail("%s", why)
+			}
+		}
 		if add && slices.Contains(grants.Single, g.Kind) {
 			// One of these to an agent: the new value replaces the old.
 			for _, old := range before {
@@ -663,11 +675,226 @@ func (s *Server) applyLive(ctx context.Context, agent string, g grants.Grant, ad
 		}
 		if err != nil {
 			log.Printf("applying %s to the running box of %s: %v", g, agent, err)
+			return false, notLive(agent, err)
+		}
+		// A folder bound afresh is bound without the covers inside it.
+		if add {
+			all, _ := s.record(agent).Read()
+			for _, h := range all {
+				if h.Kind == "hide" && strings.HasPrefix(h.Value, path+"/") {
+					if err := s.cover(ctx, agent, h.Value); err != nil {
+						return false, notLive(agent, err)
+					}
+				}
+			}
+		}
+		return true, nil
+	case "gpu":
+		if !running {
 			return false, nil
+		}
+		return s.applyGPULive(ctx, agent, add)
+	case "hide":
+		if !running {
+			return false, nil
+		}
+		if add {
+			if err := s.cover(ctx, agent, g.Value); err != nil {
+				return false, notLive(agent, err)
+			}
+			return true, nil
+		}
+		// A file mounted into a running box cannot be unmounted from it
+		// (umount answers "No such file or directory", found in testing),
+		// so the path itself is bound back over the cover, as its folder
+		// is granted.
+		a, err := s.readAgent(agent)
+		if err != nil {
+			return false, nil
+		}
+		all, _ := s.record(agent).Read()
+		if err := s.Engine.Bind(ctx, name.Machine(agent), g.Value, g.Value, grantedReadOnly(*a, all, g.Value)); err != nil {
+			log.Printf("uncovering %s in the running box of %s: %v", g.Value, agent, err)
+			return false, notLive(agent, err)
 		}
 		return true, nil
 	}
 	return false, nil
+}
+
+// gpuNodes are the host's NVIDIA device files a box is given, as the box
+// launcher gives them: the control node, each card, and the unified-memory
+// nodes CUDA opens; not nvidia-modeset, which is a display's, nor
+// nvidia-caps, for partitioned cards. Without the control node and a card,
+// none.
+func gpuNodes(dev string) []string {
+	cards, _ := filepath.Glob(filepath.Join(dev, "nvidia[0-9]*"))
+	ctl := filepath.Join(dev, "nvidiactl")
+	if _, err := os.Stat(ctl); err != nil || len(cards) == 0 {
+		return nil
+	}
+	out := append([]string{ctl}, cards...)
+	for _, n := range []string{"nvidia-uvm", "nvidia-uvm-tools"} {
+		if _, err := os.Stat(filepath.Join(dev, n)); err == nil {
+			out = append(out, filepath.Join(dev, n))
+		}
+	}
+	return out
+}
+
+// devDir is where the host's device files are.
+func (s *Server) devDir() string {
+	if s.DevDir != "" {
+		return s.DevDir
+	}
+	return "/dev"
+}
+
+// applyGPULive gives a running box the card, or takes it away. A grant
+// binds each node and allows it on the box's service, which systemd adds to
+// nspawn's own list. A revoke covers each node with an empty file nothing
+// may open: a device file bound into a box cannot be unmounted from it
+// (umount answers "No such file or directory", found in testing), and a later
+// grant binds the node over the cover. The allowance stays until the box
+// stops, and opens nothing, because the box cannot make a device node.
+func (s *Server) applyGPULive(ctx context.Context, agent string, add bool) (bool, []string) {
+	nodes := gpuNodes(s.devDir())
+	if len(nodes) == 0 {
+		return false, []string{"this machine has no NVIDIA device files; the box gets no card"}
+	}
+	if !add {
+		for _, n := range nodes {
+			if err := s.cover(ctx, agent, n); err != nil {
+				return false, notLive(agent, err)
+			}
+		}
+		return true, nil
+	}
+	// Every allowance first: if the service refuses one, nothing is bound.
+	if s.Units != nil {
+		for _, n := range nodes {
+			if out, err := s.Units.Run(ctx, "systemctl", "set-property", "--runtime", name.BoxUnit(agent), "DeviceAllow="+n+" rw"); err != nil {
+				log.Printf("allowing the card %s on the running box of %s: %v: %s", n, agent, err, strings.TrimSpace(string(out)))
+				return false, []string{"the box's service refused the card's devices, so none was given; it is given at the next start"}
+			}
+		}
+	}
+	for _, n := range nodes {
+		if err := s.Engine.Bind(ctx, name.Machine(agent), n, n, false); err != nil {
+			log.Printf("giving the card %s to the running box of %s: %v", n, agent, err)
+			return false, notLive(agent, err)
+		}
+	}
+	return true, nil
+}
+
+// ownersSocket says why a path is not the owner's Wayland socket, or
+// returns "".
+func ownersSocket(path string, o box.Owner) string {
+	if path == "" {
+		return "the session that started it has no Wayland display"
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSocket == 0 {
+		return path + " is not a socket"
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != o.UID {
+		return path + " is not the owner's"
+	}
+	return ""
+}
+
+// hideable says why a path cannot be hidden from an agent, or returns "":
+// it must lie inside the agent's folder or a folder granted to it, exist,
+// and not be a link, which a cover would follow out of the folder.
+func hideable(a Agent, all []grants.Grant, path string) string {
+	folders := []string{a.Folder}
+	for _, g := range all {
+		if g.Kind == "bind" {
+			folders = append(folders, g.Folder())
+		}
+	}
+	inside := false
+	for _, f := range folders {
+		if path == f {
+			return fmt.Sprintf("%s is a granted folder itself; revoke it instead of hiding it", path)
+		}
+		inside = inside || strings.HasPrefix(path, strings.TrimSuffix(f, "/")+"/")
+	}
+	if !inside {
+		return fmt.Sprintf("%s is not inside %s's folder or a folder granted to it", path, a.Name)
+	}
+	fi, err := os.Lstat(path)
+	switch {
+	case err != nil:
+		return fmt.Sprintf("%s does not exist on this machine; make it first", path)
+	case fi.Mode()&os.ModeSymlink != 0:
+		return fmt.Sprintf("%s is a link; hide what it leads to instead", path)
+	}
+	return ""
+}
+
+// grantedReadOnly reports whether the innermost granted folder holding a
+// path is granted read-only; the agent's own folder is not.
+func grantedReadOnly(a Agent, all []grants.Grant, path string) bool {
+	best, ro := a.Folder, false
+	for _, g := range all {
+		f := g.Folder()
+		if g.Kind == "bind" && strings.HasPrefix(path, strings.TrimSuffix(f, "/")+"/") && len(f) > len(best) {
+			best, ro = f, strings.HasSuffix(g.Value, ":ro")
+		}
+	}
+	return ro
+}
+
+// cover covers a path in a running box with an empty node of its kind that
+// nothing in the box may open, as nspawn's --inaccessible does at a start,
+// and reports whether it did.
+func (s *Server) cover(ctx context.Context, agent, path string) error {
+	fi, err := os.Lstat(path)
+	if err == nil {
+		var node string
+		if node, err = s.emptyNode(fi.IsDir()); err == nil {
+			err = s.Engine.Bind(ctx, name.Machine(agent), node, path, true)
+		}
+	}
+	if err != nil {
+		log.Printf("covering %s in the running box of %s: %v", path, agent, err)
+	}
+	return err
+}
+
+// notLive says that a change could not be made to a running box, and so
+// waits for its next start. On a machine whose SELinux confines
+// systemd-machined, as Fedora's does, nothing in a home folder can be bound
+// into a running box at all.
+func notLive(agent string, err error) []string {
+	return []string{fmt.Sprintf("the running box could not be changed (%v); this applies from its next start: %s restart %s",
+		err, name.Command(), agent)}
+}
+
+// emptyNode is an empty folder or file that nobody but root may open, for
+// covering a path of that kind.
+func (s *Server) emptyNode(dir bool) (string, error) {
+	parent := filepath.Join(s.RunDir, "inaccessible")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return "", err
+	}
+	p := filepath.Join(parent, "file")
+	if dir {
+		p = filepath.Join(parent, "folder")
+	}
+	if _, err := os.Lstat(p); err != nil {
+		if dir {
+			err = os.Mkdir(p, 0)
+		} else {
+			err = os.WriteFile(p, nil, 0)
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return p, os.Chmod(p, 0)
 }
 
 // sharedFolders warns when a folder is granted to another agent too, or
@@ -715,7 +942,7 @@ func (s *Server) owner(a Agent) (box.Owner, error) {
 // spec builds the box for a start: a fresh root, the granted folders and
 // files, and the granted variables. It returns a warning for each grant it
 // could not give.
-func (s *Server) spec(a Agent) (box.Spec, []string, error) {
+func (s *Server) spec(a Agent, display string) (box.Spec, []string, error) {
 	owner, err := s.owner(a)
 	if err != nil {
 		return box.Spec{}, nil, err
@@ -753,14 +980,55 @@ func (s *Server) spec(a Agent) (box.Spec, []string, error) {
 	}
 	extra, warnings := grantBinds(owner, all)
 	binds = append(binds, extra...)
+	// What the owner hides inside the granted folders, covered at the start.
+	var hidden []string
+	for _, g := range all {
+		if g.Kind != "hide" {
+			continue
+		}
+		if why := hideable(a, all, g.Value); why != "" {
+			warnings = append(warnings, "not hidden: "+why)
+			continue
+		}
+		hidden = append(hidden, g.Value)
+	}
 	var props []string
 	for _, g := range all {
 		if p := limitProperty(g, true); p != "" {
 			props = append(props, p)
 		}
 	}
-	// The box's ~/.ssh and ~/.gitconfig.
-	sshWarnings, err := writeSSHDir(filepath.Join(runDir, "ssh"), owner, all)
+	// The graphics card, the display and perf, each off until granted.
+	var calls, devEnv []string
+	for _, g := range all {
+		switch g.Kind {
+		case "gpu":
+			nodes := gpuNodes(s.devDir())
+			if len(nodes) == 0 {
+				warnings = append(warnings, "gpu is granted, but this machine has no NVIDIA device files; the box gets no card")
+			}
+			for _, n := range nodes {
+				binds = append(binds, box.Bind{Source: n, Target: n})
+				props = append(props, "DeviceAllow="+n+" rw")
+			}
+		case "perf":
+			calls = append(calls, "perf_event_open")
+		case "wayland":
+			if why := ownersSocket(display, owner); why != "" {
+				warnings = append(warnings, "wayland is granted, but "+why+"; start the agent from your desktop session to give it the display")
+				continue
+			}
+			target := filepath.Join(owner.Home, ".wayland-host")
+			binds = append(binds, box.Bind{Source: display, Target: target})
+			devEnv = append(devEnv, "WAYLAND_DISPLAY="+target)
+		}
+	}
+	// The box's ~/.ssh and ~/.gitconfig, and the agent's own signing key.
+	signingPub, err := s.signingKey(a.Name, owner, all)
+	if err != nil {
+		return box.Spec{}, nil, err
+	}
+	sshWarnings, err := writeSSHDir(filepath.Join(runDir, "ssh"), owner, all, signingPub)
 	if err != nil {
 		return box.Spec{}, nil, err
 	}
@@ -789,7 +1057,7 @@ func (s *Server) spec(a Agent) (box.Spec, []string, error) {
 	}
 	spec := box.Spec{
 		Machine: name.Machine(a.Name), Unit: name.BoxUnit(a.Name), Root: root, Owner: owner,
-		Workdir: a.Folder, Binds: binds, Properties: props,
+		Workdir: a.Folder, Binds: binds, Hidden: hidden, SystemCalls: calls, Properties: props, Env: devEnv,
 	}
 	if s.Command != nil {
 		spec.Command = s.Command(a)
@@ -807,7 +1075,7 @@ func (s *Server) spec(a Agent) (box.Spec, []string, error) {
 		return box.Spec{}, nil, err
 	}
 	spec.Binds = append(spec.Binds, ocBinds...)
-	spec.Env = env
+	spec.Env = append(append(env, gitSettings(owner.Home, signGrant(all))...), spec.Env...)
 	spec.Command = []string{s.Supervisor}
 	return spec, append(warnings, more...), nil
 }

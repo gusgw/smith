@@ -119,3 +119,11 @@ func TestAnOlderNspawnGetsTheSameRestrictions(t *testing.T) {
 		}
 	}
 }
+
+// A machine machinectl does not know is not running, whatever it answers.
+func TestAnUnknownMachineIsNotRunning(t *testing.T) {
+	f := &fakeSystemd{running: map[string]bool{}}
+	if running, err := (Nspawn{R: f}).Running(context.Background(), "m.nobody"); running || err != nil {
+		t.Fatalf("running %v, %v", running, err)
+	}
+}

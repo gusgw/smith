@@ -3,10 +3,12 @@
 package creds
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"smith/internal/name"
@@ -61,12 +63,43 @@ type Env struct {
 	// Key says what the owner's ssh agent holds of a key, by fingerprint;
 	// nil when it cannot be asked, as by the root service.
 	Key func(fingerprint string) Key
+	// SigningPublic reads the public line of the agent's own signing key;
+	// nil, or an error, when there is none yet.
+	SigningPublic func() (string, error)
+	// Display is the Wayland socket of the session asking, or "" when
+	// there is none or the asker has no session, as the root service.
+	Display string
+	// Session says whether the asker is in the owner's session, so that
+	// the Wayland socket can be judged.
+	Session bool
 }
+
+// Where the host's devices and its setting for perf are; tests change them.
+var (
+	DevDir           = "/dev"
+	PerfParanoidFile = "/proc/sys/kernel/perf_event_paranoid"
+)
 
 // Local is the owner's own view, for the command line.
 func Local(home string, key func(string) Key) Env {
-	return Env{Home: home, Read: os.ReadFile, Key: key,
+	return Env{Home: home, Read: os.ReadFile, Key: key, Session: true, Display: WaylandSocket(),
 		Exists: func(p string) bool { _, err := os.Stat(p); return err == nil }}
+}
+
+// WaylandSocket is this session's Wayland socket, or "" when it has none.
+func WaylandSocket() string {
+	d := os.Getenv("WAYLAND_DISPLAY")
+	if d != "" && !filepath.IsAbs(d) {
+		rt := os.Getenv("XDG_RUNTIME_DIR")
+		if rt == "" {
+			return ""
+		}
+		d = filepath.Join(rt, d)
+	}
+	if fi, err := os.Stat(d); d == "" || err != nil || fi.Mode()&os.ModeSocket == 0 {
+		return ""
+	}
+	return d
 }
 
 // Config is the owner's folder of the program's settings, which holds
@@ -103,6 +136,50 @@ func Check(kind, value string, e Env) State {
 		s.Detail = "a Matrix room; the key holder joins it when the owner invites the agent"
 	case "allow":
 		s.Detail = "a standing permission, applied within seconds"
+	case "gpu":
+		cards, _ := filepath.Glob(filepath.Join(DevDir, "nvidia[0-9]*"))
+		if _, err := os.Stat(filepath.Join(DevDir, "nvidiactl")); err != nil || len(cards) == 0 {
+			s.State, s.Detail = Missing, "no NVIDIA device files in "+DevDir+" on the host (no driver loaded, or no card)"
+		} else {
+			s.Detail = fmt.Sprintf("the host's NVIDIA card(s), %d, read-write, shared with the host", len(cards))
+		}
+	case "wayland":
+		switch {
+		case !e.Session:
+			s.Detail = "the Wayland socket of the session that starts the agent, from its next start"
+		case e.Display == "":
+			s.State, s.Detail = Missing, "no Wayland socket in this session; start the agent from your desktop session"
+		default:
+			s.Detail = e.Display + ", from the agent's next start; it can read the clipboard"
+		}
+	case "perf":
+		b, err := os.ReadFile(PerfParanoidFile)
+		level, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+		switch {
+		case err != nil:
+			s.Detail = "the system call perf needs, from the agent's next start"
+		case level >= 3:
+			s.State, s.Detail = Missing, fmt.Sprintf("this kernel refuses perf to every user but root (kernel.perf_event_paranoid is %d)", level)
+		default:
+			s.Detail = fmt.Sprintf("the system call perf needs, from the agent's next start; kernel.perf_event_paranoid is %d", level)
+		}
+	case "hide":
+		present(value, value+", covered in the box so that the agent cannot open it")
+	case "sign":
+		how := "git signs when asked (git commit -S)"
+		if value == "always" {
+			how = "git signs every commit"
+		}
+		s.Detail = "its own key, made at its next start; " + how
+		if e.SigningPublic != nil {
+			if line, err := e.SigningPublic(); err == nil {
+				if f := strings.Fields(line); len(f) >= 2 {
+					if blob, err := base64.StdEncoding.DecodeString(f[1]); err == nil {
+						s.Detail = "its own key " + sshfilter.Fingerprint(blob) + ", held by its ssh filter; " + how
+					}
+				}
+			}
+		}
 	case "memory":
 		s.Detail = "its box may use at most " + value + " of memory"
 	case "cpus":

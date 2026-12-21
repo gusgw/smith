@@ -33,6 +33,10 @@ func SSHDir(agent string) string { return filepath.Join(name.RuntimeDir(), "ssh"
 // SSHSocketName is the filter's socket in that folder.
 const SSHSocketName = "agent.sock"
 
+// SigningDir is the folder of an agent's own signing key, in its record
+// and outside its box, the owner's alone.
+func SigningDir(agent string) string { return filepath.Join(AgentDir(agent), "signing-key") }
+
 // AttachDir is the folder where an agent's supervisor serves attached
 // terminals, made by the root service for the owner and bound into the box.
 func AttachDir(agent string) string { return filepath.Join(name.RuntimeDir(), "attach", agent) }

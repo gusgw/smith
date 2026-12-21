@@ -181,6 +181,7 @@ func (s *Server) prepareOpenCode(a Agent, owner box.Owner, runDir string) ([]box
 		"SUPERVISOR_TERMINAL_DIR=" + box.Terminal,
 		"SUPERVISOR_TERMINAL_RUN=" + box.TerminalRun,
 		"SUPERVISOR_SESSION=" + name.Session(a.Name),
+		"SUPERVISOR_AGENT=" + a.Name,
 		"XDG_CONFIG_HOME=" + boxConfig,
 		"OPENCODE_CONFIG_DIR=" + boxConfig + "/opencode",
 		"XDG_DATA_HOME=" + boxData + "/data",

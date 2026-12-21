@@ -83,13 +83,17 @@ func run() int {
 		log.Printf("refusing to start OpenCode: %v", err)
 		return 78
 	}
-	// OpenCode removes the password from the environment its tools inherit.
+	// The owner's shell has what the agent's commands have, and so not the
+	// password, which OpenCode removes from the environment its tools
+	// inherit.
+	shell := shellCommand(restrictBin, dir, os.Getenv("SUPERVISOR_AGENT"), env)
+	run := shellRun(restrictBin, dir, env)
 	env = append(env, "OPENCODE_PASSWORD="+strings.TrimSpace(string(pw)))
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	if sock := os.Getenv("SUPERVISOR_ATTACH_SOCKET"); sock != "" {
 		if err := serveAttach(sock, bin, port, os.Getenv("SUPERVISOR_SESSION"),
-			os.Getenv("SUPERVISOR_TERMINAL_DIR"), os.Getenv("SUPERVISOR_TERMINAL_RUN"), env); err != nil {
+			os.Getenv("SUPERVISOR_TERMINAL_DIR"), os.Getenv("SUPERVISOR_TERMINAL_RUN"), env, shell, run); err != nil {
 			log.Printf("attached terminals are not available: %v", err)
 		}
 	}
@@ -136,12 +140,13 @@ func run() int {
 }
 
 // serveAttach serves attached terminals on sock, each running OpenCode's
-// interface connected to the agent's server and session. The interface is
-// not restricted and holds OpenCode's password, so it never runs in the
-// agent's folder, from which it would load whatever the agent had put there
-// as a plugin: it keeps its settings in terminal and runs in runsIn, both
-// its own.
-func serveAttach(sock, bin, port, session, terminal, runsIn string, env []string) error {
+// interface connected to the agent's server and session, or, when the
+// client asks for it, the owner's shell. The interface is not restricted
+// and holds OpenCode's password, so it never runs in the agent's folder,
+// from which it would load whatever the agent had put there as a plugin:
+// it keeps its settings in terminal and runs in runsIn, both its own.
+func serveAttach(sock, bin, port, session, terminal, runsIn string, env []string,
+	shell func(term string) *exec.Cmd, run func(args []string) *exec.Cmd) error {
 	if terminal == "" || runsIn == "" {
 		return errors.New("SUPERVISOR_TERMINAL_DIR and SUPERVISOR_TERMINAL_RUN are not both set")
 	}
@@ -162,12 +167,44 @@ func serveAttach(sock, bin, port, session, terminal, runsIn string, env []string
 			cmd.Env = opencode.TerminalEnv(env, terminal, runsIn, term)
 			return cmd
 		},
+		Programs:     map[string]func(term string) *exec.Cmd{"shell": shell},
+		Runs:         map[string]func(args []string) *exec.Cmd{"shell": run},
 		Log:          log.Printf,
 		RefuseInside: true,
 	}
 	go s.Serve(l)
 	log.Printf("serving attached terminals on %s", sock)
 	return nil
+}
+
+// shellCommand returns the owner's shell in the box, for a terminal of the
+// given type: bash run as OpenCode runs the agent's commands, under
+// OpenCode's restriction and then, as bash, the commands' own, in the
+// agent's folder. It loads the granted variables, which a command gets
+// through BASH_ENV, and its prompt names the agent's box.
+func shellCommand(restrictBin, dir, agent string, env []string) func(term string) *exec.Cmd {
+	if agent == "" {
+		agent = "the agent"
+	}
+	return func(term string) *exec.Cmd {
+		cmd := exec.Command(restrictBin, "opencode", "--", "bash", "--rcfile", box.EnvFile, "-i")
+		cmd.Dir = dir
+		cmd.Env = append(append([]string{}, env...), "TERM="+term, `PS1=[`+agent+`'s box] \w \$ `)
+		return cmd
+	}
+}
+
+// shellRun returns one command of the owner's, run in the box as the agent's
+// commands are run: by bash, under OpenCode's restriction and then the
+// commands' own, in the agent's folder, with the granted variables, which a
+// shell that is not interactive loads through BASH_ENV.
+func shellRun(restrictBin, dir string, env []string) func(args []string) *exec.Cmd {
+	return func(args []string) *exec.Cmd {
+		cmd := exec.Command(restrictBin, append([]string{"opencode", "--", "bash", "-c", `exec "$@"`, "bash"}, args...)...)
+		cmd.Dir = dir
+		cmd.Env = append([]string{}, env...)
+		return cmd
+	}
 }
 
 // prove runs a command as OpenCode runs the agent's, with bash under

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"smith/internal/creds"
+	"smith/internal/signing"
 )
 
 // ViewFile is the box's view of its grants: what the agent may use and
@@ -41,8 +42,9 @@ func (s *Server) writeView(agent string) {
 		return
 	}
 	e := creds.Env{Home: o.Home,
-		Read:   func(p string) ([]byte, error) { return readAsOwner(o, p) },
-		Exists: func(p string) bool { _, err := os.Stat(p); return err == nil }}
+		Read:          func(p string) ([]byte, error) { return readAsOwner(o, p) },
+		Exists:        func(p string) bool { _, err := os.Stat(p); return err == nil },
+		SigningPublic: func() (string, error) { return signing.PublicLine(s.signingDir(agent)) }}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Written by the root service at %s.\n", time.Now().Format(time.RFC3339))
 	fmt.Fprintf(&b, "%s: what it may use, as the host recorded it\n", agent)

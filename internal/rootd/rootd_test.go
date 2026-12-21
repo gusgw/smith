@@ -3,6 +3,7 @@ package rootd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"smith/internal/name"
 	"smith/internal/opencode"
 	"smith/internal/restrict"
+	"smith/internal/signing"
 	"smith/internal/units"
 )
 
@@ -33,6 +35,9 @@ type fakeEngine struct {
 	// moment later.
 	dies      bool
 	diesAfter time.Duration
+	// refuseBinds refuses to bind into a running box, as systemd-machined
+	// does under Fedora's SELinux.
+	refuseBinds bool
 }
 
 func (f *fakeEngine) Start(_ context.Context, s box.Spec) error {
@@ -67,6 +72,9 @@ func (f *fakeEngine) Running(_ context.Context, m string) (bool, error) {
 	return ok, nil
 }
 func (f *fakeEngine) Bind(_ context.Context, m, src, dst string, ro bool) error {
+	if f.refuseBinds {
+		return errors.New("Failed to bind mount: Access denied")
+	}
 	f.binds = append(f.binds, "+"+src)
 	return nil
 }
@@ -266,6 +274,369 @@ func TestARefusalIsReadThoughTheServiceHungUp(t *testing.T) {
 	}
 }
 
+// The sign grant gives the agent a key of its own, made at its first start
+// with the grant and kept, for its owner alone, outside the box; the box's
+// ~/.ssh holds its public half, and git is told to sign with it, every
+// commit with sign=always. Without the grant git is told not to sign.
+func TestTheSignGrantGivesTheAgentItsOwnKey(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	r := newRig(t)
+	r.s.Config = &config.Config{Owner: "@o:example.org", Model: config.Model{Endpoint: "https://m.example/v1", Name: "m"},
+		OpenCode: config.OpenCode{Version: "2.2.6", Binary: "/usr/bin/true"}}
+	r.s.Supervisor = "/usr/bin/sleep"
+	r.s.Command = nil
+	r.do(t, Request{Op: "new", Agent: "alice", Folder: r.folder})
+	start := func() box.Spec {
+		t.Helper()
+		r.do(t, Request{Op: "stop", Agent: "alice"})
+		// Written read-only for the bridge, it can be written again only
+		// by root, as the root service is outside tests.
+		os.Remove(r.s.BridgePassword("alice"))
+		if resp := r.do(t, Request{Op: "start", Agent: "alice"}); !resp.OK {
+			t.Fatal(resp.Error)
+		}
+		return r.e.running[name.Machine("alice")]
+	}
+	git := func(spec box.Spec) map[string]string {
+		keys, values := map[string]string{}, map[string]string{}
+		for _, e := range spec.Env {
+			k, v, _ := strings.Cut(e, "=")
+			if n, ok := strings.CutPrefix(k, "GIT_CONFIG_KEY_"); ok {
+				keys[n] = v
+			}
+			if n, ok := strings.CutPrefix(k, "GIT_CONFIG_VALUE_"); ok {
+				values[n] = v
+			}
+		}
+		out := map[string]string{}
+		for n, k := range keys {
+			out[k] = values[n]
+		}
+		return out
+	}
+	keyDir := filepath.Join(r.s.StateDir, "agents", "alice", "signing-key")
+	boxPub := filepath.Join(r.s.RunDir, "boxes", "alice", "ssh", name.Command()+"-signing.pub")
+
+	// Without the grant: no key, and git does not sign.
+	if g := git(start()); g["commit.gpgsign"] != "false" || g["tag.gpgsign"] != "false" || g["gpg.format"] != "" {
+		t.Fatalf("without the grant: %v", g)
+	}
+	if _, err := os.Stat(keyDir); err == nil {
+		t.Fatal("a key was made without the grant")
+	}
+	if resp := r.do(t, Request{Op: "grant", Agent: "alice", Kind: "sign", Value: "sometimes"}); resp.OK {
+		t.Fatal("a sign grant of another value was accepted")
+	}
+	r.do(t, Request{Op: "grant", Agent: "alice", Kind: "sign", Value: "yes"})
+	if b, _ := os.ReadFile(filepath.Join(r.s.StateDir, "agents", "alice", "signing")); string(b) != "yes\n" {
+		t.Fatalf("the ssh filter's list says %q", b)
+	}
+	g := git(start())
+	line, err := signing.PublicLine(keyDir)
+	if err != nil || !strings.HasPrefix(line, "ssh-ed25519 ") || !strings.Contains(line, "agent alice on ") {
+		t.Fatalf("the key: %q %v", line, err)
+	}
+	for p, want := range map[string]os.FileMode{keyDir: 0o700, filepath.Join(keyDir, signing.KeyFile): 0o600,
+		filepath.Join(keyDir, signing.PublicFile): 0o644} {
+		if fi, err := os.Stat(p); err != nil || fi.Mode().Perm() != want {
+			t.Fatalf("%s: %v %v", p, fi, err)
+		}
+	}
+	if b, _ := os.ReadFile(boxPub); string(b) != line {
+		t.Fatalf("the box's copy of the public key: %q", b)
+	}
+	owner, _ := user.Current()
+	if g["gpg.format"] != "ssh" || g["user.signingkey"] != filepath.Join(owner.HomeDir, ".ssh", name.Command()+"-signing.pub") ||
+		g["commit.gpgsign"] != "false" {
+		t.Fatalf("with sign=yes: %v", g)
+	}
+
+	// sign=always replaces yes, and keeps the key.
+	r.do(t, Request{Op: "grant", Agent: "alice", Kind: "sign", Value: "always"})
+	if g := git(start()); g["commit.gpgsign"] != "true" || g["tag.gpgsign"] != "true" {
+		t.Fatalf("with sign=always: %v", g)
+	}
+	if again, _ := signing.PublicLine(keyDir); again != line {
+		t.Fatal("the key changed")
+	}
+	if resp := r.do(t, Request{Op: "grants", Agent: "alice"}); slices.Contains(resp.Grants, "sign=yes") || !slices.Contains(resp.Grants, "sign=always") {
+		t.Fatalf("grants %v", resp.Grants)
+	}
+
+	// Revoked: git does not sign, and the box has no public key, but the key
+	// is kept for a later grant.
+	r.do(t, Request{Op: "revoke", Agent: "alice", Kind: "sign", Value: "always"})
+	if g := git(start()); g["commit.gpgsign"] != "false" || g["gpg.format"] != "" {
+		t.Fatalf("after the revoke: %v", g)
+	}
+	if _, err := os.Stat(boxPub); err == nil {
+		t.Fatal("the box still has the public key")
+	}
+	if again, _ := signing.PublicLine(keyDir); again != line {
+		t.Fatal("the key was not kept")
+	}
+}
+
+// A hide grant covers a file or folder inside a granted folder: refused
+// outside the granted folders, for the folder itself, for a link and for
+// what does not exist; covered at the start, and at once in a running box,
+// with an empty node nobody but root may open; uncovered at once, by the
+// path bound back over the cover.
+func TestHideCoversAPathInsideAGrantedFolder(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	r := newRig(t)
+	r.do(t, Request{Op: "new", Agent: "alice", Folder: r.folder})
+	notes := filepath.Join(r.folder, "notes.txt")
+	os.WriteFile(notes, []byte("not for the agent"), 0o600)
+	os.Mkdir(filepath.Join(r.folder, "keys"), 0o700)
+	os.Symlink(notes, filepath.Join(r.folder, "link"))
+	elsewhere := t.TempDir()
+	for value, want := range map[string]string{
+		elsewhere:                          "is not inside alice's folder",
+		r.folder:                           "is a granted folder itself",
+		filepath.Join(r.folder, "missing"): "does not exist on this machine",
+		filepath.Join(r.folder, "link"):    "is a link",
+	} {
+		if resp := r.do(t, Request{Op: "grant", Agent: "alice", Kind: "hide", Value: value}); resp.OK || !strings.Contains(resp.Error, want) {
+			t.Errorf("hide %s: %+v", value, resp)
+		}
+	}
+	// Inside a granted folder is allowed as well as inside the agent's own.
+	r.do(t, Request{Op: "grant", Agent: "alice", Kind: "bind", Value: elsewhere})
+	inGranted := filepath.Join(elsewhere, "secret")
+	os.WriteFile(inGranted, nil, 0o600)
+	for _, p := range []string{notes, inGranted} {
+		if resp := r.do(t, Request{Op: "grant", Agent: "alice", Kind: "hide", Value: p}); !resp.OK || resp.Live {
+			t.Fatalf("hide %s on a stopped agent: %+v", p, resp)
+		}
+	}
+	if resp := r.do(t, Request{Op: "start", Agent: "alice"}); !resp.OK {
+		t.Fatal(resp.Error)
+	}
+	if spec := r.e.running[name.Machine("alice")]; !slices.Equal(spec.Hidden, []string{notes, inGranted}) {
+		t.Fatalf("covered at the start: %v", spec.Hidden)
+	}
+	// Running: a folder is covered at once with an empty folder, and
+	// uncovered at once.
+	keys := filepath.Join(r.folder, "keys")
+	r.e.binds = nil
+	if resp := r.do(t, Request{Op: "grant", Agent: "alice", Kind: "hide", Value: keys}); !resp.OK || !resp.Live {
+		t.Fatalf("hide on a running agent: %+v", resp)
+	}
+	node := filepath.Join(r.s.RunDir, "inaccessible", "folder")
+	if fi, err := os.Stat(node); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0 || !slices.Equal(r.e.binds, []string{"+" + node}) {
+		t.Fatalf("the cover: %v %v %v", fi, err, r.e.binds)
+	}
+	// Uncovered by binding the path itself back over the cover.
+	if resp := r.do(t, Request{Op: "revoke", Agent: "alice", Kind: "hide", Value: keys}); !resp.OK || !resp.Live ||
+		!slices.Equal(r.e.binds, []string{"+" + node, "+" + keys}) {
+		t.Fatalf("the revoke: %+v %v", resp, r.e.binds)
+	}
+	// Where nothing can be bound into the running box, as under Fedora's
+	// SELinux, the grant and the revoke wait for the next start, and say
+	// why and what to do.
+	r.e.refuseBinds = true
+	for _, op := range []string{"grant", "revoke"} {
+		resp := r.do(t, Request{Op: op, Agent: "alice", Kind: "hide", Value: keys})
+		if !resp.OK || resp.Live || len(resp.Warnings) != 1 || !strings.Contains(resp.Warnings[0], "the running box could not be changed (") ||
+			!strings.Contains(resp.Warnings[0], "Access denied") || !strings.Contains(resp.Warnings[0], "restart alice") {
+			t.Fatalf("%s refused by the machine: %+v", op, resp)
+		}
+	}
+}
+
+// The card, the display and perf are off until granted. gpu gives the
+// NVIDIA device files, bound and allowed on the box's service, at the start
+// and at once in a running box; perf adds its system call; wayland gives the
+// starting session's Wayland socket, when it is the owner's, at the start.
+func TestTheCardTheDisplayAndPerfByGrant(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	r := newRig(t)
+	u := &fakeUnits{whoami: `{"logged_in":true,"owner":"@o:example.org"}`}
+	r.s.Units = u
+	r.s.DevDir = t.TempDir()
+	for _, n := range []string{"nvidiactl", "nvidia0", "nvidia-uvm", "nvidia-modeset"} {
+		os.WriteFile(filepath.Join(r.s.DevDir, n), nil, 0o666)
+	}
+	cards := []string{filepath.Join(r.s.DevDir, "nvidiactl"), filepath.Join(r.s.DevDir, "nvidia0"), filepath.Join(r.s.DevDir, "nvidia-uvm")}
+	r.do(t, Request{Op: "new", Agent: "alice", Folder: r.folder})
+	start := func(display string) box.Spec {
+		t.Helper()
+		r.do(t, Request{Op: "stop", Agent: "alice"})
+		if resp := r.do(t, Request{Op: "start", Agent: "alice", Display: display}); !resp.OK {
+			t.Fatal(resp.Error)
+		}
+		return r.e.running[name.Machine("alice")]
+	}
+	bound := func(spec box.Spec, p string) bool {
+		return slices.ContainsFunc(spec.Binds, func(b box.Bind) bool { return b.Source == p })
+	}
+	// Without the grants: no card, no extra call, no display.
+	spec := start("")
+	if bound(spec, cards[0]) || len(spec.SystemCalls) > 0 || slices.ContainsFunc(spec.Properties, func(p string) bool { return strings.HasPrefix(p, "DeviceAllow=") }) {
+		t.Fatalf("without the grants: %+v", spec)
+	}
+	for _, k := range []string{"gpu", "perf", "wayland"} {
+		r.do(t, Request{Op: "grant", Agent: "alice", Kind: k, Value: "true"})
+	}
+	sock := filepath.Join(t.TempDir(), "wayland-0")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	spec = start(sock)
+	for _, c := range cards {
+		if !bound(spec, c) || !slices.Contains(spec.Properties, "DeviceAllow="+c+" rw") {
+			t.Fatalf("the card %s: %+v", c, spec)
+		}
+	}
+	if bound(spec, filepath.Join(r.s.DevDir, "nvidia-modeset")) {
+		t.Fatal("a display's device was given")
+	}
+	if !slices.Equal(spec.SystemCalls, []string{"perf_event_open"}) {
+		t.Fatalf("perf: %v", spec.SystemCalls)
+	}
+	owner, _ := user.Current()
+	host := filepath.Join(owner.HomeDir, ".wayland-host")
+	if !slices.Contains(spec.Binds, box.Bind{Source: sock, Target: host}) || !slices.Contains(spec.Env, "WAYLAND_DISPLAY="+host) {
+		t.Fatalf("the display: %+v", spec)
+	}
+	// A start from a session with no display, or from one that is not a
+	// socket, gives none, and says why.
+	r.do(t, Request{Op: "stop", Agent: "alice"})
+	resp := r.do(t, Request{Op: "start", Agent: "alice", Display: filepath.Join(r.folder, "not-a-socket")})
+	if !resp.OK || !slices.ContainsFunc(resp.Warnings, func(w string) bool { return strings.Contains(w, "is not a socket") }) {
+		t.Fatalf("a display that is not a socket: %+v", resp)
+	}
+	// In a running box the card comes and goes at once.
+	r.do(t, Request{Op: "revoke", Agent: "alice", Kind: "gpu", Value: "true"})
+	r.e.binds, u.calls = nil, nil
+	if resp := r.do(t, Request{Op: "grant", Agent: "alice", Kind: "gpu", Value: "true"}); !resp.OK || !resp.Live {
+		t.Fatalf("gpu on a running agent: %+v", resp)
+	}
+	want := []string{"+" + cards[0], "+" + cards[1], "+" + cards[2]}
+	if !slices.Equal(r.e.binds, want) || !slices.Contains(u.calls, "systemctl set-property --runtime "+name.BoxUnit("alice")+" DeviceAllow="+cards[1]+" rw") {
+		t.Fatalf("live: %v %v", r.e.binds, u.calls)
+	}
+	// A revoke covers each node with an empty file nothing may open.
+	r.e.binds = nil
+	cover := "+" + filepath.Join(r.s.RunDir, "inaccessible", "file")
+	if resp := r.do(t, Request{Op: "revoke", Agent: "alice", Kind: "gpu", Value: "true"}); !resp.Live ||
+		!slices.Equal(r.e.binds, []string{cover, cover, cover}) {
+		t.Fatalf("live revoke: %+v %v", resp, r.e.binds)
+	}
+	// perf and the display wait for the next start.
+	if resp := r.do(t, Request{Op: "revoke", Agent: "alice", Kind: "perf", Value: "true"}); !resp.OK || resp.Live {
+		t.Fatalf("perf on a running agent: %+v", resp)
+	}
+}
+
+// A new agent needs a name of the program's form and an existing folder,
+// and a running agent cannot be removed.
+func TestNewChecksAndRemoveRefusesARunningAgent(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	r := newRig(t)
+	for _, c := range []struct{ agent, folder, want string }{
+		{"a b", r.folder, "is not an agent name"},
+		{"../x", r.folder, "is not an agent name"},
+		{"alice", filepath.Join(r.folder, "missing"), "is not an absolute path to a folder"},
+		{"alice", "relative", "is not an absolute path to a folder"},
+	} {
+		if resp := r.do(t, Request{Op: "new", Agent: c.agent, Folder: c.folder}); resp.OK || !strings.Contains(resp.Error, c.want) {
+			t.Errorf("new %q %q: %+v", c.agent, c.folder, resp)
+		}
+	}
+	r.do(t, Request{Op: "new", Agent: "alice", Folder: r.folder})
+	r.do(t, Request{Op: "start", Agent: "alice"})
+	if resp := r.do(t, Request{Op: "remove", Agent: "alice"}); resp.OK || !strings.Contains(resp.Error, "alice is running; stop it first") {
+		t.Fatalf("removing a running agent: %+v", resp)
+	}
+}
+
+// A granted ssh key with no public key file on the host is warned of at
+// the start, which goes on.
+func TestAMissingSSHKeyIsWarnedOf(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	r := newRig(t)
+	r.do(t, Request{Op: "new", Agent: "alice", Folder: r.folder})
+	r.do(t, Request{Op: "grant", Agent: "alice", Kind: "ssh-key", Value: "nowhere"})
+	resp := r.do(t, Request{Op: "start", Agent: "alice"})
+	if !resp.OK || !slices.ContainsFunc(resp.Warnings, func(w string) bool { return strings.Contains(w, "the ssh key nowhere has no public key file") }) {
+		t.Fatalf("%+v", resp)
+	}
+}
+
+// The card's harder cases, as the box launcher's: a control file without
+// a card is no card; a machine with no card starts the box and says so, and
+// changes nothing in a running box; a refused allowance binds nothing; a
+// revoke never touches the service's device list; perf revoked is gone at
+// the next start; and sign and the display wait for the next start.
+func TestTheCardsHarderCases(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	r := newRig(t)
+	u := &fakeUnits{whoami: `{"logged_in":true,"owner":"@o:example.org"}`}
+	r.s.Units = u
+	r.s.DevDir = t.TempDir()
+	os.WriteFile(filepath.Join(r.s.DevDir, "nvidiactl"), nil, 0o666)
+	r.do(t, Request{Op: "new", Agent: "alice", Folder: r.folder})
+	r.do(t, Request{Op: "grant", Agent: "alice", Kind: "gpu", Value: "true"})
+	r.do(t, Request{Op: "grant", Agent: "alice", Kind: "perf", Value: "true"})
+	resp := r.do(t, Request{Op: "start", Agent: "alice"})
+	spec := r.e.running[name.Machine("alice")]
+	if !resp.OK || slices.ContainsFunc(spec.Binds, func(b box.Bind) bool { return strings.HasPrefix(b.Source, r.s.DevDir) }) ||
+		!slices.ContainsFunc(resp.Warnings, func(w string) bool { return strings.Contains(w, "no NVIDIA device files") }) {
+		t.Fatalf("a control file with no card: %+v %+v", resp, spec.Binds)
+	}
+	// No card: a grant to the running box changes nothing, and says so.
+	r.do(t, Request{Op: "revoke", Agent: "alice", Kind: "gpu", Value: "true"})
+	r.e.binds, u.calls = nil, nil
+	resp = r.do(t, Request{Op: "grant", Agent: "alice", Kind: "gpu", Value: "true"})
+	if !resp.OK || resp.Live || len(r.e.binds) > 0 || !slices.ContainsFunc(resp.Warnings, func(w string) bool { return strings.Contains(w, "no NVIDIA device files") }) {
+		t.Fatalf("no card, running: %+v %v", resp, r.e.binds)
+	}
+	// A card whose allowance the service refuses is not bound at all.
+	os.WriteFile(filepath.Join(r.s.DevDir, "nvidia0"), nil, 0o666)
+	r.do(t, Request{Op: "revoke", Agent: "alice", Kind: "gpu", Value: "true"})
+	u.failSetProperty = true
+	r.e.binds = nil
+	resp = r.do(t, Request{Op: "grant", Agent: "alice", Kind: "gpu", Value: "true"})
+	if resp.Live || len(r.e.binds) > 0 || !slices.ContainsFunc(resp.Warnings, func(w string) bool { return strings.Contains(w, "refused the card's devices") }) {
+		t.Fatalf("a refused allowance: %+v %v", resp, r.e.binds)
+	}
+	// A revoke never touches the service's own device list.
+	u.failSetProperty, u.calls = false, nil
+	r.do(t, Request{Op: "revoke", Agent: "alice", Kind: "gpu", Value: "true"})
+	if slices.ContainsFunc(u.calls, func(c string) bool { return strings.Contains(c, "DeviceAllow") }) {
+		t.Fatalf("the revoke touched the device list: %v", u.calls)
+	}
+	// sign and the display wait for the next start.
+	for _, g := range [][2]string{{"sign", "yes"}, {"wayland", "true"}, {"perf", "true"}} {
+		if resp := r.do(t, Request{Op: "grant", Agent: "alice", Kind: g[0], Value: g[1]}); !resp.OK || resp.Live {
+			t.Errorf("%s on a running agent: %+v", g[0], resp)
+		}
+	}
+	// perf revoked is gone at the next start.
+	r.do(t, Request{Op: "revoke", Agent: "alice", Kind: "perf", Value: "true"})
+	r.do(t, Request{Op: "stop", Agent: "alice"})
+	r.do(t, Request{Op: "start", Agent: "alice"})
+	if spec := r.e.running[name.Machine("alice")]; len(spec.SystemCalls) > 0 {
+		t.Fatalf("perf after the revoke: %v", spec.SystemCalls)
+	}
+}
+
 // Each start prepares OpenCode: a fresh password for the box and the
 // bridge, the agent's own model token and model, read-only settings that pass
 // the remote-access check, the standing context, and lasting state.
@@ -391,6 +762,8 @@ func TestKeyholderCommandsAreChecked(t *testing.T) {
 type fakeUnits struct {
 	mu     sync.Mutex
 	whoami string
+	// failSetProperty refuses every change to a running service.
+	failSetProperty bool
 	// journal is what a box's log holds.
 	journal string
 	calls   []string
@@ -405,6 +778,9 @@ func (f *fakeUnits) Run(_ context.Context, argv ...string) ([]byte, error) {
 	}
 	if argv[0] == "journalctl" {
 		return []byte(f.journal), nil
+	}
+	if f.failSetProperty && len(argv) > 1 && argv[1] == "set-property" {
+		return []byte("Access denied"), errors.New("exit status 1")
 	}
 	return nil, nil
 }
@@ -591,7 +967,7 @@ func TestTheServicesCanReachTheirFolders(t *testing.T) {
 		t.Errorf("settings:\n%s\n%s", kh, br)
 	}
 	a, _ := r.s.readAgent("alice")
-	spec, _, err := r.s.spec(*a)
+	spec, _, err := r.s.spec(*a, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -851,7 +1227,7 @@ func TestLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec, _, err := r.s.spec(*a)
+	spec, _, err := r.s.spec(*a, "")
 	if err != nil {
 		t.Fatal(err)
 	}

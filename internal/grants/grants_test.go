@@ -40,6 +40,16 @@ func TestParseChecksAndNormalises(t *testing.T) {
 		{"cpus", "1.234", "", "above 0"},
 		{"gh", "true", "gh=true", ""},
 		{"glab", "yes", "", "takes the value true"},
+		{"sign", "yes", "sign=yes", ""},
+		{"sign", "always", "sign=always", ""},
+		{"sign", "work", "", "sign takes yes"},
+		{"hide", "/home/o/work/notes/", "hide=/home/o/work/notes", ""},
+		{"hide", "notes", "", "absolute path"},
+		{"bind", "/srv/a:b", "", "bind takes PATH or PATH:ro"},
+		{"hide", "/", "", "cannot be hidden"},
+		{"gpu", "true", "gpu=true", ""},
+		{"wayland", "true", "wayland=true", ""},
+		{"perf", "yes", "", "takes the value true"},
 	} {
 		g, err := Parse(c.kind, c.value)
 		switch {

@@ -11,14 +11,20 @@ type Bind struct {
 
 // Spec describes one start of a box.
 type Spec struct {
-	Machine string   // the container's name, from name.Machine
-	Unit    string   // the temporary service, from name.BoxUnit
-	Root    string   // the fresh root folder
-	Owner   Owner    // the account the agent runs as
-	Workdir string   // the working folder inside the box
-	Binds   []Bind   // granted folders, and host folders BuildRoot asked for
-	Env     []string // extra environment, NAME=value
-	Command []string // what runs in the box
+	Machine string // the container's name, from name.Machine
+	Unit    string // the temporary service, from name.BoxUnit
+	Root    string // the fresh root folder
+	Owner   Owner  // the account the agent runs as
+	Workdir string // the working folder inside the box
+	Binds   []Bind // granted folders, and host folders BuildRoot asked for
+	// Hidden are paths inside the binds, each covered with an empty node
+	// that nothing in the box may open. Each must exist.
+	Hidden []string
+	// SystemCalls are allowed besides nspawn's own list, such as the one
+	// perf needs.
+	SystemCalls []string
+	Env         []string // extra environment, NAME=value
+	Command     []string // what runs in the box
 	// Properties are more settings for the box's service, such as the
 	// owner's limits on memory and processors.
 	Properties []string
@@ -60,6 +66,9 @@ func (s Spec) NspawnArgs() []string {
 		"--system-call-filter=" + SystemCallFilter,
 		"--system-call-filter=" + LandlockCalls,
 	}
+	for _, c := range s.SystemCalls {
+		args = append(args, "--system-call-filter="+c)
+	}
 	if !s.NoAddressFamiliesOption {
 		args = append(args, "--restrict-address-families="+AddressFamilies)
 	}
@@ -96,6 +105,10 @@ func (s Spec) NspawnArgs() []string {
 			target = b.Source
 		}
 		args = append(args, flag+b.Source+":"+target)
+	}
+	// After the binds, which they lie inside.
+	for _, h := range s.Hidden {
+		args = append(args, "--inaccessible="+h)
 	}
 	args = append(args, "--")
 	return append(args, s.Command...)

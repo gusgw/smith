@@ -11,13 +11,16 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
 	"smith/internal/box"
 	"smith/internal/grants"
 	"smith/internal/name"
+	"smith/internal/signing"
 	"smith/internal/sshfilter"
+	"smith/internal/units"
 )
 
 // Grants that give the box values:
@@ -36,7 +39,7 @@ import (
 // once.
 
 // envFile is the file of granted variables inside the box.
-var envFile = boxSecrets + "/env"
+var envFile = box.EnvFile
 
 // maxSecret limits what is read for one grant.
 const maxSecret = 1 << 20
@@ -415,7 +418,7 @@ func makeOwnerDir(parent, agent string, o box.Owner) error {
 // No private key enters the box; ssh finds a public half and asks the
 // agent's ssh filter to sign. Everything is read with the owner's
 // permissions. It returns a warning for each granted key not found.
-func writeSSHDir(dir string, o box.Owner, all []grants.Grant) ([]string, error) {
+func writeSSHDir(dir string, o box.Owner, all []grants.Grant, signingPub string) ([]string, error) {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, err
 	}
@@ -466,7 +469,74 @@ func writeSSHDir(dir string, o box.Owner, all []grants.Grant) ([]string, error) 
 			return nil, err
 		}
 	}
+	// The agent's own signing key's public half, which git is told to sign
+	// with; its ssh filter holds the private half.
+	if signingPub != "" {
+		if err := replaceFor(filepath.Join(dir, signingPubName), []byte(signingPub), o.GID); err != nil {
+			return nil, err
+		}
+	}
 	return warnings, nil
+}
+
+// signingPubName is the agent's own signing key's public half in the box's
+// ~/.ssh.
+var signingPubName = name.Command() + "-signing.pub"
+
+// signingDir is the folder of an agent's own signing key, in its record.
+func (s *Server) signingDir(agent string) string {
+	return filepath.Join(s.agentDir(agent), filepath.Base(units.SigningDir(agent)))
+}
+
+// signGrant is the agent's sign grant's value, yes or always, or "".
+func signGrant(all []grants.Grant) string {
+	for _, g := range all {
+		if g.Kind == "sign" {
+			return g.Value
+		}
+	}
+	return ""
+}
+
+// signingKey returns the public line of the agent's own signing key while
+// the sign grant stands, making the key first if the agent has none, for
+// the owner alone. Without the grant it returns "".
+func (s *Server) signingKey(agent string, o box.Owner, all []grants.Grant) (string, error) {
+	if signGrant(all) == "" {
+		return "", nil
+	}
+	dir := s.signingDir(agent)
+	host, _ := os.Hostname()
+	line, err := signing.Make(dir, fmt.Sprintf("%s agent %s on %s", name.Command(), agent, host))
+	if err != nil {
+		return "", fmt.Errorf("making %s's signing key: %w", agent, err)
+	}
+	for p, mode := range map[string]os.FileMode{dir: 0o700, filepath.Join(dir, signing.KeyFile): 0o600,
+		filepath.Join(dir, signing.PublicFile): 0o644} {
+		if err := ownedBy(p, o.UID, o.GID, mode); err != nil {
+			return "", err
+		}
+	}
+	return line, nil
+}
+
+// gitSettings tell git in the box how to sign: with the agent's own key
+// under the sign grant, and every commit and tag with sign=always;
+// otherwise not at all, so that an owner's own commit.gpgsign cannot make
+// the agent's commits fail. git takes them from its environment above
+// every file.
+func gitSettings(home, sign string) []string {
+	always := strconv.FormatBool(sign == "always")
+	settings := [][2]string{{"commit.gpgsign", always}, {"tag.gpgsign", always}}
+	if sign != "" {
+		settings = append(settings, [2]string{"gpg.format", "ssh"},
+			[2]string{"user.signingkey", filepath.Join(home, ".ssh", signingPubName)})
+	}
+	env := []string{"GIT_CONFIG_COUNT=" + strconv.Itoa(len(settings))}
+	for i, kv := range settings {
+		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, kv[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, kv[1]))
+	}
+	return env
 }
 
 var identityFile = regexp.MustCompile(`(?i)^\s*identityfile[\s=]+"?([^"\s]+)`)
@@ -502,7 +572,13 @@ func (s *Server) applySSHLive(agent string) (bool, []string) {
 	if err != nil {
 		return false, nil
 	}
-	warnings, err := writeSSHDir(filepath.Join(s.RunDir, "boxes", agent, "ssh"), o, all)
+	// The signing key is made only at a start; here it is kept if it is
+	// there.
+	pub := ""
+	if signGrant(all) != "" {
+		pub, _ = signing.PublicLine(s.signingDir(agent))
+	}
+	warnings, err := writeSSHDir(filepath.Join(s.RunDir, "boxes", agent, "ssh"), o, all, pub)
 	if err != nil {
 		log.Printf("rewriting the ssh folder of %s: %v", agent, err)
 		return false, nil

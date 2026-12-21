@@ -2,13 +2,16 @@
 // command does, but without a terminal: it sends keys at set times and
 // prints what OpenCode's interface drew, for tests.
 //
-//	attachkeys SOCKET SECONDS [AFTER:KEYS ...]
+//	attachkeys [-program NAME] SOCKET SECONDS [AFTER:KEYS ...]
 //
-// Each AFTER:KEYS sends KEYS that many seconds after attaching; in KEYS, ^X
-// is the control key with X. It detaches after SECONDS.
+// With -program it asks for that program, such as the shell, as `shell`
+// does. Each AFTER:KEYS sends KEYS that many seconds after attaching; in
+// KEYS, ^X is the control key with X and ^M is Enter. It detaches after
+// SECONDS.
 package main
 
 import (
+	"flag"
 	"fmt"
 	"net"
 	"os"
@@ -22,11 +25,14 @@ import (
 const rows, cols = 50, 200
 
 func main() {
-	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: attachkeys SOCKET SECONDS [AFTER:KEYS ...]")
+	program := flag.String("program", "", "the program to ask for, in place of the box's usual one")
+	flag.Parse()
+	args := flag.Args()
+	if len(args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: attachkeys [-program NAME] SOCKET SECONDS [AFTER:KEYS ...]")
 		os.Exit(2)
 	}
-	total, err := strconv.ParseFloat(os.Args[2], 64)
+	total, err := strconv.ParseFloat(args[1], 64)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "attachkeys: SECONDS is not a number")
 		os.Exit(2)
@@ -36,7 +42,7 @@ func main() {
 		keys  []byte
 	}
 	var steps []step
-	for _, a := range os.Args[3:] {
+	for _, a := range args[2:] {
 		at, keys, ok := strings.Cut(a, ":")
 		after, err := strconv.ParseFloat(at, 64)
 		if !ok || err != nil {
@@ -45,12 +51,15 @@ func main() {
 		}
 		steps = append(steps, step{after, control(keys)})
 	}
-	c, err := net.Dial("unix", os.Args[1])
+	c, err := net.Dial("unix", args[0])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "attachkeys:", err)
 		os.Exit(1)
 	}
 	defer c.Close()
+	if *program != "" {
+		attach.WriteFrame(c, attach.Program, []byte(*program))
+	}
 	attach.WriteFrame(c, attach.Term, []byte("xterm-256color"))
 	attach.WriteFrame(c, attach.Resize, attach.ResizePayload(rows, cols))
 	start := time.Now()

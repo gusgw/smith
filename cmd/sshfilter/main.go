@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"log"
@@ -17,6 +18,7 @@ import (
 	"syscall"
 
 	"smith/internal/name"
+	"smith/internal/signing"
 	"smith/internal/sshfilter"
 	"smith/internal/units"
 	"smith/internal/version"
@@ -61,6 +63,7 @@ func run(agent string) error {
 		Granted:   func() ([]string, error) { return granted(agent) },
 		SSHDir:    filepath.Join(home, ".ssh"),
 		KeyStates: sshfilter.GPGKeyStates,
+		Signing:   func() (ed25519.PrivateKey, error) { return ownKey(agent) },
 		Log:       log.Default(),
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
@@ -96,4 +99,15 @@ func granted(agent string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// ownKey reads the agent's own signing key while the sign grant stands, as
+// the root service records it beside the agent's record, at every request,
+// so that a revoke applies at once. Without the grant it returns nil.
+func ownKey(agent string) (ed25519.PrivateKey, error) {
+	b, err := os.ReadFile(filepath.Join(units.AgentDir(agent), "signing"))
+	if err != nil || strings.TrimSpace(string(b)) == "" {
+		return nil, nil
+	}
+	return signing.Load(units.SigningDir(agent))
 }

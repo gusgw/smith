@@ -132,6 +132,28 @@ func TestGrantedValuesReachTheBoxButNoCommandLine(t *testing.T) {
 			t.Errorf("%s has mode %v", f, fi.Mode())
 		}
 	}
+	// gh's settings and a cloud login come and go in the running box too,
+	// as the box launcher's do.
+	gh := filepath.Join(home, ".config", "gh")
+	r.e.binds = nil
+	if resp := r.do(t, Request{Op: "revoke", Agent: "alice", Kind: "gh", Value: "true"}); !resp.Live || !slices.Equal(r.e.binds, []string{"-" + gh}) {
+		t.Fatalf("live gh revoke %+v %v", resp, r.e.binds)
+	}
+	if resp := r.do(t, Request{Op: "grant", Agent: "alice", Kind: "gh", Value: "true"}); !resp.Live || !slices.Equal(r.e.binds, []string{"-" + gh, "+" + gh}) {
+		t.Fatalf("live gh grant %+v %v", resp, r.e.binds)
+	}
+	if resp := r.do(t, Request{Op: "revoke", Agent: "alice", Kind: "gcp", Value: "deploy"}); !resp.Live {
+		t.Fatalf("live gcp revoke %+v", resp)
+	}
+	if _, err := os.Stat(filepath.Join(secrets, "gcp", "deploy.json")); err == nil {
+		t.Fatal("revoked, but the gcp key remains")
+	}
+	if resp := r.do(t, Request{Op: "grant", Agent: "alice", Kind: "gcp", Value: "deploy"}); !resp.Live {
+		t.Fatalf("live gcp grant %+v", resp)
+	}
+	if _, err := os.Stat(filepath.Join(secrets, "gcp", "deploy.json")); err != nil {
+		t.Fatalf("granted, but the gcp key is not there: %v", err)
+	}
 }
 
 // A folder granted to two agents, or one inside the other's, is warned

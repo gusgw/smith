@@ -31,7 +31,8 @@ func profileDir(home string) string { return filepath.Join(creds.Config(home), "
 type grantLine struct{ grantrec.Grant }
 
 // readGrantFile reads KIND=VALUE lines, passing over comments and blank
-// lines, with %NAME% filled in and a bind's ~/ made the owner's home.
+// lines, with %NAME% filled in and a bind's or a hide's ~/ made the owner's
+// home.
 func readGrantFile(path, agent, home string) (lines []string, err error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -45,8 +46,10 @@ func readGrantFile(path, agent, home string) (lines []string, err error) {
 			continue
 		}
 		l = strings.ReplaceAll(l, "%NAME%", agent)
-		if rest, ok := strings.CutPrefix(l, "bind=~/"); ok {
-			l = "bind=" + filepath.Join(home, rest)
+		for _, kind := range []string{"bind", "hide"} {
+			if rest, ok := strings.CutPrefix(l, kind+"=~/"); ok {
+				l = kind + "=" + filepath.Join(home, rest)
+			}
 		}
 		lines = append(lines, l)
 	}
@@ -100,7 +103,8 @@ func bundle(word, agent, home string) ([]grantLine, string, error) {
 
 // missingSources prints what each line lacks, and counts the lines that
 // cannot be granted: a missing ssh key, or a locked one, is a note only,
-// since it can be added later.
+// since it can be added later, and so, as in the box launcher, is perf that
+// this kernel refuses and a display this session lacks.
 func missingSources(lines []grantLine, e *Env) (int, error) {
 	env, err := ownerEnv()
 	if err != nil {
@@ -111,7 +115,7 @@ func missingSources(lines []grantLine, e *Env) (int, error) {
 		s := creds.Check(l.Kind, l.Value, env)
 		switch {
 		case s.State == creds.OK:
-		case l.Kind == "ssh-key":
+		case l.Kind == "ssh-key" || l.Kind == "perf" || l.Kind == "wayland":
 			fmt.Fprintf(e.Out, "  note: %s: %s\n", l, s.Detail)
 		default:
 			fmt.Fprintf(e.Out, "  MISSING %s: %s\n", l, s.Detail)

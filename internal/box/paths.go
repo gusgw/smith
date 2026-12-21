@@ -33,6 +33,9 @@ var (
 
 	PasswordFile   = Secrets + "/opencode-password"
 	ModelTokenFile = Secrets + "/model-token"
+	// EnvFile holds the variables granted to the agent, which its shells
+	// load.
+	EnvFile = Secrets + "/env"
 	// StandingFile is the standing context, which OpenCode loads at the
 	// start of every session.
 	StandingFile = Config + "/standing.md"

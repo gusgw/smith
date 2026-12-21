@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"smith/internal/config"
+	"smith/internal/creds"
 	"smith/internal/doctor"
 	"smith/internal/name"
 	"smith/internal/rootd"
@@ -44,6 +45,44 @@ type Env struct {
 	Machine func() []doctor.Finding
 	// Get fetches a web address and returns its status code; nil fetches it.
 	Get func(url string) (int, error)
+	// SigningDir is the folder of an agent's own signing key; nil is its
+	// place in the agent's record.
+	SigningDir func(agent string) string
+	// AttachSocket is an agent's terminal service, PeerCheck checks the
+	// process at its other end, and Stdin is the command's input; nil are
+	// the real ones.
+	AttachSocket func(agent string) string
+	PeerCheck    func(c *net.UnixConn, agent string) error
+	Stdin        io.Reader
+}
+
+func (e *Env) attachSocket(agent string) string {
+	if e.AttachSocket != nil {
+		return e.AttachSocket(agent)
+	}
+	return units.AttachSocket(agent)
+}
+
+func (e *Env) peerCheck(c *net.UnixConn, agent string) error {
+	if e.PeerCheck != nil {
+		return e.PeerCheck(c, agent)
+	}
+	return peerInBox(c, agent)
+}
+
+func (e *Env) stdin() io.Reader {
+	if e.Stdin != nil {
+		return e.Stdin
+	}
+	return os.Stdin
+}
+
+// signingDir is the folder of an agent's own signing key.
+func (e *Env) signingDir(agent string) string {
+	if e.SigningDir != nil {
+		return e.SigningDir(agent)
+	}
+	return units.SigningDir(agent)
 }
 
 // userCtl runs systemctl --user. A unit file installed since the owner's
@@ -152,6 +191,10 @@ func Run(args []string, e *Env) int {
 		err = logs(args[1:], e)
 	case "attach":
 		err = attachTo(args[1:], e)
+	case "shell":
+		err = shellIn(args[1:], e)
+	case "keys":
+		err = keys(e)
 	case "verify":
 		err = verify(args[1:], e)
 	case "accept":
@@ -161,6 +204,10 @@ func Run(args []string, e *Env) int {
 	default:
 		usage(e.Err)
 		return 2
+	}
+	var status ExitStatus
+	if errors.As(err, &status) {
+		return int(status)
 	}
 	if err != nil {
 		fmt.Fprintf(e.Err, "%s: %v\n", name.Command(), err)
@@ -178,6 +225,8 @@ func usage(w io.Writer) {
   %[1]s model AGENT [NAME]                the agent's model, or change it from its next start
   %[1]s start AGENT | stop AGENT | restart AGENT | status | logs AGENT
   %[1]s attach AGENT                      OpenCode's own interface on the agent's session
+  %[1]s shell AGENT [-- COMMAND [ARGS]]   a shell in the agent's box, restricted as its commands are,
+                                          or one command run there without a terminal
   %[1]s verify AGENT                      compare emoji with the agent again, as after resetting your identity
   %[1]s accept AGENT                      accept a change to the agent's room, which stops it acting there
   %[1]s enable AGENT | disable AGENT     start an agent at boot, or stop doing so
@@ -187,6 +236,7 @@ func usage(w io.Writer) {
   %[1]s profile AGENT [FILE] [--replace]  every grant in ~/.config/%[1]s/profiles/AGENT, or FILE;
                                           --replace also revokes the rest but the agent's folder and rooms
   %[1]s creds [AGENT]                     what an agent may use, and whether each grant is in order
+  %[1]s keys                              each agent's own signing key, to register on a forge
   %[1]s doctor                            check the machine, the installation and every agent
   %[1]s remove AGENT
 
@@ -203,6 +253,13 @@ grants (KIND VALUE):
   gh true | glab true       the GitHub or GitLab command line's settings
   memory SIZE | cpus N      a limit on the box's memory (8G, 512M, 50%%) or processors (2, 1.5);
                             a new value replaces the old
+  sign yes | sign always    a key of its own for signing commits, made at its next start;
+                            git signs when asked (git commit -S), or every commit
+  hide PATH                 a file or folder inside a granted folder, covered in the box
+                            so that the agent cannot open it
+  gpu true                  the host's NVIDIA card, at once
+  wayland true              your Wayland display and clipboard, from a start in your session
+  perf true                 the system call perf needs, from the next start
 `, c)
 }
 
@@ -251,7 +308,11 @@ func simple(op string, args []string, e *Env) error {
 		}
 		sshFilter(e, args[0], "disable", "--now")
 	}
-	resp, err := call(e, rootd.Request{Op: op, Agent: args[0]})
+	req := rootd.Request{Op: op, Agent: args[0]}
+	if op == "start" {
+		req.Display = creds.WaylandSocket()
+	}
+	resp, err := call(e, req)
 	if err != nil {
 		if op == "start" && strings.Contains(err.Error(), "already running") {
 			// Its filter may still need starting, as after the owner logs in.
@@ -354,11 +415,20 @@ func selfCheckText(a rootd.AgentStatus) string {
 	return t
 }
 
-// sshProblem says why an agent with ssh keys granted cannot use them, or
-// returns "".
+// sshProblem says why an agent with ssh keys or signing granted cannot use
+// them, or returns "".
 func sshProblem(e *Env, agent string) string {
 	resp, err := rootd.Call(e.Socket, rootd.Request{Op: "grants", Agent: agent})
-	if err != nil || !slices.ContainsFunc(resp.Grants, func(g string) bool { return strings.HasPrefix(g, "ssh-key=") }) {
+	if err != nil {
+		return ""
+	}
+	has := func(kind string) bool {
+		return slices.ContainsFunc(resp.Grants, func(g string) bool { return strings.HasPrefix(g, kind+"=") })
+	}
+	// The filter holds the agent's own signing key too, and needs no ssh
+	// agent of the owner's for it.
+	keys := has("ssh-key")
+	if !keys && !has("sign") {
 		return ""
 	}
 	run := e.UserCtl
@@ -368,7 +438,7 @@ func sshProblem(e *Env, agent string) string {
 	if out, _ := run("is-active", units.SSHUnit(agent)); strings.TrimSpace(string(out)) != "active" {
 		return "its ssh filter is not running: systemctl --user start " + units.SSHUnit(agent)
 	}
-	if _, err := sshfilter.OwnerAgent(); err != nil {
+	if _, err := sshfilter.OwnerAgent(); err != nil && keys {
 		return "no ssh keys: " + err.Error()
 	}
 	return ""

@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"smith/internal/doctor"
 	"smith/internal/version"
@@ -22,10 +24,14 @@ import (
 	"testing"
 	"time"
 
+	"smith/internal/attach"
 	"smith/internal/box"
 	"smith/internal/config"
+	"smith/internal/creds"
+	grantrec "smith/internal/grants"
 	"smith/internal/name"
 	"smith/internal/rootd"
+	"smith/internal/signing"
 )
 
 type fakeEngine struct {
@@ -93,6 +99,9 @@ func TestErrorsSayWhatToDo(t *testing.T) {
 		{[]string{"start"}, []string{"missing the agent's name"}, nil},
 		{[]string{"start", "nobody"}, []string{"there is no agent called nobody"}, nil},
 		{[]string{"grant", "alice", "room"}, []string{"missing AGENT KIND VALUE"}, nil},
+		{[]string{"new", "alice", "--frobnicate"}, []string{"flag provided but not defined: -frobnicate"}, nil},
+		{[]string{"new", "alice", "--folder"}, []string{"flag needs an argument: -folder"}, nil},
+		{[]string{"remove", "nobody"}, []string{"there is no agent called nobody"}, nil},
 	} {
 		e, _, errb := env(t, "")
 		if c.edit != nil {
@@ -158,6 +167,17 @@ func TestUsage(t *testing.T) {
 	if run(e, "help") != 0 || !strings.Contains(out.String(), "grant AGENT KIND VALUE") {
 		t.Fatalf("help: %q", out.String())
 	}
+	for _, kind := range grantrec.Kinds {
+		if !regexp.MustCompile(`(?m)^  (` + kind + ` |.*\| ` + kind + ` )`).MatchString(out.String()) {
+			t.Errorf("help does not name the grant %s", kind)
+		}
+	}
+	for _, cmd := range []string{"setup", "new", "model", "start", "stop", "restart", "status", "logs", "attach", "shell", "verify",
+		"accept", "enable", "disable", "grant", "revoke", "grants", "bundles", "profile", "creds", "keys", "doctor", "remove"} {
+		if !strings.Contains(out.String(), " "+cmd+" ") && !strings.Contains(out.String(), " "+cmd+"\n") {
+			t.Errorf("help does not name the command %s", cmd)
+		}
+	}
 }
 
 // The owner's ssh filter follows the agent: started, stopped, enabled and
@@ -200,8 +220,17 @@ func TestTheSSHFilterFollowsTheAgent(t *testing.T) {
 // be.
 func TestAttachChecksItsTerminalAndItsPeer(t *testing.T) {
 	e, _, errb := env(t, "")
+	sock := boxService(t, e, nil)
 	if run(e, "attach", "alice") == 0 || !strings.Contains(errb.String(), "attach needs a terminal") {
 		t.Fatalf("without a terminal: %q", errb.String())
+	}
+	// An agent that does not run is said to, before any terminal is asked
+	// for.
+	errb.Reset()
+	os.Remove(sock)
+	if run(e, "attach", "alice") == 0 || !strings.Contains(errb.String(), "alice is not running") ||
+		!strings.Contains(errb.String(), "start alice") {
+		t.Fatalf("not running: %q", errb.String())
 	}
 	dir, _ := os.MkdirTemp("", "att-")
 	defer os.RemoveAll(dir)
@@ -223,6 +252,103 @@ func TestAttachChecksItsTerminalAndItsPeer(t *testing.T) {
 	defer c.Close()
 	if err := peerInBox(c.(*net.UnixConn), "alice"); err == nil || !strings.Contains(err.Error(), "is not in alice's box") {
 		t.Fatalf("a peer outside the box: %v", err)
+	}
+}
+
+// keys prints each agent's own signing key, and says how to have one when
+// no agent has.
+func TestKeysPrintsEachAgentsSigningKey(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	e, out, _ := env(t, "")
+	dirs := t.TempDir()
+	e.SigningDir = func(agent string) string { return filepath.Join(dirs, agent) }
+	for _, a := range []string{"alice", "bob"} {
+		if _, err := rootd.Call(e.Socket, rootd.Request{Op: "new", Agent: a, Folder: t.TempDir()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if run(e, "keys") != 0 || !strings.Contains(out.String(), "No agent has a signing key") ||
+		!strings.Contains(out.String(), "grant AGENT sign yes") {
+		t.Fatalf("with no key: %q", out.String())
+	}
+	line, err := signing.Make(filepath.Join(dirs, "bob"), "bob's key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if run(e, "keys") != 0 || out.String() != "bob: "+strings.TrimSpace(line)+"\n" {
+		t.Fatalf("with bob's key: %q", out.String())
+	}
+}
+
+// shell, like attach, needs a terminal and refuses root, saying how it
+// was asked for.
+func TestShellNeedsATerminalAndTheOwner(t *testing.T) {
+	e, _, errb := env(t, "")
+	boxService(t, e, nil)
+	if run(e, "shell", "alice") == 0 || !strings.Contains(errb.String(), "shell needs a terminal") ||
+		!strings.Contains(errb.String(), "shell alice -- COMMAND") {
+		t.Fatalf("without a terminal: %q", errb.String())
+	}
+	errb.Reset()
+	e.Root = func() bool { return true }
+	if run(e, "shell", "alice") == 0 || !strings.Contains(errb.String(), "shell as the owner, not as root") ||
+		!strings.Contains(errb.String(), "shell alice without sudo") {
+		t.Fatalf("as root: %q", errb.String())
+	}
+}
+
+// boxService stands in for an agent's terminal service, with the box's
+// own attach server, and returns its socket. runs are the commands it can
+// run, by program.
+func boxService(t *testing.T, e *Env, runs map[string]func([]string) *exec.Cmd) string {
+	t.Helper()
+	dir, _ := os.MkdirTemp("", "box-")
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "attach.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	s := &attach.Server{Command: func(string) *exec.Cmd { return exec.Command("true") },
+		Programs: map[string]func(string) *exec.Cmd{"shell": func(string) *exec.Cmd { return exec.Command("true") }},
+		Runs:     runs, Log: t.Logf}
+	go s.Serve(l)
+	e.AttachSocket = func(string) string { return sock }
+	e.PeerCheck = func(*net.UnixConn, string) error { return nil }
+	return sock
+}
+
+// shell AGENT -- COMMAND runs one command in the box without a terminal:
+// this command's input reaches it, its output and its errors come back
+// apart, and this command ends with its exit status. Without words after
+// -- it is refused.
+func TestShellRunsOneCommandInTheBox(t *testing.T) {
+	e, out, errb := env(t, "")
+	var got []string
+	boxService(t, e, map[string]func([]string) *exec.Cmd{"shell": func(args []string) *exec.Cmd {
+		got = args
+		return exec.Command("sh", "-c", `read line; echo "out: $line"; echo "err: $1" >&2; exit 7`, "sh", args[len(args)-1])
+	}})
+	e.Stdin = strings.NewReader("typed in\n")
+	if code := run(e, "shell", "alice", "--", "make", "a word"); code != 7 {
+		t.Fatalf("exit status %d; out %q err %q", code, out.String(), errb.String())
+	}
+	if !slices.Equal(got, []string{"make", "a word"}) || out.String() != "out: typed in\n" || errb.String() != "err: a word\n" {
+		t.Fatalf("words %q, out %q, err %q", got, out.String(), errb.String())
+	}
+	errb.Reset()
+	if run(e, "shell", "alice", "--") == 0 || !strings.Contains(errb.String(), "a command for the box comes after --") {
+		t.Fatalf("no command: %q", errb.String())
+	}
+	// A box that cannot run commands says so.
+	errb.Reset()
+	boxService(t, e, nil)
+	if run(e, "shell", "alice", "--", "true") != 1 || !strings.Contains(errb.String(), "cannot run a command") {
+		t.Fatalf("a box that cannot run one: %q", errb.String())
 	}
 }
 
@@ -314,7 +440,9 @@ func TestCredsInTheBox(t *testing.T) {
 	os.WriteFile(view, []byte("# Written by the root service at noon.\n"+
 		"alice: what it may use, as the host recorded it\n"+
 		"  token=search                       ok       ~/.config/x/tokens/search, read-only\n"+
-		"grants:\n  token=search\n  env=API=token:search\n  env=GONE=token:search\n"), 0o644)
+		"grants:\n  token=search\n  env=API=token:search\n  env=GONE=token:search\n  gpu=true\n"), 0o644)
+	creds.DevDir = t.TempDir()
+	t.Cleanup(func() { creds.DevDir = "/dev" })
 	saved := boxView
 	boxView = view
 	t.Cleanup(func() { boxView = saved })
@@ -324,7 +452,8 @@ func TestCredsInTheBox(t *testing.T) {
 		t.Fatalf("creds in the box: %s", errb.String())
 	}
 	for _, want := range []string{"alice: what it may use, as the host recorded it", "Live checks, in this box:",
-		"ssh agent: no socket", "token file readable", "API is set (value not shown)", "GONE is NOT set"} {
+		"ssh agent: no socket", "token file readable", "API is set (value not shown)", "GONE is NOT set",
+		"the card's device files are NOT here"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("creds in the box lacks %q:\n%s", want, out.String())
 		}
@@ -441,7 +570,7 @@ func TestProfiles(t *testing.T) {
 	before := grantsOf()
 	for _, bad := range []struct{ text, want string }{
 		{"admin=true\n", "no privileged mode"},
-		{"wayland=true\n", "unknown kind"},
+		{"frobnicate=true\n", "unknown kind"},
 		{"token=absent\n", "MISSING"},
 	} {
 		p := filepath.Join(home, "bad.profile")
@@ -454,6 +583,45 @@ func TestProfiles(t *testing.T) {
 		if grantsOf() != before {
 			t.Errorf("%q changed the grants: %s", bad.text, grantsOf())
 		}
+	}
+}
+
+// In a profile, as in the box launcher's, ~/ in a bind or a hide is the
+// owner's home; gpu=true where the machine has no card is refused, changing
+// nothing, while perf the kernel refuses is only a note.
+func TestProfilesAndTheCardAndPerf(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	home := bundleHome(t, nil)
+	e, out, errb := env(t, "")
+	folder := filepath.Join(home, "work")
+	os.MkdirAll(folder, 0o700)
+	os.WriteFile(filepath.Join(folder, "notes"), nil, 0o600)
+	if _, err := rootd.Call(e.Socket, rootd.Request{Op: "new", Agent: "alice", Folder: folder}); err != nil {
+		t.Fatal(err)
+	}
+	creds.DevDir, creds.PerfParanoidFile = t.TempDir(), filepath.Join(t.TempDir(), "paranoid")
+	t.Cleanup(func() { creds.DevDir, creds.PerfParanoidFile = "/dev", "/proc/sys/kernel/perf_event_paranoid" })
+	os.WriteFile(creds.PerfParanoidFile, []byte("3\n"), 0o644)
+	grantsOf := func() string {
+		resp, _ := rootd.Call(e.Socket, rootd.Request{Op: "grants", Agent: "alice"})
+		return strings.Join(resp.Grants, " ")
+	}
+	p := filepath.Join(home, "p")
+	os.WriteFile(p, []byte("hide=~/work/notes\nperf=true\n"), 0o600)
+	if code := run(e, "profile", "alice", p); code != 0 || !strings.Contains(out.String(), "note: perf=true") {
+		t.Fatalf("perf refused by the kernel: %d %s %s", code, out.String(), errb.String())
+	}
+	if g := grantsOf(); !strings.Contains(g, "hide="+filepath.Join(folder, "notes")) || !strings.Contains(g, "perf=true") {
+		t.Fatalf("after the profile: %s", g)
+	}
+	before := grantsOf()
+	os.WriteFile(p, []byte("token=absent-anyway\ngpu=true\n"), 0o600)
+	out.Reset()
+	if code := run(e, "profile", "alice", p); code == 0 || !strings.Contains(out.String(), "MISSING gpu=true: no NVIDIA device files") ||
+		grantsOf() != before {
+		t.Fatalf("gpu with no card: %d %s %s", code, out.String(), grantsOf())
 	}
 }
 

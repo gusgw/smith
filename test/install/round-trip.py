@@ -26,7 +26,10 @@ back, which the owner must receive, while a link in the outbox is refused.
 Where the release gives OpenCode's terminal interface a folder of its own,
 a plugin is planted in the agent's folder, which must not run when the
 owner attaches, and the interface must save a preference. Where the release
-reports a box that stops, the box is stopped behind the
+has a shell, the owner's shell in the box must be restricted as the agent's
+commands are, and where it has the sign grant, a commit the agent is asked
+to sign must be signed with its own key. Where it has the hide grant, a
+hidden file must not be readable in the box. Where the release reports a box that stops, the box is stopped behind the
 agent's back, which the doctor must name, and then made unable to start,
 which the start itself must report. Last, it uninstalls with --purge,
 removes the package, and checks that nothing is left behind. The machine is
@@ -40,6 +43,7 @@ import queue
 import re
 import secrets
 import select
+import shlex
 import socket
 import subprocess
 import sys
@@ -298,6 +302,139 @@ def a_planted_plugin(m, owner, room, name, mport, keys):
     check("OpenCode's server is not sent to the interface's folder", len(parts) == 3 and parts[2].strip() == "0", out[-300:])
     m.sh(f"rm -rf ~/work/.opencode ~/attached.out {record}/terminal/plugins; "
          f"sudo rm -f {record}/terminal/cli.json /run/{name}/attach/{AGENT}/control-ran")
+
+
+def a_shell(m, name, keys):
+    """The owner's shell in the box: opened by the shell command itself, and
+    by the program that attaches without a terminal, which types into it.
+    It must run in the agent's folder as the owner, with no new privileges
+    and the system-call filter, and be refused OpenCode's password and its
+    port, as the agent's commands are. Each word to look for is made by the
+    shell, so that the terminal's echo of the typed line cannot pass for
+    it, and no caret is typed, since the program takes one for the control
+    key. Nothing is checked if the installed release has no shell."""
+    has, _ = m.sh(f"{name} help 2>&1 | grep -q ' shell AGENT'")
+    if not has:
+        log("this release has no shell; it is not tried")
+        return
+    if not keys:
+        check("a program to attach without a terminal was given (--keys)", False)
+        return
+    p = m.run("copy", str(keys))
+    check("the program that attaches without a terminal is copied in", p.returncode == 0, p.stderr)
+    _, out = m.sh(f"sudo cat /var/lib/{name}/agents/{AGENT}/agent.json")
+    port = json.loads(out)["port"] if out.strip().startswith("{") else 0
+    # The shell command itself, in a terminal of its own, which script gives
+    # it; Fedora's smallest install leaves script out.
+    m.sh("command -v script >/dev/null || sudo dnf install -y -q util-linux-script >/dev/null 2>&1; true")
+    _, out = m.sh(f"(sleep 4; printf 'echo via-$((6*7))-the-command\\nexit\\n'; sleep 3) | "
+                  f"script -qec '{name} shell {AGENT}' /dev/null")
+    check("the shell command opens a shell in the agent's box", "via-42-the-command" in out, out[-600:])
+    # One command, without a terminal, ending with its status.
+    has, _ = m.sh(f"{name} help 2>&1 | grep -q -- '-- COMMAND'")
+    if has:
+        _, out = m.sh(f"{name} shell {AGENT} -- sh -c 'echo run-$((6*7)); echo to-stderr-$((1+1)) >&2; exit 3'; echo status=$?")
+        check("the shell command runs one command in the box, without a terminal, with its exit status",
+              "run-42" in out and "to-stderr-2" in out and "status=3" in out, out[-600:])
+    typed = (f"echo folder=$(pwd) user=$(id -un) pw-vars=$(env | grep -c OPENCODE_PASSWORD); "
+             f"grep -E '(NoNewPrivs|Seccomp):' /proc/self/status; cat /run/{name}/secrets/opencode-password; "
+             f"(exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null && echo port-$((40+2))-open || echo port-$((40+2))-refused")
+    sock = f"/run/{name}/attach/{AGENT}/attach.sock"
+    _, out = m.sh(f"~/{Path(keys).name} -program shell {sock} 12 {shlex.quote('3:' + typed + '^M')} '9:exit^M' > ~/shell.out; "
+                  f"sed 's/\\x1b\\[[0-9;?]*[a-zA-Z]//g' ~/shell.out; rm -f ~/shell.out")
+    check("the shell runs in the agent's folder, as the owner, with no new privileges and the system-call filter",
+          "folder=/home/tester/work user=tester" in out and re.search(r"NoNewPrivs:\s+1", out) and re.search(r"Seccomp:\s+2", out)
+          and f"[{AGENT}'s box]" in out, out[-900:])
+    check("the shell cannot read OpenCode's password, has no copy of it, and cannot reach OpenCode's port",
+          port and "Permission denied" in out and "pw-vars=0" in out and "port-42-refused" in out, out[-900:])
+
+
+def a_signed_commit(m, name, keys):
+    """The sign grant: after a restart, git in the agent's box signs a
+    commit it is asked to sign with the agent's own key, which OpenSSH
+    verifies, and leaves an ordinary commit unsigned; the owner sees the
+    key with the keys command and in creds. The commands run in the owner's
+    shell in the box, in the same login as the restart, so that the ssh
+    filter the restart starts is still running. Nothing is checked if the
+    installed release has no sign grant or no shell."""
+    has, _ = m.sh(f"{name} help 2>&1 | grep -q 'sign yes' && {name} help 2>&1 | grep -q ' shell AGENT'")
+    if not has:
+        log("this release has no sign grant; signing is not tried")
+        return
+    if not keys:
+        check("a program to attach without a terminal was given (--keys)", False)
+        return
+    # The box has the machine's own programs; the smallest Debian, Fedora
+    # and Arch installs leave git out.
+    m.sh("command -v git >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q git >/dev/null 2>&1 || "
+         "sudo dnf install -y -q git >/dev/null 2>&1 || sudo pacman -Sy --noconfirm --needed git >/dev/null 2>&1; true")
+    ok, out = m.sh(f"{name} grant {AGENT} sign yes")
+    check("the sign grant is accepted", ok, out)
+    pub = f"~/.ssh/{name}-signing.pub"
+    who = "-c user.name=t -c user.email=t@example.org"
+    typed = (f"cd /tmp && rm -rf signtest && git init -q signtest && cd signtest && "
+             f"git {who} commit -q --allow-empty -S -m signed; "
+             f"echo sigs=$(git cat-file -p HEAD | grep -c 'BEGIN SSH SIGNATURE'); "
+             f"echo \"t@example.org $(cat {pub})\" > /tmp/allowed; "
+             f"git -c gpg.ssh.allowedSignersFile=/tmp/allowed verify-commit HEAD 2>&1 | grep -q Good && echo verified-$((40+2)); "
+             f"git {who} commit -q --allow-empty -m plain && echo plain-made-$((1+1)); "
+             f"echo plain-sigs=$(git cat-file -p HEAD | grep -c 'BEGIN SSH SIGNATURE')")
+    sock = f"/run/{name}/attach/{AGENT}/attach.sock"
+    _, out = m.sh(f"{name} restart {AGENT} >/dev/null && sleep 6 && "
+                  f"~/{Path(keys).name} -program shell {sock} 20 {shlex.quote('3:' + typed + '^M')} '16:exit^M' > ~/sign.out; "
+                  f"sed 's/\\x1b\\[[0-9;?]*[a-zA-Z]//g' ~/sign.out; rm -f ~/sign.out")
+    check("a commit the agent is asked to sign is signed with its own key, which OpenSSH verifies",
+          "sigs=1" in out and "verified-42" in out, out[-900:])
+    check("an ordinary commit is not signed", "plain-made-2" in out and "plain-sigs=0" in out, out[-900:])
+    _, out = m.sh(f"{name} keys; {name} creds {AGENT}")
+    check("the owner sees the agent's signing key with the keys command and in creds",
+          f"{AGENT}: ssh-ed25519 " in out and re.search(r"sign=yes\s+ok\s+its own key SHA256:", out), out)
+    m.sh(f"{name} revoke {AGENT} sign yes")
+
+
+def a_hidden_file(m, name, keys):
+    """The hide grant: a file in the agent's folder, once hidden, cannot be
+    read in the agent's box, at once and after a restart, while the rest of
+    the folder can; revoked, it can be read again at once. Nothing is
+    checked if the installed release has no hide grant or no shell."""
+    has, _ = m.sh(f"{name} help 2>&1 | grep -q 'hide PATH' && {name} help 2>&1 | grep -q ' shell AGENT'")
+    if not has:
+        log("this release has no hide grant; hiding is not tried")
+        return
+    if not keys:
+        check("a program to attach without a terminal was given (--keys)", False)
+        return
+    ok, out = m.sh("printf 'for the owner only, number 42\\n' > ~/work/hidden-notes.txt && echo $HOME")
+    hidden = out.strip().splitlines()[-1] + "/work/hidden-notes.txt"
+    sock = f"/run/{name}/attach/{AGENT}/attach.sock"
+
+    def look(before=""):
+        # No caret: the program takes one for the control key.
+        typed = "cat ~/work/hidden-notes.txt; echo entries=$(ls ~/work | grep -c .)"
+        _, out = m.sh(f"{before}~/{Path(keys).name} -program shell {sock} 10 {shlex.quote('3:' + typed + '^M')} '7:exit^M' > ~/hide.out; "
+                      f"sed 's/\\x1b\\[[0-9;?]*[a-zA-Z]//g' ~/hide.out; rm -f ~/hide.out")
+        return out
+
+    restart = f"{name} restart {AGENT} >/dev/null && sleep 6 && "
+    # Applied at once, or, where SELinux keeps systemd-machined out of home
+    # folders, as on Fedora, from the next start, saying why.
+    ok, out = m.sh(f"{name} grant {AGENT} hide {hidden}")
+    live = "it applies now" in out
+    check("the hide grant is accepted, and applied at once or said to wait for a restart, with the reason",
+          ok and (live or "the running box could not be changed" in out), out)
+    if live:
+        out = look()
+        check("a hidden file cannot be read in the box at once, and the rest of the folder can",
+              "number 42" not in out and "Permission denied" in out and re.search(r"entries=[1-9]", out), out[-700:])
+    else:
+        log("the hide grant waits for the next start here:", out.strip().splitlines()[-1] if out.strip() else "")
+    out = look(restart)
+    check("a hidden file cannot be read after a restart, and the rest of the folder can",
+          "number 42" not in out and "Permission denied" in out and re.search(r"entries=[1-9]", out), out[-700:])
+    ok, out = m.sh(f"{name} revoke {AGENT} hide {hidden}")
+    out = look("" if "it applies now" in out else restart)
+    check("revoked, it can be read again", "number 42" in out, out[-700:])
+    m.sh("rm -f ~/work/hidden-notes.txt")
 
 
 def a_box_that_stops(m, owner, room, name):
@@ -595,6 +732,9 @@ def main():
             a_file(m, owner, room, name, mport)
         if room:
             a_planted_plugin(m, owner, room, name, mport, a.keys)
+            a_shell(m, name, a.keys)
+            a_signed_commit(m, name, a.keys)
+            a_hidden_file(m, name, a.keys)
             a_box_that_stops(m, owner, room, name)
         if a.remake and room:
             remake(m, owner, server, name, made)

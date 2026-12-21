@@ -9,6 +9,7 @@ import (
 	"smith/internal/creds"
 	"smith/internal/name"
 	"smith/internal/rootd"
+	"smith/internal/signing"
 	"smith/internal/sshfilter"
 )
 
@@ -45,6 +46,7 @@ func agentGrants(e *Env, agent string) ([]creds.State, error) {
 	if err != nil {
 		return nil, err
 	}
+	env.SigningPublic = func() (string, error) { return signing.PublicLine(e.signingDir(agent)) }
 	var out []creds.State
 	for _, g := range resp.Grants {
 		kind, value, _ := strings.Cut(g, "=")
@@ -169,6 +171,13 @@ func credsInBox(e *Env) error {
 			} else {
 				fmt.Fprintf(e.Out, "  %s is NOT set in this shell\n", v)
 			}
+		case "gpu":
+			cards, _ := filepath.Glob(filepath.Join(creds.DevDir, "nvidia[0-9]*"))
+			if _, err := os.Stat(filepath.Join(creds.DevDir, "nvidiactl")); err == nil && len(cards) > 0 {
+				fmt.Fprintf(e.Out, "  the card's device files are here: %d card(s)\n", len(cards))
+			} else {
+				fmt.Fprintln(e.Out, "  the card's device files are NOT here: they come at the agent's next start, if the host has a card")
+			}
 		}
 	}
 	for _, d := range []string{".aws", ".config/gcloud", ".config/gh", ".config/glab-cli"} {
@@ -177,5 +186,27 @@ func credsInBox(e *Env) error {
 		}
 	}
 	fmt.Fprintf(e.Out, "\nTo change what this agent may use, on the host: %s grant|revoke AGENT KIND VALUE\n", name.Command())
+	return nil
+}
+
+// keys prints each agent's own signing key, made under its sign grant, to
+// register on a forge so that its signatures show as verified there.
+func keys(e *Env) error {
+	st, err := call(e, rootd.Request{Op: "status"})
+	if err != nil {
+		return err
+	}
+	n := 0
+	for _, a := range st.Agents {
+		line, err := signing.PublicLine(e.signingDir(a.Name))
+		if err != nil {
+			continue
+		}
+		fmt.Fprintf(e.Out, "%s: %s\n", a.Name, strings.TrimSpace(line))
+		n++
+	}
+	if n == 0 {
+		fmt.Fprintf(e.Out, "No agent has a signing key. Grant one with %s grant AGENT sign yes; it is made at the agent's next start.\n", name.Command())
+	}
 	return nil
 }

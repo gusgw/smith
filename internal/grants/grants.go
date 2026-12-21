@@ -30,11 +30,16 @@ func (g Grant) String() string { return g.Kind + "=" + g.Value }
 // aws=PROFILE and gcp=NAME give one login each; gh=true and glab=true give
 // the whole of those tools' settings, which hold their logins.
 // memory and cpus limit the box, one of each to an agent: a new value
-// replaces the old.
-var Kinds = []string{"bind", "token", "env", "ssh-key", "room", "allow", "aws", "gcp", "gh", "glab", "memory", "cpus"}
+// replaces the old. sign=yes gives the agent its own key for signing
+// commits, and sign=always also has git sign every commit. hide=PATH covers
+// a file or folder inside a granted folder, so that the agent cannot open
+// it. gpu=true, wayland=true and perf=true give the host's NVIDIA card, the
+// owner's Wayland socket and the system call perf needs.
+var Kinds = []string{"bind", "token", "env", "ssh-key", "room", "allow", "aws", "gcp", "gh", "glab", "memory", "cpus", "sign", "hide",
+	"gpu", "wayland", "perf"}
 
 // Single are the kinds an agent holds at most one of.
-var Single = []string{"memory", "cpus"}
+var Single = []string{"memory", "cpus", "sign"}
 
 var (
 	// A room id is !opaque:server, or, from room version 12, ! and the
@@ -75,6 +80,15 @@ func Parse(kind, value string) (Grant, error) {
 			path += ":ro"
 		}
 		return Grant{"bind", path}, nil
+	case "hide":
+		if !filepath.IsAbs(value) {
+			return Grant{}, fmt.Errorf("hide needs an absolute path, not %q", value)
+		}
+		value = filepath.Clean(value)
+		if value == "/" {
+			return Grant{}, errors.New("the whole machine cannot be hidden")
+		}
+		return Grant{"hide", value}, nil
 	case "room":
 		if !roomRe.MatchString(value) {
 			return Grant{}, fmt.Errorf("%q is not a room id such as !abc:example.org", value)
@@ -91,7 +105,7 @@ func Parse(kind, value string) (Grant, error) {
 		if !allowRe.MatchString(value) {
 			return Grant{}, fmt.Errorf("allow takes ACTION:PATTERN, such as shell:make *, not %q", value)
 		}
-	case "gh", "glab":
+	case "gh", "glab", "gpu", "wayland", "perf":
 		if value != "true" {
 			return Grant{}, fmt.Errorf("%s takes the value true, not %q", kind, value)
 		}
@@ -103,15 +117,20 @@ func Parse(kind, value string) (Grant, error) {
 		if !cpusRe.MatchString(value) || zeroRe.MatchString(value) {
 			return Grant{}, fmt.Errorf("cpus takes a number of processors above 0, such as 2 or 1.5, not %q", value)
 		}
+	case "sign":
+		if value != "yes" && value != "always" {
+			return Grant{}, fmt.Errorf("sign takes yes (a key of its own; git signs when asked) or always (git signs every commit), not %q", value)
+		}
 	default:
 		return Grant{}, fmt.Errorf("unknown kind %q; the kinds are %s", kind, strings.Join(Kinds, ", "))
 	}
 	return Grant{kind, value}, nil
 }
 
-// Record is one agent's record, in its folder. Beside it are three lists
-// that other parts read: the rooms, for the key holder, the standing
-// permissions, for the bridge, and the ssh keys, for the owner's ssh filter.
+// Record is one agent's record, in its folder. Beside it are lists that
+// other parts read: the rooms, for the key holder, the standing permissions
+// and the granted folders, for the bridge, and the ssh keys and the signing
+// grant, for the owner's ssh filter.
 type Record struct {
 	Dir string
 	Now func() time.Time
@@ -127,6 +146,7 @@ func (r *Record) roomsPath() string   { return filepath.Join(r.Dir, "rooms") }
 func (r *Record) allowsPath() string  { return filepath.Join(r.Dir, "allows") }
 func (r *Record) foldersPath() string { return filepath.Join(r.Dir, "folders") }
 func (r *Record) keysPath() string    { return filepath.Join(r.Dir, "ssh-keys") }
+func (r *Record) signingPath() string { return filepath.Join(r.Dir, "signing") }
 
 // Read returns the grants, in the order they were made.
 func (r *Record) Read() ([]Grant, error) {
@@ -236,7 +256,7 @@ func SameFolder(a, b Grant) bool {
 // permissions and the granted folders the bridge reads, one value per
 // line, each readable only by root and its reader's group.
 func (r *Record) WriteLists(all []Grant) error {
-	var rooms, allows, keys, folders strings.Builder
+	var rooms, allows, keys, folders, signing strings.Builder
 	for _, g := range all {
 		switch g.Kind {
 		case "room":
@@ -247,7 +267,12 @@ func (r *Record) WriteLists(all []Grant) error {
 			keys.WriteString(g.Value + "\n")
 		case "bind":
 			folders.WriteString(g.Value + "\n")
+		case "sign":
+			signing.WriteString(g.Value + "\n")
 		}
+	}
+	if err := writeAtomic(r.signingPath(), signing.String(), 0o640, r.SSHKeysGroup); err != nil {
+		return err
 	}
 	if err := writeAtomic(r.foldersPath(), folders.String(), 0o640, r.AllowsGroup); err != nil {
 		return err
@@ -266,6 +291,10 @@ func (r *Record) RoomsFile() string { return r.roomsPath() }
 
 // SSHKeysFile is the ssh keys' path, for the owner's ssh filter.
 func (r *Record) SSHKeysFile() string { return r.keysPath() }
+
+// SigningFile is the signing grant's path, for the owner's ssh filter: yes
+// or always, or empty without the grant.
+func (r *Record) SigningFile() string { return r.signingPath() }
 
 // AllowsFile is the standing permissions' path, for the bridge.
 func (r *Record) AllowsFile() string { return r.allowsPath() }

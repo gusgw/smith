@@ -1,6 +1,7 @@
 // Package attach lets the owner attach a terminal to an agent: OpenCode's
-// terminal interface, started inside the box by the supervisor, so that it
-// carries the same restrictions as the agent.
+// terminal interface, or another program the box offers by name, such as a
+// shell, started inside the box by the supervisor, so that it carries the
+// same restrictions as the agent.
 //
 // The supervisor listens on a socket in a folder the root service binds
 // into the box. For each connection it opens a pseudo-terminal in the box,
@@ -20,6 +21,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -32,6 +34,17 @@ const (
 	Resize = 1 // the client's window: rows and columns, two bytes each
 	Exit   = 2 // the command ended: its exit status, four bytes
 	Term   = 3 // the client's terminal type, such as xterm-256color
+	// Program names the program the client wants, when not the box's
+	// usual one. It comes before every other frame. A server of a release
+	// before it closes the connection at once.
+	Program = 4
+	// Args, after Program, asks the program to run one command, its words
+	// separated by zero bytes, without a terminal: Data frames then carry
+	// its input and output, Stderr its errors, and EOF the end of its
+	// input.
+	Args   = 5
+	Stderr = 6
+	EOF    = 7
 )
 
 const maxFrame = 1 << 20
@@ -94,11 +107,17 @@ func setSize(f *os.File, rows, cols uint16) error {
 	return unix.IoctlSetWinsize(int(f.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: rows, Col: cols})
 }
 
-// Server starts Command for each connection.
+// Server starts Command for each connection, or the program in Programs
+// that the client names.
 type Server struct {
 	// Command returns the command to start for a terminal of the given
 	// type, without the terminal itself.
 	Command func(term string) *exec.Cmd
+	// Programs are the other commands a client may ask for by name.
+	Programs map[string]func(term string) *exec.Cmd
+	// Runs are the programs that can also run one command without a
+	// terminal, by name.
+	Runs map[string]func(args []string) *exec.Cmd
 	// Log reports each attachment.
 	Log func(format string, args ...any)
 	// RefuseInside refuses connections from inside the server's own box,
@@ -130,10 +149,34 @@ func (s *Server) serve(c net.Conn) {
 			return
 		}
 	}
-	// The client may give its terminal's type, then gives its window's
-	// size.
+	// The client may name a program and give its terminal's type, then
+	// gives its window's size.
+	command := s.Command
 	termType := "xterm-256color"
 	kind, p, err := ReadFrame(c)
+	if err == nil && kind == Program {
+		named := string(p)
+		program, ok := s.Programs[named]
+		if !ok {
+			s.Log("attach: refused a terminal for %q, which this box does not offer", named)
+			WriteFrame(c, Data, []byte(fmt.Sprintf("this box does not offer %q\r\n", named)))
+			WriteFrame(c, Exit, binary.BigEndian.AppendUint32(nil, 1))
+			return
+		}
+		command = program
+		kind, p, err = ReadFrame(c)
+		if err == nil && kind == Args {
+			run, ok := s.Runs[named]
+			if !ok || len(p) == 0 {
+				s.Log("attach: refused a command for %q, which cannot run one", named)
+				WriteFrame(c, Stderr, []byte(fmt.Sprintf("%q in this box cannot run a command\n", named)))
+				WriteFrame(c, Exit, binary.BigEndian.AppendUint32(nil, 1))
+				return
+			}
+			s.runCommand(c, run(strings.Split(string(p), "\x00")))
+			return
+		}
+	}
 	if err == nil && kind == Term {
 		if t := string(p); termName.MatchString(t) {
 			termType = t
@@ -152,7 +195,7 @@ func (s *Server) serve(c net.Conn) {
 	}
 	defer master.Close()
 	setSize(master, binary.BigEndian.Uint16(p), binary.BigEndian.Uint16(p[2:]))
-	cmd := s.Command(termType)
+	cmd := command(termType)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	if err := cmd.Start(); err != nil {
@@ -210,6 +253,82 @@ func (s *Server) serve(c net.Conn) {
 		code = exit.ExitCode()
 	}
 	s.Log("detached process %d: exit status %d", cmd.Process.Pid, code)
+	send(Exit, binary.BigEndian.AppendUint32(nil, uint32(int32(code))))
+}
+
+// runCommand runs one command without a terminal for a client: its input
+// from Data frames until EOF, its output and errors back as Data and Stderr
+// frames, and its exit status last.
+func (s *Server) runCommand(c net.Conn, cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	stdin, err := cmd.StdinPipe()
+	var stdout, stderr io.ReadCloser
+	if err == nil {
+		stdout, err = cmd.StdoutPipe()
+	}
+	if err == nil {
+		stderr, err = cmd.StderrPipe()
+	}
+	if err == nil {
+		err = cmd.Start()
+	}
+	if err != nil {
+		s.Log("attach: %v", err)
+		WriteFrame(c, Stderr, []byte("could not start: "+err.Error()+"\n"))
+		WriteFrame(c, Exit, binary.BigEndian.AppendUint32(nil, 1))
+		return
+	}
+	s.Log("ran a command: process %d", cmd.Process.Pid)
+	var wmu sync.Mutex
+	send := func(kind byte, b []byte) error {
+		wmu.Lock()
+		defer wmu.Unlock()
+		return WriteFrame(c, kind, b)
+	}
+	go func() {
+		for {
+			kind, p, err := ReadFrame(c)
+			if err != nil {
+				// The client went away: end the command.
+				stdin.Close()
+				cmd.Process.Signal(syscall.SIGHUP)
+				return
+			}
+			switch kind {
+			case Data:
+				stdin.Write(p)
+			case EOF:
+				stdin.Close()
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	relay := func(r io.Reader, kind byte) {
+		defer wg.Done()
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 && send(kind, buf[:n]) != nil {
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+	wg.Add(2)
+	go relay(stdout, Data)
+	go relay(stderr, Stderr)
+	wg.Wait()
+	err = cmd.Wait()
+	code := 0
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		if code = exit.ExitCode(); code < 0 {
+			code = 128 + int(exit.Sys().(syscall.WaitStatus).Signal())
+		}
+	}
+	s.Log("ran process %d: exit status %d", cmd.Process.Pid, code)
 	send(Exit, binary.BigEndian.AppendUint32(nil, uint32(int32(code))))
 }
 

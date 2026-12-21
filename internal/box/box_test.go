@@ -72,3 +72,23 @@ func TestStartArgumentsCarryTheIsolation(t *testing.T) {
 		t.Errorf("command not last: %v", args[len(args)-3:])
 	}
 }
+
+// A hidden path is covered after the binds, which it lies inside.
+func TestHiddenPathsAreCoveredAfterTheBinds(t *testing.T) {
+	s := Spec{Machine: "m-x", Unit: "m-box@x.service", Root: "/r", Owner: Owner{Name: "alice", Home: "/home/alice"},
+		Workdir: "/srv/w", Binds: []Bind{{Source: "/srv/w"}}, Hidden: []string{"/srv/w/notes"}, Command: []string{"/bin/true"}}
+	args := s.NspawnArgs()
+	bind, hide := slices.Index(args, "--bind=/srv/w:/srv/w"), slices.Index(args, "--inaccessible=/srv/w/notes")
+	if bind < 0 || hide < bind || hide > slices.Index(args, "--") {
+		t.Fatalf("the cover is not after the bind and before the command: %v", args)
+	}
+}
+
+// A system call the owner grants is added to nspawn's list.
+func TestAGrantedSystemCallIsAllowed(t *testing.T) {
+	s := Spec{Machine: "m-x", Unit: "u", Root: "/r", Owner: Owner{Name: "alice", Home: "/home/alice"},
+		Workdir: "/w", SystemCalls: []string{"perf_event_open"}, Command: []string{"/bin/true"}}
+	if !slices.Contains(s.NspawnArgs(), "--system-call-filter=perf_event_open") {
+		t.Fatalf("not allowed: %v", s.NspawnArgs())
+	}
+}

@@ -157,13 +157,21 @@ it:`. These are the failures that need more than that line.
   **"downloading OpenCode failed"**: check the network and run it again.
   **"the OpenCode download's checksum does not match the pinned one"**: do
   not go round this; report it, as section 8 says.
-- **`smith attach helper` answers "attach as the owner, not as root"**: run
-  it without `sudo`. **"is not running, or its box has no terminal
-  service"**: start the agent first.
+- **`smith attach helper` or `smith shell helper` answers "… as the owner,
+  not as root"**: run it without `sudo`. **"is not running, or its box has
+  no terminal service"**: start the agent first. **"helper's box was started
+  by an older release"**: the agent still runs programs from before
+  `smith shell` existed. `smith restart helper`.
 - **OpenCode's interface says it failed to update its CLI config** when you
   change something in it, such as hiding the sidebar: the agent still runs
   programs from before release 0.2.11, which gave the interface nowhere to
   keep its preferences. `smith restart helper`.
+- **A grant answers "the running box could not be changed (…); this
+  applies from its next start"**: the grant is recorded, but could not be
+  put into the agent's running box. On Fedora, SELinux keeps systemd's
+  container manager out of home folders, so a folder or a hidden file never
+  reaches a running box; elsewhere the reason is in the brackets. Restart
+  the agent when it suits you: `smith restart helper`.
 - **A key holder that will not start** says why in `smith logs helper`.
   "the homeserver no longer accepts this device's login" means its device
   was signed out of Matrix; "opening the store" or "restoring the session"

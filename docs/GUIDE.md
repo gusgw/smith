@@ -118,14 +118,19 @@ configuration are kept.
 
 On a distribution that runs systemd and also has GNU Guix, you can instead
 install smith into your Guix profile. Guix System does not run systemd, so
-smith cannot run there.
+smith cannot run there. This is tested on Ubuntu 24.04 with the Guix that
+Ubuntu packages, version 1.4.0.
 
 1. Download, check and unpack the release package, as in steps 1 to 3 above.
 2. In the package's folder, install it into your profile:
 
        guix package -f guix.scm
 
-   This installs the release's own programs, unchanged.
+   This installs the release's own programs, unchanged. If it is the first
+   thing in your Guix profile, the terminal you are in does not find `smith`
+   yet. Log in again, or run the two lines Guix prints after installing,
+   which put the profile on that terminal's search path. `command -v smith`
+   then prints where it is.
 3. `sudo` does not look in your Guix profile, so in section 2 give set-up's
    full path, in place of `sudo smith setup`:
 
@@ -365,6 +370,20 @@ restarts: hiding the sidebar with Ctrl+X then B, for example, or the theme.
 The interface does not run in the agent's working folder, and loads no plugin
 or theme from it; [SECURITY-MODEL.md](SECURITY-MODEL.md) says why.
 
+    smith shell helper
+
+This opens a shell in the agent's box, in its working folder, as you. The
+shell has what the agent's commands have, the variables you granted among
+them, and is kept from what they are kept from, such as OpenCode's password.
+Use it to look at what the agent sees, or to run something in its box.
+Leaving the shell with `exit` leaves the agent running.
+
+    smith shell helper -- make test
+
+This runs one command in the box in the same way, without a terminal, as from
+a script: its output and errors come back as from any command, and `smith`
+ends with its exit status.
+
 ### Granting things to the agent
 
 Grants are made only at the terminal. Each command says whether the change
@@ -395,6 +414,49 @@ You can also limit what the agent's box may use of the machine, at once:
 The first caps its memory, beyond which the box is slowed and moved to swap;
 the second caps its processor time at two processors' worth. A new value
 replaces the old, and revoking one lifts the limit.
+
+The agent can sign its commits, with a key of its own, never one of yours:
+
+    smith grant helper sign yes
+    smith grant helper sign always
+    smith keys
+
+With the first, the agent gets its own signing key at its next start, and git
+in its box signs a commit when asked, with `git commit -S`; with the second,
+git signs every commit. The key is kept in the agent's record, outside its
+box, and only its ssh filter uses it, for git's signatures alone. `smith keys`
+prints each agent's public key, to add to your forge account as a signing key,
+so that the forge shows the agent's commits as verified. Without the grant,
+git in the box does not sign at all, even if your own git settings ask it to.
+
+Three more grants are off until you give them:
+
+    smith grant helper gpu true
+    smith grant helper wayland true
+    smith grant helper perf true
+
+The first gives the box your NVIDIA graphics card, shared with everything
+else that uses it, at once; the box needs the same driver version as the
+machine's, which it has when it uses the machine's own programs. The second
+gives it your desktop's Wayland display and clipboard, from its next start,
+which must be from a terminal in your desktop session; with it the agent can
+read your clipboard. The third lets `perf` measure programs in the box, from
+its next start. Only NVIDIA cards are given today.
+
+You can hide a file or folder inside the agent's folder, or inside a folder
+you granted it, while granting the rest:
+
+    smith grant helper hide /home/you/projects/site/.env
+    smith revoke helper hide /home/you/projects/site/.env
+
+The first covers the file in the agent's box with an empty one that nothing
+there can open, OpenCode's own tools included; it applies at once, and at
+every start. The second uncovers it. On a machine whose SELinux keeps
+systemd's container manager out of home folders, as Fedora's does, neither can
+reach a running agent, nor can a folder you grant it: the command says so, and
+they apply when you restart the agent. The agent still sees the name. A copy
+of the file elsewhere in the folder, or a version git holds in its history, is
+not hidden: hide only what git does not track.
 
 A bundle is a named group of grants that go together, such as a forge's ssh
 key and its token: a file `~/.config/smith/bundles/WORD`, one grant a line, in

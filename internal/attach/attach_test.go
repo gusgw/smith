@@ -98,3 +98,56 @@ func TestAttachRefusesAConnectionFromInside(t *testing.T) {
 		t.Fatal("a command was started")
 	}
 }
+
+// A client may name a program the server offers, and gets that one in
+// place of the usual; a name the server does not offer is refused with a
+// message, and nothing is started.
+func TestAProgramIsChosenByName(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "a.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	echo := func(word string) func(string) *exec.Cmd {
+		return func(term string) *exec.Cmd { return exec.Command("sh", "-c", "echo "+word) }
+	}
+	s := &Server{Command: echo("usual"), Programs: map[string]func(string) *exec.Cmd{"shell": echo("a-shell")}, Log: t.Logf}
+	go s.Serve(l)
+	talk := func(program string) (string, int) {
+		c, err := net.Dial("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if program != "" {
+			WriteFrame(c, Program, []byte(program))
+		}
+		WriteFrame(c, Term, []byte("vt100"))
+		WriteFrame(c, Resize, ResizePayload(24, 80))
+		c.SetDeadline(time.Now().Add(10 * time.Second))
+		var out bytes.Buffer
+		for {
+			kind, p, err := ReadFrame(c)
+			if err != nil {
+				t.Fatalf("%v after %q", err, out.String())
+			}
+			switch kind {
+			case Data:
+				out.Write(p)
+			case Exit:
+				return out.String(), int(int32(binary.BigEndian.Uint32(p)))
+			}
+		}
+	}
+	if out, code := talk(""); !strings.Contains(out, "usual") || code != 0 {
+		t.Fatalf("with no name: %q %d", out, code)
+	}
+	if out, code := talk("shell"); !strings.Contains(out, "a-shell") || code != 0 {
+		t.Fatalf("asking for the shell: %q %d", out, code)
+	}
+	if out, code := talk("root"); !strings.Contains(out, `this box does not offer "root"`) || code != 1 {
+		t.Fatalf("asking for what is not offered: %q %d", out, code)
+	}
+}

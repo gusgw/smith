@@ -7,7 +7,9 @@
 //   - signs only with a granted key. When the owner's agent is gpg-agent, a
 //     locked key is refused rather than unlocked, because gpg-agent would
 //     ask for its passphrase on the owner's desktop;
-//   - refuses to sign git commits, which will need a grant of their own;
+//   - never signs git commits or tags with the owner's keys. With the sign
+//     grant it offers the agent's own signing key too, and signs git's
+//     commits and tags with it, and nothing else;
 //   - refuses everything else: adding, removing, locking or unlocking keys,
 //     and protocol extensions.
 //
@@ -18,6 +20,7 @@ package sshfilter
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -33,6 +36,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"smith/internal/signing"
 )
 
 // The ssh agent protocol's messages used here (draft-miller-ssh-agent).
@@ -41,6 +46,7 @@ const (
 	requestIdentities = 11
 	identitiesAnswer  = 12
 	signRequest       = 13
+	signResponse      = 14
 	maxMessage        = 256 * 1024
 )
 
@@ -65,7 +71,23 @@ type Filter struct {
 	// KeyStates returns gpg-agent's view of its keys by fingerprint, or
 	// nil when the owner's agent is not gpg-agent.
 	KeyStates func(upstream string) map[string]KeyState
-	Log       *log.Logger
+	// Signing returns the agent's own signing key while the sign grant
+	// stands, and nil without it.
+	Signing func() (ed25519.PrivateKey, error)
+	Log     *log.Logger
+}
+
+// ownKey is the agent's own signing key, or nil.
+func (f *Filter) ownKey() ed25519.PrivateKey {
+	if f.Signing == nil {
+		return nil
+	}
+	key, err := f.Signing()
+	if err != nil {
+		f.Log.Printf("the agent's own signing key is not offered: %v", err)
+		return nil
+	}
+	return key
 }
 
 // Serve answers connections on l until it is closed.
@@ -224,39 +246,10 @@ func (f *Filter) ask(upstream string, msg []byte) ([]byte, error) {
 }
 
 func (f *Filter) identities(msg []byte) []byte {
-	empty := []byte{identitiesAnswer, 0, 0, 0, 0}
-	granted := f.granted()
-	if len(granted) == 0 {
-		return empty
-	}
-	upstream, err := f.Upstream()
-	if err != nil {
-		f.Log.Printf("no keys listed: %v", err)
-		return empty
-	}
-	answer, err := f.ask(upstream, msg)
-	if err != nil || len(answer) < 5 || answer[0] != identitiesAnswer {
-		f.Log.Printf("no keys listed: the owner's ssh agent did not answer (%v)", err)
-		return empty
-	}
-	n := binary.BigEndian.Uint32(answer[1:5])
-	rest := answer[5:]
-	var keep [][]byte
-	for range n {
-		blob, r, ok := parseString(rest)
-		if !ok {
-			f.Log.Print("no keys listed: a malformed answer from the owner's ssh agent")
-			return empty
-		}
-		comment, r, ok := parseString(r)
-		if !ok {
-			f.Log.Print("no keys listed: a malformed answer from the owner's ssh agent")
-			return empty
-		}
-		rest = r
-		if _, ok := granted[string(blob)]; ok {
-			keep = append(keep, append(sshString(blob), sshString(comment)...))
-		}
+	keep := f.ownersKeys(msg)
+	if own := f.ownKey(); own != nil {
+		blob := signing.Blob(own.Public().(ed25519.PublicKey))
+		keep = append(keep, append(sshString(blob), sshString([]byte("this agent's own signing key"))...))
 	}
 	out := []byte{identitiesAnswer}
 	out = binary.BigEndian.AppendUint32(out, uint32(len(keep)))
@@ -264,6 +257,45 @@ func (f *Filter) identities(msg []byte) []byte {
 		out = append(out, k...)
 	}
 	return out
+}
+
+// ownersKeys lists the granted keys the owner's agent holds, each as the
+// agent lists it, or nothing if it cannot.
+func (f *Filter) ownersKeys(msg []byte) [][]byte {
+	granted := f.granted()
+	if len(granted) == 0 {
+		return nil
+	}
+	upstream, err := f.Upstream()
+	if err != nil {
+		f.Log.Printf("none of the owner's keys listed: %v", err)
+		return nil
+	}
+	answer, err := f.ask(upstream, msg)
+	if err != nil || len(answer) < 5 || answer[0] != identitiesAnswer {
+		f.Log.Printf("none of the owner's keys listed: the owner's ssh agent did not answer (%v)", err)
+		return nil
+	}
+	n := binary.BigEndian.Uint32(answer[1:5])
+	rest := answer[5:]
+	var keep [][]byte
+	for range n {
+		blob, r, ok := parseString(rest)
+		if !ok {
+			f.Log.Print("none of the owner's keys listed: a malformed answer from the owner's ssh agent")
+			return nil
+		}
+		comment, r, ok := parseString(r)
+		if !ok {
+			f.Log.Print("none of the owner's keys listed: a malformed answer from the owner's ssh agent")
+			return nil
+		}
+		rest = r
+		if _, ok := granted[string(blob)]; ok {
+			keep = append(keep, append(sshString(blob), sshString(comment)...))
+		}
+	}
+	return keep
 }
 
 func (f *Filter) sign(msg []byte) []byte {
@@ -278,13 +310,22 @@ func (f *Filter) sign(msg []byte) []byte {
 		return []byte{agentFailure}
 	}
 	fpr := Fingerprint(blob)
+	ns, isSig := sshsigNamespace(data)
+	if own := f.ownKey(); own != nil && bytes.Equal(blob, signing.Blob(own.Public().(ed25519.PublicKey))) {
+		if !isSig || ns != "git" {
+			f.Log.Printf("refused to sign with the agent's own key (%s): it signs only git's commits and tags", fpr)
+			return []byte{agentFailure}
+		}
+		f.Log.Printf("signed a git commit or tag with the agent's own key (%s)", fpr)
+		return append([]byte{signResponse}, sshString(signing.Sign(own, data))...)
+	}
 	name, granted := f.granted()[string(blob)]
 	if !granted {
 		f.Log.Printf("refused to sign with %s: it is not granted to this agent", fpr)
 		return []byte{agentFailure}
 	}
-	if ns, ok := sshsigNamespace(data); ok && ns == "git" {
-		f.Log.Printf("refused to sign a git commit with %s (%s): signing commits needs a grant of its own, which comes later", name, fpr)
+	if isSig && ns == "git" {
+		f.Log.Printf("refused to sign a git commit or tag with %s (%s): the agent signs those only with its own key, given by the sign grant", name, fpr)
 		return []byte{agentFailure}
 	}
 	upstream, err := f.Upstream()

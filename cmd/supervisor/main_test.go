@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"smith/internal/box"
 )
 
 // When OpenCode stops by itself the supervisor starts it again; asked to
@@ -125,4 +127,29 @@ func (l *lockedBuilder) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.b.String()
+}
+
+// The owner's shell runs as the agent's commands run: bash, by its name in
+// the box, under OpenCode's restriction, in the agent's folder, loading the
+// granted variables, with the environment it is given and a prompt that
+// names the agent's box.
+func TestTheShellRunsAsTheAgentsCommandsDo(t *testing.T) {
+	env := []string{"PATH=/usr/bin:/bin", "HOME=/home/o"}
+	cmd := shellCommand("/usr/lib/x/restrict", "/home/o/work", "alice", env)("xterm-256color")
+	if cmd.Path != "/usr/lib/x/restrict" || strings.Join(cmd.Args[1:], " ") != "opencode -- bash --rcfile "+box.EnvFile+" -i" {
+		t.Fatalf("command %s %q", cmd.Path, cmd.Args)
+	}
+	if cmd.Dir != "/home/o/work" {
+		t.Fatalf("folder %q", cmd.Dir)
+	}
+	want := []string{"PATH=/usr/bin:/bin", "HOME=/home/o", "TERM=xterm-256color", `PS1=[alice's box] \w \$ `}
+	if strings.Join(cmd.Env, "|") != strings.Join(want, "|") {
+		t.Fatalf("environment %q", cmd.Env)
+	}
+	// Each terminal gets its own command, and the environment given is not
+	// changed.
+	shellCommand("/r", "/w", "alice", env)("vt100")
+	if len(env) != 2 {
+		t.Fatalf("the given environment changed: %q", env)
+	}
 }
