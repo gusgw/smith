@@ -24,6 +24,10 @@ type Pending struct {
 	Created   time.Time  `json:"created"`
 	Reminded  int        `json:"reminded"`
 	Questions []Question `json:"questions,omitempty"`
+	// PollSecret is what the ids of the request's poll's choices carry,
+	// and Poll the poll's event; both are empty until a poll is posted.
+	PollSecret string `json:"poll_secret,omitempty"`
+	Poll       string `json:"poll,omitempty"`
 }
 
 // Allowed is a command allowed with "run CODE" until the box stops, for 12

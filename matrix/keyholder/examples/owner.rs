@@ -21,6 +21,11 @@
 //!     {"cmd":"wait_message","room":"!r","from":"@a","timeout":120}
 //!                                     -> {"event":"$e","body":"...","edits":"$x",
 //!                                         "file":{"name","size","sha256","text"}}
+//!     {"cmd":"wait_poll","room":"!r","from":"@a","timeout":120}
+//!                                     -> {"event":"$p","question":"...",
+//!                                         "answers":[{"id","text"}]}
+//!     {"cmd":"vote","room":"!r","poll":"$p","answer":"ID"} -> {"event":"$e"}
+//!     {"cmd":"wait_poll_end","poll":"$p","timeout":120} -> {"ended":true}
 //!     {"cmd":"devices","user":"@a"}                   -> {"devices":[...]}
 //!     {"cmd":"logout"}                                -> {"logged_out":true}
 //!     {"cmd":"quit"}
@@ -44,7 +49,14 @@ use matrix_sdk::{
     ruma::{
         OwnedRoomId, OwnedUserId,
         api::client::uiaa,
-        events::room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
+        events::{
+            poll::{
+                unstable_end::OriginalSyncUnstablePollEndEvent,
+                unstable_response::UnstablePollResponseEventContent,
+                unstable_start::OriginalSyncUnstablePollStartEvent,
+            },
+            room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
+        },
     },
 };
 use serde_json::{Value, json};
@@ -54,6 +66,14 @@ use tokio::{
 };
 
 const WAIT: Duration = Duration::from_secs(120);
+
+/// Polls posted to the owner, oldest first, and the event ids of polls
+/// ended.
+#[derive(Clone, Default)]
+struct Polls {
+    started: Arc<Mutex<VecDeque<Value>>>,
+    ended: Arc<Mutex<Vec<String>>>,
+}
 
 #[derive(Clone)]
 struct Seen {
@@ -175,6 +195,36 @@ async fn main() -> Result<()> {
         }
     }
     let seen: Arc<Mutex<VecDeque<Seen>>> = Arc::default();
+    // Polls as Element shows them, and the polls ended.
+    let polls = Polls::default();
+    let p = polls.clone();
+    client.add_event_handler(move |ev: OriginalSyncUnstablePollStartEvent, room: Room| {
+        let p = p.clone();
+        async move {
+            let start = ev.content.poll_start();
+            let answers: Vec<Value> = start
+                .answers
+                .iter()
+                .map(|a| json!({"id": a.id, "text": a.text}))
+                .collect();
+            p.started
+                .lock()
+                .await
+                .push_back(json!({"room": room.room_id(),
+                    "sender": ev.sender, "event": ev.event_id,
+                    "question": start.question.text, "answers": answers}));
+        }
+    });
+    let p = polls.clone();
+    client.add_event_handler(move |ev: OriginalSyncUnstablePollEndEvent| {
+        let p = p.clone();
+        async move {
+            p.ended
+                .lock()
+                .await
+                .push(ev.content.relates_to.event_id.to_string());
+        }
+    });
     let s = seen.clone();
     client.add_event_handler(
         move |ev: OriginalSyncRoomMessageEvent, room: Room, client: Client| {
@@ -256,7 +306,7 @@ async fn main() -> Result<()> {
                 continue;
             }
         };
-        let answer = handle(&client, &seen, &mut pending, &cmd).await;
+        let answer = handle(&client, &seen, &polls, &mut pending, &cmd).await;
         match answer {
             Ok(Some(v)) => println!("{v}"),
             Ok(None) => break,
@@ -284,6 +334,7 @@ async fn room(client: &Client, id: &str) -> Result<Room> {
 async fn handle(
     client: &Client,
     seen: &Arc<Mutex<VecDeque<Seen>>>,
+    polls: &Polls,
     pending: &mut Option<SasVerification>,
     cmd: &Value,
 ) -> Result<Option<Value>> {
@@ -422,6 +473,50 @@ async fn handle(
                         let m = q.remove(i).unwrap();
                         break json!({"event": m.event, "body": m.body, "edits": m.edits, "file": m.file});
                     }
+                }
+                if tokio::time::Instant::now() > deadline {
+                    break json!({"timeout": true});
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        "wait_poll" => {
+            let room_id = field(cmd, "room")?.to_string();
+            let from = field(cmd, "from")?.to_string();
+            let secs = cmd["timeout"].as_u64().unwrap_or(120);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+            loop {
+                {
+                    let mut q = polls.started.lock().await;
+                    if let Some(i) = q
+                        .iter()
+                        .position(|p| p["room"] == room_id.as_str() && p["sender"] == from.as_str())
+                    {
+                        break q.remove(i).unwrap();
+                    }
+                }
+                if tokio::time::Instant::now() > deadline {
+                    break json!({"timeout": true});
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        // A vote as Element X casts one, through the same library.
+        "vote" => {
+            let r = room(client, field(cmd, "room")?).await?;
+            let content = UnstablePollResponseEventContent::new(
+                vec![field(cmd, "answer")?.to_string()],
+                field(cmd, "poll")?.try_into()?,
+            );
+            json!({"event": r.send(content).await?.response.event_id})
+        }
+        "wait_poll_end" => {
+            let poll = field(cmd, "poll")?.to_string();
+            let secs = cmd["timeout"].as_u64().unwrap_or(120);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+            loop {
+                if polls.ended.lock().await.contains(&poll) {
+                    break json!({"ended": true});
                 }
                 if tokio::time::Instant::now() > deadline {
                     break json!({"timeout": true});

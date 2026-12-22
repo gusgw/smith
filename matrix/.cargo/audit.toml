@@ -1,11 +1,5 @@
-# Exceptions to cargo audit, each with its reason.
+# Exceptions to cargo audit, each with its reason. None at present: the last,
+# RUSTSEC-2026-0459 in SQLite, was cleared when matrix-sdk moved to 0.20.1 on
+# 22 December 2026, which builds SQLite 3.54.1.
 [advisories]
-ignore = [
-    # 9 November 2026: SQLite before 3.54.0 can return stale memory when it
-    # opens a database whose write-ahead log a less trusted party wrote. The
-    # key holder opens only its own stores, in a folder only its account and
-    # root can write. The fix needs rusqlite 0.41, and matrix-sdk-sqlite
-    # 0.19.1, pinned, requires rusqlite 0.40. Remove this when matrix-sdk
-    # moves to rusqlite 0.41 and the failure tests pass on it.
-    "RUSTSEC-2026-0459",
-]
+ignore = []

@@ -20,6 +20,12 @@
         },
         {
           "$ref": "#/$defs/send_file"
+        },
+        {
+          "$ref": "#/$defs/send_poll"
+        },
+        {
+          "$ref": "#/$defs/end_poll"
         }
       ]
     },
@@ -200,6 +206,102 @@
       ],
       "additionalProperties": true
     },
+    "send_poll": {
+      "title": "send_poll",
+      "description": "Post a poll whose choices answer a request, in a granted room. Sent once per request id, however often it is asked, and answered with sent or send_failed. A key holder that cannot post polls answers unknown_type.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "send_poll"
+        },
+        "request": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "The bridge's id for this request; the key holder echoes it."
+        },
+        "room": {
+          "type": "string",
+          "description": "The room id, such as !abc:example.org."
+        },
+        "body": {
+          "type": "string",
+          "description": "The poll as plain text, for a client that cannot show polls."
+        },
+        "question": {
+          "type": "string",
+          "description": "The poll's question."
+        },
+        "answers": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "description": "The choices, each with an id that comes back in a vote, and the text shown.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "text"
+            ],
+            "additionalProperties": true
+          }
+        }
+      },
+      "required": [
+        "type",
+        "request",
+        "room",
+        "body",
+        "question",
+        "answers"
+      ],
+      "additionalProperties": true
+    },
+    "end_poll": {
+      "title": "end_poll",
+      "description": "End a poll the agent posted, so that no more votes are taken. Sent once per request id, and answered with sent or send_failed.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "end_poll"
+        },
+        "request": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "The bridge's id for this request; the key holder echoes it."
+        },
+        "room": {
+          "type": "string",
+          "description": "The room id, such as !abc:example.org."
+        },
+        "poll": {
+          "type": "string",
+          "description": "The event id of the poll."
+        },
+        "body": {
+          "type": "string",
+          "description": "Words saying how the poll ended, for a client that cannot show polls."
+        }
+      },
+      "required": [
+        "type",
+        "request",
+        "room",
+        "poll",
+        "body"
+      ],
+      "additionalProperties": true
+    },
     "welcome": {
       "title": "welcome",
       "description": "The handshake succeeded.",
@@ -296,6 +398,14 @@
             "size"
           ],
           "additionalProperties": true
+        },
+        "vote": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "When the message is a vote in a poll, the ids of the choices made, read from inside the encryption. The content is then the vote's, and its link to the poll, which is not encrypted, means nothing."
         }
       },
       "required": [

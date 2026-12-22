@@ -88,6 +88,14 @@ own user id inside a user namespace.
   verified sessions. If someone joins the room, the room's settings or
   anyone's power change, or you reset your identity, the agent holds your
   messages and acts on nothing until you look at the change at the terminal.
+- **Answers by poll.** A vote in a request's poll counts only if it comes from
+  one of your verified sessions, encrypted, as a message must. Matrix leaves
+  outside the encryption the link from a vote to its poll, so smith never
+  reads it: each choice carries a secret of that request's own, 32 random
+  hexadecimal digits that nobody types and the homeserver never sees, and the
+  vote's encrypted content must name it. A forged poll cannot guess it, and a
+  vote can answer only the request whose poll offered it. A reaction, which
+  carries its answer outside the encryption, never counts.
 - **What the homeserver sees.** The homeserver cannot read the messages, but
   it sees who talks to whom, when, and how much. smith is tested against a
   homeserver that drops, delays, repeats and alters messages.

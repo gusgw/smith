@@ -679,9 +679,9 @@ async fn the_owners_identity_reset() -> anyhow::Result<()> {
         s.owner.password.clone(),
     );
     if let matrix_sdk::encryption::CrossSigningResetAuthType::Uiaa(info) = handle.auth_type() {
-        pw.session = info.session.clone();
+        pw.session = Some(info.session().to_owned());
     }
-    handle.reset(Some(uiaa::AuthData::Password(pw))).await?;
+    handle.reset(uiaa::AuthData::Password(pw)).await?;
     eprintln!("identity reset");
     s.owner.send(&s.room, "after the reset").await?;
     let held = kh.expect("held").await?;
@@ -921,6 +921,123 @@ async fn forged_relations_and_reactions_from_the_homeserver() -> anyhow::Result<
             "{m}"
         );
         proxy.clear().await?;
+    }
+    kh.quiet(QUICK).await
+}
+
+/// A poll the bridge asks for is posted encrypted, and a vote in it comes
+/// back as a message naming the choice, read from inside the encryption:
+/// Element's form and the stable one alike. A vote with no choice, or one
+/// not encrypted, is passed over. Ending the poll posts its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vote_in_a_poll_names_its_choice() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let (s, mut kh) = setup(&url, &url, &[]).await?;
+    let secret = "0123456789abcdef0123456789abcdef";
+    let (yes, no) = (format!("{secret}-yes"), format!("{secret}-no"));
+    kh.write(
+        json!({"type": "send_poll", "request": "poll-1", "room": s.room,
+        "body": "Permission KX: answer yes KX or no KX.", "question": "Permission KX: shell ls",
+        "answers": [{"id": yes, "text": "Allow once"}, {"id": no, "text": "Refuse"}]}),
+    )
+    .await?;
+    let poll = kh.expect("sent").await?["event_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let start = s.owner.read(&s.room, &poll.as_str().try_into()?).await?;
+    let block = &start["org.matrix.msc3381.poll.start"];
+    assert_eq!(block["answers"][0]["id"], yes.as_str(), "{start}");
+    assert_eq!(block["answers"][1]["org.matrix.msc1767.text"], "Refuse");
+    assert_eq!(
+        block["question"]["org.matrix.msc1767.text"],
+        "Permission KX: shell ls"
+    );
+    assert_eq!(
+        start["org.matrix.msc1767.text"],
+        "Permission KX: answer yes KX or no KX."
+    );
+
+    // As Element Web and Element X vote, then as the stable form does.
+    let relation = json!({"rel_type": "m.reference", "event_id": poll});
+    s.owner
+        .send_event(&s.room, "org.matrix.msc3381.poll.response",
+            json!({"org.matrix.msc3381.poll.response": {"answers": [yes]}, "m.relates_to": relation}))
+        .await?;
+    let m = kh.expect("message").await?;
+    assert_eq!(m["vote"], json!([yes]), "{m}");
+    assert_eq!(m["device"], s.owner.device_id().as_str());
+    kh.ack(&m["event_id"]).await?;
+    s.owner
+        .send_event(
+            &s.room,
+            "m.poll.response",
+            json!({"m.selections": [no], "m.relates_to": relation}),
+        )
+        .await?;
+    let m = kh.expect("message").await?;
+    assert_eq!(m["vote"], json!([no]), "{m}");
+    kh.ack(&m["event_id"]).await?;
+
+    // A vote taken back, a choice that is not text, and a vote sent without
+    // encryption are passed over; the next message comes through.
+    s.owner
+        .send_event(
+            &s.room,
+            "org.matrix.msc3381.poll.response",
+            json!({"org.matrix.msc3381.poll.response": {"answers": []}, "m.relates_to": relation}),
+        )
+        .await?;
+    s.owner
+        .send_event(
+            &s.room,
+            "m.poll.response",
+            json!({"m.selections": [7], "m.relates_to": relation}),
+        )
+        .await?;
+    s.owner
+        .send_unencrypted_event(&s.room, "org.matrix.msc3381.poll.response",
+            json!({"org.matrix.msc3381.poll.response": {"answers": [yes]}, "m.relates_to": relation}))
+        .await?;
+    s.owner.send(&s.room, "after the votes").await?;
+    kh.take("after the votes").await?;
+
+    kh.write(
+        json!({"type": "end_poll", "request": "endpoll-1", "room": s.room,
+        "poll": poll, "body": "Permission KX: shell ls — allowed once."}),
+    )
+    .await?;
+    let end = kh.expect("sent").await?["event_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let end = s.owner.read(&s.room, &end.as_str().try_into()?).await?;
+    assert!(end.get("org.matrix.msc3381.poll.end").is_some(), "{end}");
+    assert_eq!(end["m.relates_to"]["event_id"], poll.as_str());
+
+    // A poll the library would not post is refused for good.
+    for (answers, reason) in [
+        (
+            json!([{"id": yes, "text": "a"}, {"id": yes, "text": "b"}]),
+            "a poll needs a question and choices with different ids",
+        ),
+        (
+            json!(
+                (0..21)
+                    .map(|i| json!({"id": format!("c{i}"), "text": "c"}))
+                    .collect::<Vec<_>>()
+            ),
+            "a poll has 1 to 20 choices",
+        ),
+    ] {
+        kh.write(json!({"type": "send_poll", "request": format!("bad-{reason}").chars().take(60).collect::<String>(),
+            "room": s.room, "body": "b", "question": "q", "answers": answers}))
+            .await?;
+        let failed = kh.expect("send_failed").await?;
+        assert_eq!(failed["reason"], reason);
+        assert_eq!(failed["retry"], false);
     }
     kh.quiet(QUICK).await
 }

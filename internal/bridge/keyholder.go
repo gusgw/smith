@@ -173,6 +173,37 @@ func (k *KeyHolder) SendFile(ctx context.Context, s khproto.SendFile) (string, e
 	return "", fmt.Errorf("unexpected answer %T", reply)
 }
 
+// SendPoll posts a poll and returns its event id. A key holder that cannot
+// post polls answers with an Error whose code is unknown_type.
+func (k *KeyHolder) SendPoll(ctx context.Context, s khproto.SendPoll) (string, error) {
+	reply, err := k.call(ctx, s.Request, s)
+	if err != nil {
+		return "", err
+	}
+	return sentID(reply)
+}
+
+// EndPoll ends a poll the agent posted.
+func (k *KeyHolder) EndPoll(ctx context.Context, s khproto.EndPoll) (string, error) {
+	reply, err := k.call(ctx, s.Request, s)
+	if err != nil {
+		return "", err
+	}
+	return sentID(reply)
+}
+
+func sentID(reply any) (string, error) {
+	switch m := reply.(type) {
+	case *khproto.Sent:
+		return m.EventID, nil
+	case *khproto.SendFailed:
+		return "", &SendError{Reason: m.Reason, Retry: m.Retry}
+	case *khproto.Error:
+		return "", m
+	}
+	return "", fmt.Errorf("unexpected answer %T", reply)
+}
+
 // Status asks for the key holder's state.
 func (k *KeyHolder) Status(ctx context.Context, request string) (*khproto.Status, error) {
 	reply, err := k.call(ctx, request, khproto.GetStatus{Request: request})

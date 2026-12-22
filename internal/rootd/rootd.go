@@ -249,8 +249,33 @@ func (s *Server) writeAgent(a Agent) error {
 }
 
 // Agent names are short, so that their accounts fit the 32 characters
-// account names allow.
-var agentName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,19}$`)
+// account names allow. The box's machine and host name is the agent's name
+// after the program's and a dot (name.Machine), which systemd-nspawn checks
+// as a host name (hostname_is_valid in systemd's
+// src/basic/hostname-util.c): each part may begin with a digit but may not
+// end with a hyphen. A name must also hold a letter, because a host name's
+// last part should not be all digits.
+var (
+	agentName   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,18}[a-z0-9])?$`)
+	agentLetter = regexp.MustCompile(`[a-z]`)
+	// knownName is the looser form an existing agent's name is read in, so
+	// that one made under an earlier rule, such as a name ending in a
+	// hyphen, can still be seen and removed.
+	knownName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,19}$`)
+)
+
+// nameProblem says why a is not an agent name, or nothing if it is one. A
+// name refused only for its capitals is offered in lower case.
+func nameProblem(a string) string {
+	if agentName.MatchString(a) && agentLetter.MatchString(a) {
+		return ""
+	}
+	why := fmt.Sprintf("%q is not an agent name: up to 20 lower-case letters, digits and dashes, beginning and ending with a letter or digit, with at least one letter", a)
+	if lower := strings.ToLower(a); lower != a && nameProblem(lower) == "" {
+		why += fmt.Sprintf("; %q would do", lower)
+	}
+	return why
+}
 
 func (s *Server) agentDir(a string) string { return filepath.Join(s.StateDir, "agents", a) }
 
@@ -276,8 +301,8 @@ func (s *Server) record(a string) *grants.Record {
 }
 
 func (s *Server) readAgent(a string) (*Agent, error) {
-	if !agentName.MatchString(a) {
-		return nil, fmt.Errorf("%q is not an agent name: lower-case letters, digits and dashes", a)
+	if !knownName.MatchString(a) {
+		return nil, errors.New(nameProblem(a))
 	}
 	b, err := os.ReadFile(filepath.Join(s.agentDir(a), "agent.json"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -300,8 +325,8 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		return Response{OK: true, Version: version.Version}
 
 	case "new":
-		if !agentName.MatchString(r.Agent) {
-			return fail("%q is not an agent name: lower-case letters, digits and dashes, starting with a letter", r.Agent)
+		if p := nameProblem(r.Agent); p != "" {
+			return fail("%s", p)
 		}
 		if _, err := os.Stat(s.agentDir(r.Agent)); err == nil {
 			return fail("there is already an agent called %s", r.Agent)

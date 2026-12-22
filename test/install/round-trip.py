@@ -565,6 +565,56 @@ def a_file(m, owner, room, name, mport):
     post({"fallback": ANSWER})
 
 
+def a_vote(m, owner, room, name, mport):
+    """The agent asks to force a push. The request is followed by a poll,
+    and the owner taps "Allow once", as in Element X: the command runs, the
+    request says it was allowed once, and the poll is ended. Nothing is
+    checked if the installed release posts no polls."""
+    _, out = m.sh(f"{name} --version")
+    ver = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+    if not ver or tuple(map(int, ver.groups())) < (0, 2, 13):
+        log("this release posts no polls; no vote is tried")
+        return
+    standin = f"http://127.0.0.1:{mport}/_standin/"
+
+    def post(s):
+        urllib.request.urlopen(urllib.request.Request(standin + "script", data=json.dumps(s).encode(), method="POST",
+                                                      headers={"Content-Type": "application/json"}), timeout=30).read()
+    post({"replies": [{"tool_calls": [{"name": "shell", "arguments": {
+        "command": "git push --force origin main; echo pushed-$((40 + 2))", "description": "force the push"}}]}],
+        "fallback": ANSWER})
+    while not owner.cmd(cmd="wait_message", room=room, **{"from": AGENT_ID}, timeout=3).get("timeout"):
+        pass
+    owner.cmd(cmd="send", room=room, text="force the push")
+    req = owner.cmd(cmd="wait_message", room=room, **{"from": AGENT_ID}, timeout=300)
+    code = re.search(r"Permission needed \(code ([A-Z]{2})\)", req.get("body", ""))
+    poll = owner.cmd(cmd="wait_poll", room=room, **{"from": AGENT_ID}, timeout=120)
+    texts = [a.get("text") for a in poll.get("answers", [])]
+    if not check("a permission request is followed by a poll of its answers",
+                 code and texts[:1] == ["Allow once"] and texts[-1:] == ["Refuse"]
+                 and poll.get("question", "").startswith(f"Permission {code.group(1)}: shell git push --force"),
+                 (req, poll)):
+        post({"fallback": ANSWER})
+        return
+    allow = next(a["id"] for a in poll["answers"] if a["text"] == "Allow once")
+    owner.cmd(cmd="vote", room=room, poll=poll["event"], answer=allow)
+    edited, answered = None, False
+    for _ in range(4):
+        ans = owner.cmd(cmd="wait_message", room=room, **{"from": AGENT_ID}, timeout=300)
+        if ans.get("edits") == req.get("event"):
+            edited = ans.get("body", "")
+        answered = answered or ANSWER in ans.get("body", "")
+        if ans.get("timeout") or (edited and answered):
+            break
+    with urllib.request.urlopen(standin + "requests", timeout=30) as r:
+        seen = r.read().decode()
+    check("a vote allows the command once: it runs, and the request says so",
+          edited and edited.endswith("allowed once.") and answered and "pushed-42" in seen, (edited, tool_results(seen)))
+    ended = owner.cmd(cmd="wait_poll_end", poll=poll["event"], timeout=60)
+    check("the poll is ended once the request is answered", ended.get("ended"), ended)
+    post({"fallback": ANSWER})
+
+
 def remake(m, owner, server, name, made):
     """Removes the agent and makes it again with the same name, folder and
     Matrix account, as after removing it by mistake, typing the password and
@@ -731,6 +781,7 @@ def main():
         elif room:
             a_file(m, owner, room, name, mport)
         if room:
+            a_vote(m, owner, room, name, mport)
             a_planted_plugin(m, owner, room, name, mport, a.keys)
             a_shell(m, name, a.keys)
             a_signed_commit(m, name, a.keys)

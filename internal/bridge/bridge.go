@@ -30,6 +30,8 @@ import (
 type Room interface {
 	Send(ctx context.Context, s khproto.Send) (string, error)
 	SendFile(ctx context.Context, s khproto.SendFile) (string, error)
+	SendPoll(ctx context.Context, s khproto.SendPoll) (string, error)
+	EndPoll(ctx context.Context, s khproto.EndPoll) (string, error)
 }
 
 // Config describes the agent the bridge serves.
@@ -102,8 +104,10 @@ type Bridge struct {
 	judge   Judge
 	records *Records
 
-	mu      sync.Mutex // guards state, room, replied, unacked, repeats and the rules' record
-	room    Room
+	mu   sync.Mutex // guards state, room, noPolls, replied, unacked, repeats and the rules' record
+	room Room
+	// noPolls is set when the key holder cannot post polls.
+	noPolls bool
 	replied bool
 	// unacked is set from handing a message from a room to the agent until
 	// it is safely accepted and acknowledged; replies wait for it.
@@ -160,7 +164,7 @@ func (b *Bridge) SetOwner(owner string) {
 func (b *Bridge) SetRoom(r Room) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.room = r
+	b.room, b.noPolls = r, false
 }
 
 func (b *Bridge) send(ctx context.Context, s khproto.Send) (string, error) {
@@ -267,6 +271,18 @@ func (b *Bridge) HandleMessage(ctx context.Context, m *khproto.Message) error {
 	if err != nil {
 		return err
 	}
+	// A vote in a request's poll answers that request and nothing else.
+	// It waits in a backlog as a typed answer would.
+	if m.Vote != nil {
+		if len(m.Vote) == 0 {
+			log.Printf("passed over %s: a vote with no choice", m.EventID)
+			return nil
+		}
+		if kept, err := b.keepBack(ctx, m, "", false); kept || err != nil {
+			return err
+		}
+		return b.pass(ctx, m, "", false)
+	}
 	// Only the owner's own typed words can be a command or an answer: a
 	// file's caption never is, nor what a machine heard in a recording.
 	var body string
@@ -298,6 +314,9 @@ func (b *Bridge) HandleMessage(ctx context.Context, m *khproto.Message) error {
 // pass acts on a message as it arrives: a command or an answer is carried
 // out, and anything else becomes a prompt for the agent.
 func (b *Bridge) pass(ctx context.Context, m *khproto.Message, body string, promptOnly bool) error {
+	if m.Vote != nil {
+		return b.vote(ctx, m)
+	}
 	if !promptOnly {
 		if handled, err := b.command(ctx, m, body); handled || err != nil {
 			return err
@@ -534,12 +553,14 @@ func (b *Bridge) settle(ctx context.Context, p *Pending, outcome string, err err
 	b.update(ctx, p, outcome)
 }
 
-// update edits a request's message to show how it was settled.
+// update ends a request's poll and edits its message to show how it was
+// settled.
 func (b *Bridge) update(ctx context.Context, p *Pending, outcome string) {
+	body := fmt.Sprintf("%s — %s.", p.Summary, outcome)
+	b.endPoll(ctx, p, body)
 	if p.Posted == "" {
 		return
 	}
-	body := fmt.Sprintf("%s — %s.", p.Summary, outcome)
 	if _, err := b.send(ctx, khproto.Send{Request: "settled-" + p.Code, Room: p.Room, Body: body, Replaces: p.Posted}); err != nil {
 		log.Printf("updating the message for %s: %v", p.Code, err)
 	}
@@ -718,6 +739,7 @@ func (b *Bridge) post(ctx context.Context, p *Pending, r Request) {
 	p.Posted = id
 	b.state.Save()
 	b.mu.Unlock()
+	b.offerPoll(ctx, p, &r)
 }
 
 func summary(code string, r Request) string {

@@ -166,9 +166,42 @@ type fakeRoom struct {
 	mu    sync.Mutex
 	sends []khproto.Send
 	files []khproto.SendFile
+	polls []khproto.SendPoll
+	ends  []khproto.EndPoll
 	ids   map[string]string
 	// fileErr, if set, is how the next file's sending fails.
 	fileErr error
+	// noPolls answers polls as a key holder that cannot post them.
+	noPolls bool
+}
+
+func (r *fakeRoom) id(request string) string {
+	if r.ids == nil {
+		r.ids = map[string]string{}
+	}
+	if id, ok := r.ids[request]; ok {
+		return id
+	}
+	id := fmt.Sprintf("$out%d", len(r.ids)+1)
+	r.ids[request] = id
+	return id
+}
+
+func (r *fakeRoom) SendPoll(_ context.Context, s khproto.SendPoll) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.noPolls {
+		return "", &khproto.Error{Code: khproto.CodeUnknownType, Message: "unknown message type send_poll", Request: s.Request}
+	}
+	r.polls = append(r.polls, s)
+	return r.id(s.Request), nil
+}
+
+func (r *fakeRoom) EndPoll(_ context.Context, s khproto.EndPoll) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ends = append(r.ends, s)
+	return r.id(s.Request), nil
 }
 
 func (r *fakeRoom) SendFile(_ context.Context, s khproto.SendFile) (string, error) {

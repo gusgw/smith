@@ -19,13 +19,18 @@ type Fake struct {
 	Path    string
 	Welcome khproto.Welcome
 
-	ln      net.Listener
-	mu      sync.Mutex
-	cond    *sync.Cond
-	queue   []khproto.Message // not yet acknowledged, in order
-	acks    []string
-	sends   []khproto.Send
-	files   []khproto.SendFile
+	ln    net.Listener
+	mu    sync.Mutex
+	cond  *sync.Cond
+	queue []khproto.Message // not yet acknowledged, in order
+	acks  []string
+	sends []khproto.Send
+	files []khproto.SendFile
+	polls []khproto.SendPoll
+	ends  []khproto.EndPoll
+	// NoPolls makes the fake answer polls as a key holder that cannot
+	// post them.
+	NoPolls bool
 	sent    map[string]string             // request id to event id
 	fail    map[string]khproto.SendFailed // request id to its next failure
 	status  khproto.Status
@@ -96,6 +101,20 @@ func (f *Fake) Sends() []khproto.Send {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]khproto.Send(nil), f.sends...)
+}
+
+// Polls returns the polls the bridge has asked for, and Ends the polls it
+// has asked to end.
+func (f *Fake) Polls() []khproto.SendPoll {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]khproto.SendPoll(nil), f.polls...)
+}
+
+func (f *Fake) Ends() []khproto.EndPoll {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]khproto.EndPoll(nil), f.ends...)
 }
 
 // DropConnection closes the current connection, as a crash would.
@@ -203,6 +222,23 @@ func (f *Fake) serve(c net.Conn, gen int) {
 			f.mu.Unlock()
 			// Answered as a send is: once for a request, to a granted room.
 			conn.Write(f.send(khproto.Send{Request: m.Request, Room: m.Room, Body: m.Name}))
+		case *khproto.SendPoll:
+			f.mu.Lock()
+			old := f.NoPolls
+			if !old {
+				f.polls = append(f.polls, *m)
+			}
+			f.mu.Unlock()
+			if old {
+				conn.Write(khproto.Error{Code: khproto.CodeUnknownType, Message: "unknown message type send_poll", Request: m.Request})
+				continue
+			}
+			conn.Write(f.post(m.Request, m.Room))
+		case *khproto.EndPoll:
+			f.mu.Lock()
+			f.ends = append(f.ends, *m)
+			f.mu.Unlock()
+			conn.Write(f.post(m.Request, m.Room))
 		case *khproto.GetStatus:
 			f.mu.Lock()
 			s := f.status
@@ -254,8 +290,17 @@ func (f *Fake) deliver(conn *khproto.Conn, acked <-chan string, done <-chan stru
 
 func (f *Fake) send(s khproto.Send) any {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.sends = append(f.sends, s)
+	f.mu.Unlock()
+	return f.post(s.Request, s.Room)
+}
+
+// post answers a request to post something: once for a request id, and
+// only to a granted room.
+func (f *Fake) post(request, room string) any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := khproto.Send{Request: request, Room: room}
 	if fail, ok := f.fail[s.Request]; ok {
 		delete(f.fail, s.Request)
 		return fail

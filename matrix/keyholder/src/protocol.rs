@@ -38,6 +38,22 @@ pub enum FromBridge {
     GetStatus {
         request: String,
     },
+    /// Post a poll whose choices answer a request: `body` is the text
+    /// shown by a client that cannot show polls.
+    SendPoll {
+        request: String,
+        room: String,
+        body: String,
+        question: String,
+        answers: Vec<PollAnswer>,
+    },
+    /// End a poll the agent posted, so that no more votes are taken.
+    EndPoll {
+        request: String,
+        room: String,
+        poll: String,
+        body: String,
+    },
     /// Post a file: `file` is its name in the folder where the bridge
     /// leaves files for the key holder, never a path, and `name` is what
     /// the room is to call it.
@@ -102,6 +118,13 @@ pub enum FromKeyholder {
     },
 }
 
+/// One choice in a poll: `id` comes back in a vote, `text` is shown.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PollAnswer {
+    pub id: String,
+    pub text: String,
+}
+
 /// A message from the owner, decrypted and checked.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Message {
@@ -122,6 +145,10 @@ pub struct Message {
     /// neither the file's key nor its address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<FileRef>,
+    /// When the message is a vote in a poll, the ids of the choices made,
+    /// read from inside the encryption; the content is then the vote's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vote: Option<Vec<String>>,
 }
 
 /// A file the key holder has left for the bridge.
@@ -142,6 +169,11 @@ const REQUIRED: &[(&str, &[&str])] = &[
     ("send", &["request", "room", "body"]),
     ("get_status", &["request"]),
     ("send_file", &["request", "room", "file", "name"]),
+    (
+        "send_poll",
+        &["request", "room", "body", "question", "answers"],
+    ),
+    ("end_poll", &["request", "room", "poll", "body"]),
 ];
 
 /// Who the key holder is, for the welcome.
@@ -167,7 +199,7 @@ pub struct StatusInfo {
     pub held: u64,
 }
 
-/// A request to post a message.
+/// A request to post a message, a poll, or the end of a poll.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SendRequest {
     pub request: String,
@@ -175,6 +207,11 @@ pub struct SendRequest {
     pub body: String,
     pub html: Option<String>,
     pub replaces: Option<String>,
+    /// A poll's question and choices; `body` is then its text for clients
+    /// without polls.
+    pub poll: Option<(String, Vec<PollAnswer>)>,
+    /// The poll this ends; `body` is then the end's text.
+    pub ends: Option<String>,
 }
 
 /// A request to post a file the bridge has left for the key holder.
@@ -490,6 +527,37 @@ fn parse(line: &[u8]) -> Incoming {
             body,
             html,
             replaces,
+            poll: None,
+            ends: None,
+        }),
+        Ok(FromBridge::SendPoll {
+            request,
+            room,
+            body,
+            question,
+            answers,
+        }) => Incoming::Send(SendRequest {
+            request,
+            room,
+            body,
+            html: None,
+            replaces: None,
+            poll: Some((question, answers)),
+            ends: None,
+        }),
+        Ok(FromBridge::EndPoll {
+            request,
+            room,
+            poll,
+            body,
+        }) => Incoming::Send(SendRequest {
+            request,
+            room,
+            body,
+            html: None,
+            replaces: None,
+            poll: None,
+            ends: Some(poll),
         }),
         Ok(FromBridge::GetStatus { request }) => Incoming::GetStatus(request),
         Ok(FromBridge::SendFile {

@@ -162,6 +162,7 @@ async fn download(client: &Client, server: &str, media: &str, to: &Path, limit: 
         let url = format!("{base}/{path}/{server}/{media}");
         let r = match client
             .http_client()
+            .raw()
             .get(&url)
             .bearer_auth(&token)
             .send()

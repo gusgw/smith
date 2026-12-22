@@ -24,8 +24,9 @@ tokens you grant it, and you grant them only at the machine's terminal.
 - **Your own Matrix account**, which you use in Element. Your Element sessions
   must be verified, which Element asks you to do when you first log in on each
   device. The agent refuses messages from a session you have not verified.
-- **A new Matrix account for each agent**, with a password. Never give an
-  agent an account that a person or another program uses.
+- **A new Matrix account for each agent**, with a password, or your
+  homeserver's registration secret, with which smith makes the account.
+  Never give an agent an account that a person or another program uses.
 - **A model endpoint**: an address ending in `/v1` that speaks the
   OpenAI-compatible interface, the name of a model there that can call tools,
   and the endpoint's token if it needs one.
@@ -144,127 +145,187 @@ delete old generations of your profile.
 
 ## 2. Set it up
 
-1. Run the set-up:
+You set smith up once on each machine where agents will run. Set-up checks
+that the machine can run boxes, downloads OpenCode and starts smith's
+services. It also asks five questions: which Matrix homeserver the agents
+use, who owns them, and where their models are. Every agent made on the
+machine uses these answers, which set-up keeps in `/etc/smith/smith.toml`.
+The agents obey only the Matrix account you give as their owner, though
+`smith new --owner` can give one agent a different owner.
+
+1. Run set-up:
 
        sudo smith setup
 
-   It asks five questions. Type each answer and press Enter.
+   If the machine lacks something that boxes need, set-up names each problem
+   and how to put it right, and stops before it asks anything. Otherwise it
+   asks its questions one at a time. Type each answer and press Enter.
 
-   | Question                       | What to answer                         |
-   |--------------------------------|----------------------------------------|
-   | The Matrix homeserver's        | The address Element uses, such as      |
-   | address                        | `https://matrix.example.org`. Element  |
-   |                                | shows it under Settings, Help & About. |
-   |                                |                                        |
-   | Your Matrix id                 | Your own account, such as              |
-   |                                | `@you:example.org`. You are the owner  |
-   |                                | of every agent made here.              |
-   |                                |                                        |
-   | The model endpoint             | The address ending in `/v1`.           |
-   |                                |                                        |
-   | A default model                | Press Enter for none: each agent then  |
-   |                                | names its own. Otherwise,  |
-   |                                | the name the endpoint gives a model,   |
-   |                                | for agents made without one.           |
-   |                                |                                        |
-   | A file holding the endpoint's  | Press Enter if the endpoint needs no   |
-   | token                          | token. Otherwise give the full path of |
-   |                                | a file holding only the token, which   |
-   |                                | only root can read (`chmod 600`).      |
+   | Question                        | What to answer                         |
+   |---------------------------------|----------------------------------------|
+   | The Matrix homeserver's address | Type the address Element uses, such as |
+   |                                 | `https://matrix.example.org`. Element  |
+   |                                 | shows it under Settings, Help & About. |
+   |                                 |                                        |
+   | Your Matrix id                  | Type the account you use in Element,   |
+   |                                 | such as `@you:example.org`.            |
+   |                                 |                                        |
+   | The model endpoint              | Type the address of the service that   |
+   |                                 | runs the models. It ends in `/v1`.     |
+   |                                 |                                        |
+   | A default model                 | Press Enter to have none, and give     |
+   |                                 | each agent its model when you make it. |
+   |                                 | Or type the name the endpoint gives a  |
+   |                                 | model, for agents made without one.    |
+   |                                 |                                        |
+   | A file holding the endpoint's   | Press Enter if the endpoint needs no   |
+   | token                           | token. Otherwise type the full path of |
+   |                                 | a file that holds the token and        |
+   |                                 | nothing else, and that only root can   |
+   |                                 | read (`chmod 600`).                    |
 
-   smith then downloads OpenCode and starts its service. You should see
-   `All checks passed.` and the place of its configuration file,
-   `/etc/smith/smith.toml`. To change an answer later, run `sudo smith setup`
-   again; it shows each existing answer in brackets, and Enter keeps it.
-   [CONFIGURATION.md](CONFIGURATION.md) describes every setting.
-2. If set-up tells you to join the group `smith`, do so:
+   Check: near the end, set-up should print `All checks passed. The
+   configuration is in /etc/smith/smith.toml.`
+2. If set-up printed `Join the group smith, then log in again`, join the
+   group. Its members may make, change and remove agents, so add only
+   yourself:
 
        sudo usermod -aG smith $USER
 
-   Members of this group may use smith's commands, so add only yourself.
-3. Log out and log in again, so that the new group takes effect. On a desktop,
-   log out of the whole desktop session; over ssh, disconnect and connect
-   again. Then check:
+3. Log out and log in again, so that the new group takes effect. On a
+   desktop, log out of the whole desktop session; over ssh, disconnect and
+   connect again.
+4. Check that smith answers you:
 
        smith status
 
-   You should see no error, and no agents yet.
+   You should see `No agents yet. Make one with smith new.` If you see `you
+   may not use the root service` instead, the group has not taken effect yet:
+   close every session you have on the machine, and log in again.
+
+To change an answer later, run `sudo smith setup` again. It shows each
+answer in brackets, and Enter keeps it. [CONFIGURATION.md](CONFIGURATION.md)
+describes every setting, including those set-up does not ask about.
 
 ## 3. Make an agent
 
-1. **Make the agent's Matrix account**, or let smith make it. If your
-   homeserver is Synapse and you can read its registration secret, the
-   `registration_shared_secret` line in its `homeserver.yaml`, copy that line
-   into a file only you can read, such as
-   `~/.config/smith/registration-secret`, and add `--registration-secret` with
-   that file to `smith new` in step 4. smith then makes the account, chooses
-   its password and shows it once, and keeps nothing of the secret. Otherwise,
-   make the account yourself, with a password: on many homeservers you can
-   register a new account in Element; on one you run yourself, its
-   administrator makes it. Keep the password to hand for a minute; smith uses
-   it once and does not keep it.
-2. **Choose the agent's name.** It is used only on this machine: up to 20
-   lower-case letters, digits and hyphens, beginning with a letter, such as
-   `helper`.
-3. **Make the agent's working folder.** The agent sees this folder at the
-   same place inside its box, and none of your other files unless you grant
-   them:
+Each agent has a name on this machine, a working folder, a model and a
+Matrix account of its own. You talk to it in a direct chat in Element
+between your account and the agent's. A direct chat is a private,
+encrypted room with only the two of you in it. The agent acts only in a room
+you have granted it, and stops acting there if anyone else joins.
+
+One command, `smith new`, makes the agent. It makes the agent's record, logs
+the agent in to Matrix and sets up its encryption. It then waits for you to
+start the direct chat, has you compare emoji with the agent so that each
+trusts the other, and starts the agent. Steps 1 to 4 below prepare what it
+needs, and step 5 runs it.
+
+1. **Choose the agent's name.** smith's commands use this name, and only this
+   machine knows it. It may have up to 20 lower-case letters, digits and
+   hyphens. It must begin and end with a letter or a digit, and hold at
+   least one letter, such as `helper` or `21cmfast`. It is not the agent's
+   Matrix account, which you choose in step 4. `smith status` lists the
+   names already in use.
+2. **Make the agent's working folder.** The agent sees this folder at the
+   same place inside its box. It sees none of your other files unless you
+   grant them.
 
        mkdir -p ~/agents/helper
 
-4. **Run `smith new`**, with the agent's name, folder and account:
+3. **Choose the agent's model.** Use the name the endpoint gives the model,
+   such as `team-a/devstral`. The model must be able to call tools, because
+   OpenCode works through them. Some gateways put the project in the name,
+   as `team-a/devstral` names the project `team-a`. Through such a gateway,
+   the model's name also decides which project pays. If you gave a default
+   model at set-up, you may leave the model out, and the agent uses the
+   default.
+4. **Make the agent's Matrix account.** Give each agent an account of its
+   own, never one that a person or another program uses. It helps to choose
+   a name that shows the account belongs to an agent, such as
+   `@smith.helper:example.org`. Make the account in one of two ways.
 
-       smith new helper --folder ~/agents/helper --account @helper:example.org \
-           --model team-a/devstral
+   - **smith makes it.** This needs a Synapse homeserver and its
+     registration secret, which is the `registration_shared_secret` line in
+     Synapse's `homeserver.yaml`. First make an empty file that only you can
+     read:
 
-   The model is the agent's own, by the name the endpoint gives it. Through a
-   gateway that names models by project, such as `team-a/devstral` for project
-   `team-a`, it also decides which project pays. `smith model helper` shows
-   it, and `smith model helper NAME` changes it from the agent's next start,
-   such as after `smith restart helper`.
+         mkdir -p ~/.config/smith
+         install -m 600 /dev/null ~/.config/smith/registration-secret
 
-   It works through five numbered steps, and tells you what it is doing at
-   each.
+     Then open the file in your editor and copy the line into it. The file
+     may hold the whole line, as `homeserver.yaml` has it, or the secret
+     alone. You may keep it anywhere; in step 5 you give its path to
+     `smith new`, which has no default. smith reads the file once, makes the
+     account, chooses its password and shows the password once. It keeps
+     nothing of the secret, so you may delete the file afterwards.
 
-   - **Step 1** makes the agent's record and the system accounts its services
-     run under.
-   - **Step 2** asks for the agent's Matrix password, which is not shown as
-     you type; with `--registration-secret`, it makes the account instead and
-     shows the password it chose. It logs the agent in and sets up its
-     encryption, then shows the agent's **recovery key** once. Copy the key,
-     and any password it showed, into your password manager. smith keeps no
-     copy; the key is needed only if the agent's encryption store is ever
-     lost.
-   - **Step 3** waits for you to start a direct chat with the agent. It must
-     be a direct chat, because Element sends its request to verify the agent
-     there in step 4. In Element on a computer, choose the **+** beside the
-     list of rooms, then **Start new chat**, type the agent's Matrix id, such
-     as `@helper:example.org`, and choose **Go**. If Element waits for a first
-     message before it invites the agent, send one, such as `hello`; the
-     agent does not see it. At the terminal, smith asks
+     Check: `ls -l ~/.config/smith/registration-secret` should print a line
+     that begins `-rw-------`.
+   - **You make it.** Make the account yourself if smith cannot or should
+     not have the secret, and give it a long password. Some homeservers let
+     anyone register a new account in Element. On a homeserver you run, its
+     administrator makes the account on the homeserver's machine; Synapse's
+     command for this is `register_new_matrix_user`. Keep the password in your
+     password manager. smith asks for it once, in step 5, and does not keep
+     it.
+5. **Run `smith new`** with the agent's name, folder, account and model:
+
+       smith new helper --folder ~/agents/helper \
+           --account @smith.helper:example.org --model team-a/devstral
+
+   If smith is to make the account, add the option
+   `--registration-secret ~/.config/smith/registration-secret`, which names
+   the file from step 4.
+
+   `smith new` works through five steps. It prints a numbered heading for
+   each, which the list below quotes, and tells you when it needs you.
+
+   - **`1. Making the agent's record and accounts.`** smith makes the agent's
+     record and the accounts on this machine that the agent's services run
+     under. Nothing is needed from you.
+   - **`2. Logging in to Matrix and setting up encryption.`** If smith is
+     making the account, it shows the password it chose. Otherwise it asks
+     for the account's password, which it does not show as you type. It then
+     logs the agent in and shows the agent's recovery key. smith shows the
+     password and the key only now, and keeps neither, so copy both into
+     your password manager before you go on. You need the key if the agent's
+     encryption store is ever lost, or to make the agent again with the same
+     account. If an agent made before used the account, smith asks for that
+     agent's recovery key instead of showing a new one.
+   - **`3. Granting the room you share with the agent.`** smith prints `In
+     Element, start a direct chat with @smith.helper:example.org` and waits.
+     In Element on a computer, choose the **+** beside the list of rooms,
+     then **Start new chat**. Type the agent's Matrix id and choose **Go**.
+     If Element waits for a first message before it invites the agent, send
+     one, such as `hello`; the agent never sees it. smith then asks
      `Grant the room !…? [y/N]`. Type `y` and press Enter.
-   - **Step 4** has you and the agent compare emoji, so that each trusts the
-     other. In Element, open your direct chat with the agent from step 3 and
-     click the agent's name at the top of the chat. In the panel that opens,
-     choose **People** if it is shown, then the agent; then choose **Verify**,
-     then **Verify by emoji**. Element shows seven emoji with their names, and
-     the terminal shows the agent's seven. If they are the same, in the same
-     order, choose **They match** in Element and type `yes` at the terminal.
-     If they differ, choose **They don't match** and type `no`; nothing is
-     trusted, and you can try again by running the same `smith new` command.
-   - **Step 5** starts the agent. You should see
-     `helper is ready. Say hello in the room; it should answer.`
+   - **`4. Comparing emoji, so that you and the agent trust each other.`** In
+     Element, open the direct chat and click the agent's name at the top of
+     it. In the panel that opens, choose **People** if it is shown, then the
+     agent, then **Verify**, then **Verify by emoji**. Element shows seven
+     emoji with their names, and smith shows the agent's seven. If they are
+     the same and in the same order, choose **They match** in Element and
+     type `yes` at the terminal; smith answers `Verified.` If they differ,
+     choose **They don't match** and type `no`. Nothing is then trusted, and
+     you can try again by running the same `smith new` command.
+   - **`5. Starting the agent.`** smith starts the agent's box and its
+     services. Check: it should end with `helper is ready. Say hello in the
+     room; it should answer.`
+6. **Say hello in the direct chat.** The agent should answer within a few
+   seconds. If it does not, run `smith doctor`, which checks smith and each
+   agent and says what to do about any fault it finds.
 
-5. **Say hello in the room.** The agent should answer within a few seconds.
-
-If `smith new` stops at any step, it says why and what to do. When you run it
-again, with the same words, it skips the steps already done.
+If `smith new` stops at any step, it says why and what to do. Put the fault
+right and run the same command again: it skips the steps already done. If
+smith made the account on the first run, the second run finds the account
+and asks for its password, so keep the password it showed you.
 
 In a direct chat, Element gives the agent the creator's power, or in newer
-rooms makes it one of the creators, so it could remove people or change the
-room's settings. smith warns you of this at step 4. Only smith acts for the
-agent in Matrix, and the agent stops acting in the room if its members or
-settings change. If smith gives the agent's power as a number,
+rooms makes it one of the creators, so the agent could remove people or
+change the room's settings. smith warns you of this in its step 4. Only smith
+acts for the agent in Matrix, and the agent stops acting in the room if its
+members or settings change. If smith gives the agent's power as a number,
 you can lower it: open the room's settings in Element, choose **Roles &
 Permissions**, and set the agent's level to 0. A creator's power cannot be
 lowered.
@@ -302,6 +363,16 @@ with the code and the number of your choice, such as `KD 2`, or with the code
 and your own words. `cancel KD` withdraws the question. A code is not used
 again until every other code has been used, so an old answer never answers a
 new request.
+
+Under each request, and under a question with one part and its choices, comes
+a poll of the same answers: "Allow once", "Allow this command until the box
+stops" and "Refuse", or the question's choices and "Cancel the question".
+Tapping one answers as typing it would; a refusal by the poll gives no reason,
+so type `no KD` and a reason when you want to give one. The poll is ended once
+the request is answered, however it was answered, so that it takes no more
+votes. Typed answers work as before, and are the only way with a Matrix app
+that cannot show polls, or with an agent still running programs from before
+release 0.2.13.
 
 Silence never allows anything. A request you have not answered is mentioned
 again after 10 minutes and after an hour, and refused after four hours. If a

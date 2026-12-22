@@ -21,6 +21,13 @@ use matrix_sdk::{
         api::client::{message::get_message_events, room::get_room_event},
         events::{
             AnyTimelineEvent,
+            poll::{
+                unstable_end::UnstablePollEndEventContent,
+                unstable_start::{
+                    NewUnstablePollStartEventContent, UnstablePollAnswer, UnstablePollAnswers,
+                    UnstablePollStartContentBlock,
+                },
+            },
             room::message::{
                 ReplacementMetadata, RoomMessageEventContent, TextMessageEventContent,
             },
@@ -38,6 +45,8 @@ pub(crate) enum Verdict {
         ts: i64,
         /// The message's file, once fetched and checked.
         file: Option<FileRef>,
+        /// The choices, when the message is a vote in a poll.
+        vote: Option<Vec<String>>,
     },
     Hold(String),
     Refuse(String),
@@ -58,6 +67,7 @@ struct Delivery {
     ts: i64,
     waiting: u64,
     file: Option<FileRef>,
+    vote: Option<Vec<String>>,
 }
 
 pub(crate) struct Holder {
@@ -230,6 +240,7 @@ impl Holder {
                         content,
                         ts,
                         file,
+                        vote,
                     } => {
                         let what = Delivery {
                             device,
@@ -237,6 +248,7 @@ impl Holder {
                             ts,
                             waiting,
                             file,
+                            vote,
                         };
                         self.deliver(&room, &raw, &id, what, session).await?;
                         "delivered"
@@ -393,11 +405,21 @@ impl Holder {
             device,
             mut content,
             ts,
+            vote,
             ..
         } = verdict
         else {
             return Ok(verdict);
         };
+        if vote.is_some() {
+            return Ok(Verdict::Deliver {
+                device,
+                content,
+                ts,
+                file: None,
+                vote,
+            });
+        }
         Ok(
             match files::fetch(&self.cfg, &self.client, &mut content, id.as_str()).await? {
                 files::Fetched::Hold(reason) => Verdict::Hold(reason),
@@ -407,12 +429,14 @@ impl Holder {
                     content,
                     ts,
                     file: None,
+                    vote: None,
                 },
                 files::Fetched::File(file) => Verdict::Deliver {
                     device,
                     content,
                     ts,
                     file: Some(file),
+                    vote: None,
                 },
             },
         )
@@ -505,13 +529,30 @@ impl Holder {
             return Verdict::Refuse("the decrypted sender is not the owner".into());
         }
         let raw = ev.raw();
+        // The type, like the content, is inside the encryption. Of a vote,
+        // only the link to its poll is outside, and it is never read: the
+        // choice's id says which request it answers.
         let kind = raw.get_field::<String>("type").ok().flatten();
-        if kind.as_deref() != Some("m.room.message") {
-            return Verdict::Skip(format!(
-                "an event of type {}, which is not handled",
-                kind.unwrap_or_default()
-            ));
-        }
+        let vote = match kind.as_deref() {
+            Some("m.room.message") => None,
+            Some(t @ ("org.matrix.msc3381.poll.response" | "m.poll.response")) => {
+                let content = raw
+                    .get_field::<Value>("content")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(Value::Null);
+                match choices(t, &content) {
+                    Some(v) if !v.is_empty() => Some(v),
+                    _ => return Verdict::Skip("a vote with no choice".into()),
+                }
+            }
+            _ => {
+                return Verdict::Skip(format!(
+                    "an event of type {}, which is not handled",
+                    kind.unwrap_or_default()
+                ));
+            }
+        };
         let msgtype = raw
             .get_field::<Value>("content")
             .ok()
@@ -537,6 +578,7 @@ impl Holder {
                 .flatten()
                 .unwrap_or(0),
             file: None,
+            vote: vote.clone(),
         };
         // The library fixes how far it trusts a sender when the room key
         // arrives, and never lowers it: after the owner resets their
@@ -681,6 +723,7 @@ impl Holder {
             content: what.content,
             waiting: what.waiting,
             file: what.file,
+            vote: what.vote,
         };
         session.deliver(self, msg).await?;
         Ok(())
@@ -805,18 +848,53 @@ impl Holder {
             Ready::Done(event_id) => return Ok(event_id),
             Ready::Room(room) => room,
         };
-        let mut content = match &r.html {
-            Some(html) => RoomMessageEventContent::text_html(&r.body, html),
-            None => RoomMessageEventContent::text_plain(&r.body),
-        };
-        if let Some(original) = &r.replaces {
-            let Ok(original) = OwnedEventId::try_from(original.as_str()) else {
-                return fail("replaces is not an event id", false);
-            };
-            content = content.make_replacement(ReplacementMetadata::new(original, None));
-        }
         let txn = OwnedTransactionId::from(r.request.as_str());
-        match room.send(content).with_transaction_id(txn).await {
+        let sent = if let Some((question, answers)) = &r.poll {
+            let answers: Vec<UnstablePollAnswer> = answers
+                .iter()
+                .map(|a| UnstablePollAnswer::new(&a.id, &a.text))
+                .collect();
+            let mut ids: Vec<&str> = answers.iter().map(|a| a.id.as_str()).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            if question.trim().is_empty()
+                || ids.len() != answers.len()
+                || ids.iter().any(|id| id.is_empty())
+            {
+                return fail(
+                    "a poll needs a question and choices with different ids",
+                    false,
+                );
+            }
+            let Ok(answers) = UnstablePollAnswers::try_from(answers) else {
+                return fail("a poll has 1 to 20 choices", false);
+            };
+            let content = NewUnstablePollStartEventContent::plain_text(
+                &r.body,
+                UnstablePollStartContentBlock::new(question, answers),
+            );
+            room.send(content).with_transaction_id(txn).await
+        } else if let Some(poll) = &r.ends {
+            let Ok(poll) = OwnedEventId::try_from(poll.as_str()) else {
+                return fail("poll is not an event id", false);
+            };
+            room.send(UnstablePollEndEventContent::new(&r.body, poll))
+                .with_transaction_id(txn)
+                .await
+        } else {
+            let mut content = match &r.html {
+                Some(html) => RoomMessageEventContent::text_html(&r.body, html),
+                None => RoomMessageEventContent::text_plain(&r.body),
+            };
+            if let Some(original) = &r.replaces {
+                let Ok(original) = OwnedEventId::try_from(original.as_str()) else {
+                    return fail("replaces is not an event id", false);
+                };
+                content = content.make_replacement(ReplacementMetadata::new(original, None));
+            }
+            room.send(content).with_transaction_id(txn).await
+        };
+        match sent {
             Ok(resp) => {
                 let event_id = resp.response.event_id.to_string();
                 self.store
@@ -873,6 +951,7 @@ impl Holder {
                 content,
                 ts,
                 file,
+                vote,
             } => {
                 let what = Delivery {
                     device,
@@ -880,6 +959,7 @@ impl Holder {
                     ts,
                     waiting: 0,
                     file,
+                    vote,
                 };
                 self.deliver(&room, &raw, &id, what, session).await?;
                 self.store
@@ -944,6 +1024,20 @@ pub(crate) fn resend_allowed(first_tried: i64, now: i64, window: i64) -> bool {
 /// Whether an error means the bridge's connection has gone.
 pub(crate) fn is_closed(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Closed>().is_some()
+}
+
+/// The ids of the choices in a vote's content: Element's form, which keeps
+/// the unstable name, or the stable one. None if they are not all text.
+fn choices(kind: &str, content: &Value) -> Option<Vec<String>> {
+    let list = if kind == "m.poll.response" {
+        &content["m.selections"]
+    } else {
+        &content["org.matrix.msc3381.poll.response"]["answers"]
+    };
+    list.as_array()?
+        .iter()
+        .map(|v| v.as_str().map(str::to_string))
+        .collect()
 }
 
 #[cfg(test)]

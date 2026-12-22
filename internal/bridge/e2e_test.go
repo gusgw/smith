@@ -199,6 +199,44 @@ func TestEndToEndPermissionRequestAnsweredFromTheRoom(t *testing.T) {
 	}
 }
 
+// The same request answered by the poll's button: the vote allows the
+// command, which runs, and the poll is ended.
+func TestEndToEndPermissionRequestAnsweredByThePoll(t *testing.T) {
+	e := startE2E(t)
+	e.model.SetScript(standin.Script{Replies: []standin.Reply{
+		{ToolCalls: []standin.ToolCall{{Name: "shell", Arguments: map[string]any{"command": "git push --force origin main", "description": "push"}}}},
+		{ToolCalls: []standin.ToolCall{{Name: "matrix_reply", Arguments: map[string]any{"text": "Pushed, or tried to."}}}},
+		{Text: "Done."},
+	}})
+	e.owner("please force-push")
+	e.waitSend(t, `Permission needed \(code [A-Z]{2}\)`)
+	var poll khproto.SendPoll
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		if polls := e.kh.Polls(); len(polls) == 1 {
+			poll = polls[0]
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no poll was posted")
+		}
+	}
+	yes := poll.Answers[0].ID
+	if !strings.HasSuffix(yes, "-yes") || poll.Answers[0].Text != "Allow once" {
+		t.Fatalf("the poll: %+v", poll)
+	}
+	e2eCount++
+	e.kh.Deliver(khproto.Message{Room: "!r:x", EventID: fmt.Sprintf("$owner%d", e2eCount), Sender: "@owner:example.org",
+		Device: "D", Trust: "verified", TS: time.Now().UnixMilli(), Vote: []string{yes},
+		Content: json.RawMessage(fmt.Sprintf(`{"org.matrix.msc3381.poll.response":{"answers":[%q]}}`, yes))})
+	e.waitSend(t, `^Pushed, or tried to\.$`)
+	e.waitSend(t, `allowed once\.$`)
+	for deadline := time.Now().Add(30 * time.Second); len(e.kh.Ends()) != 1; time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the poll was not ended")
+		}
+	}
+}
+
 func TestEndToEndATurnWithoutAReplyIsRelayed(t *testing.T) {
 	e := startE2E(t)
 	e.model.SetScript(standin.Script{Fallback: "Four."})

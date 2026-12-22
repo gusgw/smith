@@ -548,12 +548,24 @@ func TestNewChecksAndRemoveRefusesARunningAgent(t *testing.T) {
 	for _, c := range []struct{ agent, folder, want string }{
 		{"a b", r.folder, "is not an agent name"},
 		{"../x", r.folder, "is not an agent name"},
+		{"2024", r.folder, "with at least one letter"},
+		{"-x", r.folder, "beginning and ending with a letter or digit"},
+		{"helper-", r.folder, "beginning and ending with a letter or digit"},
+		{"21cmFAST", r.folder, `; "21cmfast" would do`},
+		{"a23456789012345678901", r.folder, "up to 20"},
 		{"alice", filepath.Join(r.folder, "missing"), "is not an absolute path to a folder"},
 		{"alice", "relative", "is not an absolute path to a folder"},
 	} {
 		if resp := r.do(t, Request{Op: "new", Agent: c.agent, Folder: c.folder}); resp.OK || !strings.Contains(resp.Error, c.want) {
 			t.Errorf("new %q %q: %+v", c.agent, c.folder, resp)
 		}
+	}
+	// A name may begin with a digit.
+	if resp := r.do(t, Request{Op: "new", Agent: "21cmfast", Folder: r.folder}); !resp.OK {
+		t.Fatalf("new 21cmfast: %+v", resp)
+	}
+	if resp := r.do(t, Request{Op: "grants", Agent: "21cmfast"}); !resp.OK {
+		t.Fatalf("grants 21cmfast: %+v", resp)
 	}
 	r.do(t, Request{Op: "new", Agent: "alice", Folder: r.folder})
 	r.do(t, Request{Op: "start", Agent: "alice"})
@@ -1312,5 +1324,30 @@ func TestStatusGivesThePartsVersions(t *testing.T) {
 	}
 	if v := r.do(t, Request{Op: "version"}); !v.OK || v.Version == "" {
 		t.Fatalf("version %+v", v)
+	}
+}
+
+// A new name may begin with a digit, must begin and end with a letter or
+// digit, as systemd-nspawn's host names must, and must hold a letter. A name
+// refused for its capitals is offered in lower case. An existing agent's
+// name is read under the looser earlier rule, so that it can be removed.
+func TestAgentNames(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		ok, known  bool
+		suggestion string
+	}{
+		{"helper", true, true, ""}, {"21cmfast", true, true, ""}, {"a-b", true, true, ""},
+		{"a2345678901234567890", true, true, ""},
+		{"7", false, true, ""}, {"2024", false, true, ""}, {"helper-", false, true, ""},
+		{"-x", false, false, ""}, {"a b", false, false, ""}, {"../x", false, false, ""},
+		{"a23456789012345678901", false, false, ""},
+		{"21cmFAST", false, false, `"21cmfast" would do`}, {"Helper-", false, false, ""},
+	} {
+		p := nameProblem(c.name)
+		if (p == "") != c.ok || knownName.MatchString(c.name) != c.known ||
+			(c.suggestion != "") != strings.Contains(p, "would do") || !strings.Contains(p, c.suggestion) {
+			t.Errorf("%q: problem %q, known %v", c.name, p, knownName.MatchString(c.name))
+		}
 	}
 }

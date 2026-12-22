@@ -44,7 +44,8 @@ moment.
 |             |        | trust, ts, content; | `content` is the event content  |
 |             |        | waiting if any      | as Matrix gives it.             |
 |             |        | wait; file if it    |                                 |
-|             |        | brings one          |                                 |
+|             |        | brings one; vote if |                                 |
+|             |        | it is a vote        |                                 |
 |             |        |                     |                                 |
 | ack         | bridge | event_id            | The bridge has durably handed   |
 |             |        |                     | the message on.                 |
@@ -78,6 +79,14 @@ moment.
 |             |        | mimetype and        | files to send. Answered with    |
 |             |        | caption if wanted   | `sent` or `send_failed`.        |
 |             |        |                     |                                 |
+| send_poll   | bridge | request, room,      | Post a poll whose choices       |
+|             |        | body, question,     | answer a request. Answered with |
+|             |        | answers             | `sent` or `send_failed`.        |
+|             |        |                     |                                 |
+| end_poll    | bridge | request, room,      | End a poll the agent posted.    |
+|             |        | poll, body          | Answered with `sent` or         |
+|             |        |                     | `send_failed`.                  |
+|             |        |                     |                                 |
 | get_status  | bridge | request             | Ask for the key holder's state. |
 |             |        |                     |                                 |
 | status      | key    | request, synced,    | The key holder's state.         |
@@ -88,8 +97,9 @@ moment.
 |             |        | message that caused |                                 |
 |             |        | it had one          |                                 |
 
-No field ever carries message text except `content` in `message` and `body`
-and `html` in `send`. Reasons are written so that they can be logged.
+No field ever carries message text except `content` in `message`, `body`
+and `html` in `send`, `body`, `question` and `answers` in `send_poll`, and
+`body` in `end_poll`. Reasons are written so that they can be logged.
 
 ## Delivery
 
@@ -145,6 +155,27 @@ to call it. The key holder encrypts and uploads the file and posts it, under
 the same rules as `send`: once for a request id, and only to a granted room.
 It then removes the file. A name that is a path, a link, a missing file, or
 one over the size limit is refused with `retry` false.
+
+## Polls
+
+`send_poll` posts a poll after a request, as its button. `question` is the
+poll's question; each of `answers` has an `id`, which comes back in a vote,
+and the `text` shown; `body` is the poll as text, for a Matrix app that
+cannot show polls. A poll has 1 to 20 answers with different ids, or it is
+refused with `retry` false. It is posted under the rules of `send`: once for
+a request id, and only to a granted room. `end_poll` ends the poll whose
+event id is `poll`, with `body` saying how it ended, so that no more votes
+are taken.
+
+A vote in a poll comes as a `message`, checked as any message is. Its
+`content` is the vote's, and `vote` lists the ids of the choices made, read
+from inside the encryption, from Element's form
+(`org.matrix.msc3381.poll.response`) or the stable one (`m.poll.response`).
+The vote's link to its poll is outside the encryption and means nothing; the
+id must say which request it answers. A vote with no choice is passed over.
+
+A key holder from before polls answers `send_poll` with `unknown_type`, and
+the bridge then leaves requests to typed answers.
 
 ## Errors
 

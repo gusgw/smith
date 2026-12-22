@@ -80,6 +80,13 @@ func (b *Bridge) keepBack(ctx context.Context, m *khproto.Message, body string, 
 		return false, nil
 	}
 	fresh := sent.After(p.Created.Add(-ClockSlack))
+	// A vote is acted on at once if it answers this question, or if it
+	// was made since the question was asked, as a typed answer is.
+	if m.Vote != nil {
+		if q, _ := b.voted(m); fresh || q == p {
+			return false, nil
+		}
+	}
 	if fresh && !promptOnly && b.isCommand(body) {
 		return false, nil
 	}
@@ -220,6 +227,7 @@ func (b *Bridge) postBacklog(ctx context.Context, p *Pending) {
 		b.state.Save()
 		b.mu.Unlock()
 	}
+	b.offerPoll(ctx, p, nil)
 }
 
 // span says how long something waited, in words.

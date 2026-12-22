@@ -56,6 +56,30 @@ type (
 		MimeType string `json:"mimetype,omitempty"`
 		Caption  string `json:"caption,omitempty"`
 	}
+	// SendPoll posts a poll whose choices answer a request; Body is the
+	// poll as text, for a client that cannot show polls.
+	SendPoll struct {
+		Type     string       `json:"type"`
+		Request  string       `json:"request"`
+		Room     string       `json:"room"`
+		Body     string       `json:"body"`
+		Question string       `json:"question"`
+		Answers  []PollAnswer `json:"answers"`
+	}
+	// PollAnswer is one choice: ID comes back in a vote, Text is shown.
+	PollAnswer struct {
+		ID   string `json:"id"`
+		Text string `json:"text"`
+	}
+	// EndPoll ends a poll the agent posted, so that no more votes are
+	// taken.
+	EndPoll struct {
+		Type    string `json:"type"`
+		Request string `json:"request"`
+		Room    string `json:"room"`
+		Poll    string `json:"poll"`
+		Body    string `json:"body"`
+	}
 )
 
 // Messages from the key holder.
@@ -84,6 +108,10 @@ type (
 		// and decrypted by the key holder, where the bridge can take it.
 		// The content then carries neither the file's key nor its address.
 		File *File `json:"file,omitempty"`
+		// Vote, when the message is a vote in a poll, holds the ids of the
+		// choices made, read from inside the encryption. The content is
+		// then the vote's.
+		Vote []string `json:"vote,omitempty"`
 	}
 	// File is a file the key holder has left for the bridge.
 	File struct {
@@ -151,8 +179,9 @@ const (
 var Types = map[string]reflect.Type{
 	"hello": reflect.TypeFor[Hello](), "ack": reflect.TypeFor[Ack](),
 	"send": reflect.TypeFor[Send](), "get_status": reflect.TypeFor[GetStatus](),
-	"send_file": reflect.TypeFor[SendFile](),
-	"welcome":   reflect.TypeFor[Welcome](), "message": reflect.TypeFor[Message](),
+	"send_file": reflect.TypeFor[SendFile](), "send_poll": reflect.TypeFor[SendPoll](),
+	"end_poll": reflect.TypeFor[EndPoll](),
+	"welcome":  reflect.TypeFor[Welcome](), "message": reflect.TypeFor[Message](),
 	"held": reflect.TypeFor[Held](), "lost": reflect.TypeFor[Lost](),
 	"refused": reflect.TypeFor[Refused](), "sent": reflect.TypeFor[Sent](),
 	"send_failed": reflect.TypeFor[SendFailed](), "status": reflect.TypeFor[Status](),

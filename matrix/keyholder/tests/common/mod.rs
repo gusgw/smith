@@ -387,11 +387,18 @@ impl Owner {
 
     /// Sends an encrypted room message with any content.
     pub async fn send_content(&self, room: &OwnedRoomId, content: Value) -> Result<OwnedEventId> {
+        self.send_event(room, "m.room.message", content).await
+    }
+
+    /// Sends an encrypted event of any type, such as a vote in a poll.
+    pub async fn send_event(
+        &self,
+        room: &OwnedRoomId,
+        kind: &str,
+        content: Value,
+    ) -> Result<OwnedEventId> {
         let r = self.room(room).await?;
-        Ok(r.send_raw("m.room.message", content)
-            .await?
-            .response
-            .event_id)
+        Ok(r.send_raw(kind, content).await?.response.event_id)
     }
 
     /// Sends a message without encryption, bypassing the library.
@@ -406,11 +413,22 @@ impl Owner {
         room: &OwnedRoomId,
         content: Value,
     ) -> Result<OwnedEventId> {
+        self.send_unencrypted_event(room, "m.room.message", content)
+            .await
+    }
+
+    /// Sends an event of any type without encryption, bypassing the library.
+    pub async fn send_unencrypted_event(
+        &self,
+        room: &OwnedRoomId,
+        kind: &str,
+        content: Value,
+    ) -> Result<OwnedEventId> {
         let content = Raw::new(&content)?.cast_unchecked();
         let req = send_message_event::v3::Request::new_raw(
             room.clone(),
             OwnedTransactionId::from(unique("t").as_str()),
-            "m.room.message".into(),
+            kind.into(),
             content,
         );
         Ok(self.client.send(req).await?.event_id)
