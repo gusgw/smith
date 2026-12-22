@@ -2,6 +2,8 @@
 name = "keyholder"
 version = "0.0.0"
 edition = "2024"
+# The oldest Rust matrix-sdk 0.20.1 supports; make oldest-rust builds with it.
+rust-version = "1.96"
 license = "MIT"
 description = "Holds one agent's Matrix identity and keys, outside the agent's container."
 

@@ -20,7 +20,7 @@ KH_OUT   := matrix/target/$(KH_TARGET)/release/keyholder
 KH_CHECK := file bin/$(NAME)-matrix | grep -q 'statically linked' || { echo 'key holder is not static'; exit 1; }
 endif
 
-.PHONY: build test test-homeserver test-matrix lint check pr-check names clean install uninstall release packages
+.PHONY: build test test-homeserver test-matrix lint check pr-check oldest-rust names clean install uninstall release packages
 
 build:
 	mkdir -p bin
@@ -69,7 +69,15 @@ names:
 
 check: lint test build
 
-pr-check: check names test-matrix
+pr-check: check names test-matrix oldest-rust
+
+# The key holder built natively with the oldest Rust its Matrix library
+# supports, as a distribution's package may build it: newer compilers prove
+# more on their own, so a build that passes on them can fail on this one
+# (issue #201). rustup toolchain install $(OLDEST_RUST) --profile minimal
+OLDEST_RUST ?= 1.96.0
+oldest-rust:
+	cd matrix && KEYHOLDER_VERSION=$(VERSION) cargo +$(OLDEST_RUST) build --release --locked
 
 # A package to install from on any x86-64 Linux machine, with nothing to
 # build there: the programs, the install and removal scripts, the guide, the

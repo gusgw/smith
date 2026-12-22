@@ -29,6 +29,11 @@
 //! KEYHOLDER_PASSPHRASE_FILE (or the systemd credential "passphrase"), and the
 //! tuning values read in `Config::from_env`.
 
+// matrix-sdk's futures are deep; its documentation asks for this. Rust
+// 1.97 cannot prove that they may move between threads without it, though
+// later releases can (issue #201).
+#![recursion_limit = "256"]
+
 mod audit;
 mod files;
 mod holder;
