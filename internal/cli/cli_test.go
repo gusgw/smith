@@ -136,6 +136,11 @@ func TestStartStopStatusAndGrants(t *testing.T) {
 		{[]string{"model", "alice"}, "alice uses default-model."},
 		{[]string{"model", "alice", "team-a/devstral"}, "alice will use team-a/devstral from its next start"},
 		{[]string{"status"}, "(team-a/devstral, "},
+		{[]string{"pin", "alice"}, "alice's model is not pinned."},
+		{[]string{"pin", "alice", "openrouter", "coreweave", "int4"}, "alice's model will be pinned to coreweave at int4, through OpenRouter from its next start: " + name.Command() + " restart alice."},
+		{[]string{"pin", "alice"}, "alice's model is pinned to coreweave at int4, through OpenRouter."},
+		{[]string{"status"}, "(team-a/devstral pinned to coreweave at int4, through OpenRouter, "},
+		{[]string{"pin", "alice", "off"}, "alice's model will no longer be pinned from its next start"},
 		{[]string{"start", "alice"}, "alice started."},
 		{[]string{"status"}, "alice                running"},
 		{[]string{"restart", "alice"}, "alice stopped.\nalice started."},
@@ -172,7 +177,7 @@ func TestUsage(t *testing.T) {
 			t.Errorf("help does not name the grant %s", kind)
 		}
 	}
-	for _, cmd := range []string{"setup", "new", "model", "start", "stop", "restart", "status", "logs", "attach", "shell", "verify",
+	for _, cmd := range []string{"setup", "new", "model", "pin", "start", "stop", "restart", "status", "logs", "attach", "shell", "verify",
 		"accept", "enable", "disable", "grant", "revoke", "grants", "bundles", "profile", "creds", "keys", "doctor", "remove"} {
 		if !strings.Contains(out.String(), " "+cmd+" ") && !strings.Contains(out.String(), " "+cmd+"\n") {
 			t.Errorf("help does not name the command %s", cmd)
@@ -872,5 +877,25 @@ func TestAnAgentRunningOlderProgramsIsNamed(t *testing.T) {
 	a.Versions["key holder"] = version.Version
 	if olderParts(a) != "" {
 		t.Fatal("same versions named as older")
+	}
+}
+
+// A pin through Vercel is set with a warning that it is alpha, and a pin's
+// words are checked before anything is asked of the root service.
+func TestAPinThroughVercelIsMarkedAlpha(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	e, out, errb := env(t, "")
+	if _, err := rootd.Call(e.Socket, rootd.Request{Op: "new", Agent: "alice", Folder: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	if code := run(e, "pin", "alice", "vercel", "novita"); code != 0 || !strings.Contains(out.String(), "pinned to novita, through Vercel") ||
+		!strings.Contains(errb.String(), "warning: pinning through Vercel is alpha") {
+		t.Fatalf("%d %q %q", code, out.String(), errb.String())
+	}
+	errb.Reset()
+	if code := run(e, "pin", "alice", "vercel"); code == 0 || !strings.Contains(errb.String(), "pin AGENT [off | openrouter|vercel HOST") {
+		t.Fatalf("a pin without hosts: %d %q", code, errb.String())
 	}
 }

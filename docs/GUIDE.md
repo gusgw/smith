@@ -569,6 +569,42 @@ agent, start it, and stop and start it in one step; start it whenever the
 machine boots (`smith disable helper` undoes this); and show its services'
 logs. The logs never contain your messages or the agent's replies.
 
+`smith model helper` shows the agent's model, and `smith model helper
+team-a/gemma` changes it from the agent's next start, so follow it with `smith
+restart helper`. At that start the agent's conversation moves to the new
+model, even if you chose a model for it at the terminal; the conversation
+itself, and everything in it, is kept.
+
+### Pinning the model to particular hosts
+
+A router such as OpenRouter offers each model from several hosts, at different
+prices and precisions, and chooses among them for each request. To keep an
+agent's model to the hosts you choose:
+
+    smith pin helper openrouter coreweave int4
+    smith pin helper openrouter parasail,deepinfra
+    smith pin helper
+    smith pin helper off
+
+The first keeps the model to CoreWeave's offer at the precision int4. The
+second allows only Parasail and DeepInfra, tried in that order. The third
+shows the pin, and the last ends it. Like a change of model, a pin takes
+effect at the agent's next start, so follow it with `smith restart helper`;
+`smith status` then shows it beside the model.
+
+No other host answers, even when the ones you name are busy: the agent's
+request fails instead. Nothing is said in the room when a turn fails, but
+`!status` then says that the last turn failed. A model's hosts, with their
+names and precisions, are in OpenRouter's list of the model's offers, such as
+https://openrouter.ai/api/v1/models/moonshotai/kimi-k2.7-code/endpoints. Name
+a host that has only one offer for the model, or name the offer itself, such
+as `deepinfra/turbo`. The pin reaches OpenRouter only if your model endpoint
+passes the request on unchanged, as a LiteLLM gateway does.
+
+`smith pin helper vercel novita` pins through Vercel's AI Gateway instead,
+which cannot choose a precision. Pinning through Vercel is alpha: smith has
+tested only the shape of the request, never Vercel itself.
+
 A stop ends whatever the agent is doing and every process in its box, and
 withdraws its open requests; commands you allowed with `run` end too. The box
 is made afresh at each start, so files the agent left in the box outside its

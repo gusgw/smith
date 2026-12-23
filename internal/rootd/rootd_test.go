@@ -1351,3 +1351,111 @@ func TestAgentNames(t *testing.T) {
 		}
 	}
 }
+
+// The bridge is told the agent's model at every start, so that it can move
+// the conversation to a changed one (issue #174).
+func TestTheBridgeIsToldTheAgentsModel(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	r := newRig(t)
+	r.s.Accounts = fakeAccounts{}
+	r.s.Config = &config.Config{Homeserver: "https://m.example", Model: config.Model{Name: "default"}}
+	if resp := r.do(t, Request{Op: "new", Agent: "alice", Folder: r.folder, Model: "team-a/first"}); !resp.OK {
+		t.Fatalf("new: %+v", resp)
+	}
+	env := filepath.Join(r.s.StateDir, "agents", "alice", "bridge.env")
+	if b, _ := os.ReadFile(env); !strings.Contains(string(b), "BRIDGE_MODEL=team-a/first\n") {
+		t.Fatalf("after new:\n%s", b)
+	}
+	r.do(t, Request{Op: "model", Agent: "alice", Value: "team-a/second"})
+	a, _ := r.s.readAgent("alice")
+	if err := r.s.setUpServices(context.Background(), *a); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(env); !strings.Contains(string(b), "BRIDGE_MODEL=team-a/second\n") {
+		t.Fatalf("after the model changed:\n%s", b)
+	}
+}
+
+// A pin's words are checked as plain names, its record kept, and its
+// service's own form written into OpenCode's settings at every start, on
+// the agent's model alone (issue #197).
+func TestAPinIsKeptAndWrittenIntoTheSettings(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	r := newRig(t)
+	r.s.Config = &config.Config{Owner: "@o:example.org", Model: config.Model{Endpoint: "https://m.example/v1", Name: "m"},
+		OpenCode: config.OpenCode{Version: "2.2.6", Binary: "/usr/bin/true"}}
+	r.s.Supervisor = "/usr/bin/sleep"
+	r.s.Command = nil
+	r.do(t, Request{Op: "new", Agent: "alice", Folder: r.folder, Model: "team-a/kimi"})
+	if resp := r.do(t, Request{Op: "pin", Agent: "alice"}); !resp.OK || resp.Pin != nil {
+		t.Fatalf("an agent made afresh is pinned: %+v", resp)
+	}
+	for _, c := range []struct{ service, hosts, precision, want string }{
+		{"together", "coreweave", "", "is not a service a pin can be for"},
+		{"openrouter", "Core Weave", "", "is not a host's name"},
+		{"openrouter", "", "", "is not a host's name"},
+		{"openrouter", "coreweave,coreweave", "", "is named twice"},
+		{"openrouter", "a,b,c,d,e,f,g,h,i", "", "at most 8 hosts"},
+		{"openrouter", "coreweave", "int 4", "is not a precision"},
+		{"openrouter", `coreweave","x`, "", "is not a host's name"},
+		{"vercel", "novita", "fp8", "a precision cannot be chosen through Vercel"},
+		{"vercel", "deepinfra/turbo", "", "only OpenRouter can choose"},
+	} {
+		if resp := r.do(t, Request{Op: "pin", Agent: "alice", Kind: c.service, Value: c.hosts, Precision: c.precision}); resp.OK ||
+			!strings.Contains(resp.Error, c.want) {
+			t.Errorf("pin %q %q %q: %+v", c.service, c.hosts, c.precision, resp)
+		}
+	}
+	// Each agent is started once: a test cannot write again the files a
+	// start leaves for root alone.
+	settingsAtStart := func(agent string) map[string]any {
+		t.Helper()
+		if resp := r.do(t, Request{Op: "start", Agent: agent}); !resp.OK {
+			t.Fatal(resp.Error)
+		}
+		b, _ := os.ReadFile(filepath.Join(r.s.RunDir, "boxes", agent, "config", "opencode", "opencode.jsonc"))
+		if err := opencode.CheckSettings(b); err != nil {
+			t.Fatalf("settings refused: %v\n%s", err, b)
+		}
+		var parsed struct {
+			Providers map[string]struct {
+				Models map[string]map[string]any
+			}
+		}
+		json.Unmarshal(b, &parsed)
+		return parsed.Providers[opencode.ProviderID].Models["team-a/kimi"]
+	}
+	resp := r.do(t, Request{Op: "pin", Agent: "alice", Kind: "openrouter", Value: "coreweave", Precision: "int4"})
+	if !resp.OK || !resp.Changed || resp.Pin.String() != "coreweave at int4, through OpenRouter" {
+		t.Fatalf("pin: %+v", resp)
+	}
+	if resp := r.do(t, Request{Op: "pin", Agent: "alice", Kind: "openrouter", Value: "coreweave", Precision: "int4"}); !resp.OK || resp.Changed {
+		t.Fatalf("the same pin again changed something: %+v", resp)
+	}
+	got, _ := json.Marshal(settingsAtStart("alice")["body"])
+	if string(got) != `{"provider":{"allow_fallbacks":false,"only":["coreweave"],"order":["coreweave"],"quantizations":["int4"]}}` {
+		t.Fatalf("OpenRouter's form: %s", got)
+	}
+	st := r.do(t, Request{Op: "status"})
+	if len(st.Agents) != 1 || st.Agents[0].Pin != "coreweave at int4, through OpenRouter" {
+		t.Fatalf("status: %+v", st.Agents)
+	}
+	r.do(t, Request{Op: "new", Agent: "bob", Folder: r.folder, Model: "team-a/kimi"})
+	r.do(t, Request{Op: "pin", Agent: "bob", Kind: "vercel", Value: "novita,deepinfra"})
+	got, _ = json.Marshal(settingsAtStart("bob")["body"])
+	if string(got) != `{"providerOptions":{"gateway":{"only":["novita","deepinfra"],"order":["novita","deepinfra"]}}}` {
+		t.Fatalf("Vercel's form: %s", got)
+	}
+	r.do(t, Request{Op: "new", Agent: "carol", Folder: r.folder, Model: "team-a/kimi"})
+	r.do(t, Request{Op: "pin", Agent: "carol", Kind: "openrouter", Value: "parasail"})
+	if resp := r.do(t, Request{Op: "pin", Agent: "carol", Kind: "off"}); !resp.OK || !resp.Changed || resp.Pin != nil {
+		t.Fatalf("off: %+v", resp)
+	}
+	if body, ok := settingsAtStart("carol")["body"]; ok {
+		t.Fatalf("the pin outlived off: %v", body)
+	}
+}

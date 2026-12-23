@@ -9,6 +9,8 @@
 //	BRIDGE_OPENCODE_URL       OpenCode's address, such as http://127.0.0.1:4100
 //	BRIDGE_OPENCODE_PASSWORD_FILE, or the systemd credential opencode-password
 //	BRIDGE_DIRECTORY          the agent's working folder in the box
+//	BRIDGE_MODEL              the agent's model, which its conversation is
+//	                          switched to at every start (optional)
 //	BRIDGE_ALLOWS_FILE        the owner's standing permissions (optional)
 //	BRIDGE_FOLDERS_FILE       the folders the owner has granted (optional)
 //	BRIDGE_BACKLOG_MESSAGES   how many waiting messages make a backlog, and
@@ -100,7 +102,7 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("reading the bridge's record: %w", err)
 	}
 	oc := opencode.New(cfg.url, strings.TrimSpace(string(pw)))
-	agent := &bridge.OpenCode{C: oc, SessionID: name.Session(cfg.agent), Directory: cfg.dir}
+	agent := &bridge.OpenCode{C: oc, SessionID: name.Session(cfg.agent), Directory: cfg.dir, Model: os.Getenv("BRIDGE_MODEL")}
 	log.Printf("waiting for OpenCode at %s", cfg.url)
 	if err := agent.Start(ctx, nil); err != nil {
 		return fmt.Errorf("starting the agent's session: %w", err)

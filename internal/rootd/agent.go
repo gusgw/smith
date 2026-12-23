@@ -192,6 +192,7 @@ func (s *Server) setUpServices(ctx context.Context, a Agent) error {
 		"BRIDGE_KEYHOLDER_SOCKET=" + units.KeyHolderSocket(a.Name),
 		"BRIDGE_OPENCODE_URL=http://127.0.0.1:" + strconv.Itoa(a.Port),
 		"BRIDGE_DIRECTORY=" + a.Folder,
+		"BRIDGE_MODEL=" + s.ModelOf(a),
 		"BRIDGE_ALLOWS_FILE=" + rec.AllowsFile(),
 		"BRIDGE_FOLDERS_FILE=" + rec.FoldersFile(),
 		"BRIDGE_BACKLOG_MESSAGES=" + strconv.Itoa(s.Config.Backlog.Messages),

@@ -106,6 +106,9 @@ func (s *Server) prepareOpenCode(a Agent, owner box.Owner, runDir string) ([]box
 	}
 	settings := opencode.Settings{BaseURL: s.Config.Model.Endpoint, Model: model, APIKey: "none",
 		Instructions: []string{box.StandingFile}, Shell: bash}
+	if a.Pin != nil {
+		settings.Body = a.Pin.Body()
+	}
 	tokenFile := s.Config.Model.TokenFile
 	if a.ModelToken != "" {
 		tokenFile = filepath.Join(s.TokensDir, a.ModelToken)

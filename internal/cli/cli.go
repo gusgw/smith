@@ -183,6 +183,8 @@ func Run(args []string, e *Env) int {
 		err = bundles(e)
 	case "model":
 		err = modelCmd(args[1:], e)
+	case "pin":
+		err = pinCmd(args[1:], e)
 	case "doctor":
 		err = doctorCmd(e)
 	case "profile":
@@ -223,6 +225,9 @@ func usage(w io.Writer) {
   %[1]s new AGENT --folder PATH --account @agent:server --model NAME [--owner @you:server] [--model-token NAME]
                                           [--registration-secret FILE], to make the account as well
   %[1]s model AGENT [NAME]                the agent's model, or change it from its next start
+  %[1]s pin AGENT [off | SERVICE HOST[,HOST...] [PRECISION]]
+                                          keep the agent's model to these hosts behind openrouter or
+                                          vercel (alpha), from its next start; or show or end the pin
   %[1]s start AGENT | stop AGENT | restart AGENT | status | logs AGENT
   %[1]s attach AGENT                      OpenCode's own interface on the agent's session
   %[1]s shell AGENT [-- COMMAND [ARGS]]   a shell in the agent's box, restricted as its commands are,
@@ -383,7 +388,11 @@ func status(e *Env) error {
 				parts += ", runs " + old + ": restart it"
 			}
 		}
-		fmt.Fprintf(e.Out, "%-20s %-9s %s (%s, %s%s)\n", a.Name, state, a.Folder, a.Model, parts, boot)
+		model := a.Model
+		if a.Pin != "" {
+			model += " pinned to " + a.Pin
+		}
+		fmt.Fprintf(e.Out, "%-20s %-9s %s (%s, %s%s)\n", a.Name, state, a.Folder, model, parts, boot)
 	}
 	return nil
 }
@@ -641,6 +650,44 @@ func modelCmd(args []string, e *Env) error {
 	default:
 		fmt.Fprintf(e.Out, "%s will use %s from its next start: %s restart %s.\n",
 			args[0], resp.Model, name.Command(), args[0])
+	}
+	return nil
+}
+
+// pinCmd shows an agent's pin, keeps its model to particular hosts behind
+// a router from its next start, or ends the pin.
+func pinCmd(args []string, e *Env) error {
+	if len(args) == 0 || len(args) == 2 && args[1] != "off" || len(args) > 4 {
+		return fail("give the agent's name, then off, or the service, the hosts and perhaps a precision",
+			"run "+name.Command()+" pin AGENT [off | openrouter|vercel HOST[,HOST...] [PRECISION]]")
+	}
+	r := rootd.Request{Op: "pin", Agent: args[0]}
+	switch len(args) {
+	case 2:
+		r.Kind = "off"
+	case 3, 4:
+		r.Kind, r.Value = args[1], args[2]
+		if len(args) == 4 {
+			r.Precision = args[3]
+		}
+	}
+	resp, err := call(e, r)
+	if err != nil {
+		return err
+	}
+	agent, restart := args[0], name.Command()+" restart "+args[0]
+	switch {
+	case resp.Changed && resp.Pin == nil:
+		fmt.Fprintf(e.Out, "%s's model will no longer be pinned from its next start: %s.\n", agent, restart)
+	case resp.Changed:
+		fmt.Fprintf(e.Out, "%s's model will be pinned to %s from its next start: %s.\n", agent, resp.Pin, restart)
+	case resp.Pin == nil:
+		fmt.Fprintf(e.Out, "%s's model is not pinned.\n", agent)
+	default:
+		fmt.Fprintf(e.Out, "%s's model is pinned to %s.\n", agent, resp.Pin)
+	}
+	if resp.Changed && resp.Pin != nil && resp.Pin.Service == rootd.Vercel {
+		fmt.Fprintln(e.Err, "warning: pinning through Vercel is alpha: it has been tested only by the shape of the request, never against Vercel itself.")
 	}
 	return nil
 }

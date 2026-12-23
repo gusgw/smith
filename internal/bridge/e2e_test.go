@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -57,42 +58,9 @@ func startE2E(t *testing.T) *e2e {
 		os.MkdirAll(d, 0o755)
 		return d
 	}
-	conf := dir("config", "opencode")
 	settings, _ := opencode.Settings{BaseURL: ms.URL + "/v1", APIKey: "none", Model: "test-model"}.JSON()
-	os.WriteFile(filepath.Join(conf, "opencode.jsonc"), settings, 0o444)
 	work := dir("work")
-	pwb := make([]byte, 16)
-	rand.Read(pwb)
-	pw := hex.EncodeToString(pwb)
-	cmd := exec.Command(bin, "serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0")
-	cmd.Dir = work
-	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir("home"), "XDG_CONFIG_HOME=" + dir("config"),
-		"XDG_DATA_HOME=" + dir("data"), "XDG_STATE_HOME=" + dir("state"), "XDG_CACHE_HOME=" + dir("cache"),
-		"OPENCODE_CONFIG_DIR=" + conf, "OPENCODE_PASSWORD=" + pw}, opencode.Env()...)
-	stdin, _ := cmd.StdinPipe()
-	stdout, _ := cmd.StdoutPipe()
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		stdin.Close()
-		done := make(chan struct{})
-		go func() { cmd.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(15 * time.Second):
-			cmd.Process.Kill()
-		}
-	})
-	line, _ := bufio.NewReader(stdout).ReadString('\n')
-	go io.Copy(io.Discard, stdout)
-	var u struct {
-		URL string `json:"url"`
-	}
-	json.Unmarshal([]byte(line), &u)
-	if u.URL == "" {
-		t.Fatal("OpenCode printed no address")
-	}
+	url, pw, _ := runOpenCode(t, bin, root, settings)
 
 	kh, err := khfake.Start(t.TempDir())
 	if err != nil {
@@ -103,7 +71,7 @@ func startE2E(t *testing.T) *e2e {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	oc := opencode.New(u.URL, pw)
+	oc := opencode.New(url, pw)
 	agent := &OpenCode{C: oc, SessionID: "ses_bridgetest", Directory: work}
 	if err := agent.Start(ctx, nil); err != nil {
 		t.Fatal(err)
@@ -132,6 +100,60 @@ func startE2E(t *testing.T) *e2e {
 		}
 	}()
 	return &e2e{kh: kh, model: model, b: b, agent: agent, outbox: outbox, sendDir: sendDir}
+}
+
+// runOpenCode serves OpenCode from the folders under root with the given
+// settings, as the box does, and returns its address and password. stop
+// ends it, and so does the test's end. Started again with the same root, it
+// finds the same sessions.
+func runOpenCode(t *testing.T, bin, root string, settings []byte) (url, pw string, stop func()) {
+	t.Helper()
+	dir := func(p ...string) string {
+		d := filepath.Join(append([]string{root}, p...)...)
+		os.MkdirAll(d, 0o755)
+		return d
+	}
+	conf := dir("config", "opencode")
+	os.Remove(filepath.Join(conf, "opencode.jsonc"))
+	os.WriteFile(filepath.Join(conf, "opencode.jsonc"), settings, 0o444)
+	pwb := make([]byte, 16)
+	rand.Read(pwb)
+	pw = hex.EncodeToString(pwb)
+	cmd := exec.Command(bin, "serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0")
+	cmd.Dir = dir("work")
+	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir("home"), "XDG_CONFIG_HOME=" + dir("config"),
+		"XDG_DATA_HOME=" + dir("data"), "XDG_STATE_HOME=" + dir("state"), "XDG_CACHE_HOME=" + dir("cache"),
+		"OPENCODE_CONFIG_DIR=" + conf, "OPENCODE_PASSWORD=" + pw}, opencode.Env()...)
+	stdin, _ := cmd.StdinPipe()
+	stdout, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			stdin.Close()
+			done := make(chan struct{})
+			go func() { cmd.Wait(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(15 * time.Second):
+				cmd.Process.Kill()
+				<-done
+			}
+		})
+	}
+	t.Cleanup(stop)
+	line, _ := bufio.NewReader(stdout).ReadString('\n')
+	go io.Copy(io.Discard, stdout)
+	var u struct {
+		URL string `json:"url"`
+	}
+	json.Unmarshal([]byte(line), &u)
+	if u.URL == "" {
+		t.Fatal("OpenCode printed no address")
+	}
+	return u.URL, pw, stop
 }
 
 var e2eCount int

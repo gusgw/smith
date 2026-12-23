@@ -28,6 +28,9 @@ type Settings struct {
 	// Shell is the shell OpenCode runs commands with, if not the bash it
 	// finds first.
 	Shell string
+	// Body holds fields OpenCode adds to the body of every request for the
+	// model, such as a pin to particular hosts behind a router.
+	Body map[string]any
 }
 
 // ProviderID is the name the settings give the endpoint; OpenCode refers to
@@ -40,13 +43,17 @@ func (s Settings) JSON() ([]byte, error) {
 	if s.TokenFile != "" {
 		key = "{file:" + s.TokenFile + "}"
 	}
+	model := map[string]any{"name": s.Model}
+	if len(s.Body) > 0 {
+		model["body"] = s.Body
+	}
 	settings := map[string]any{
 		"providers": map[string]any{
 			ProviderID: map[string]any{
 				"name":     "Model endpoint",
 				"package":  "@opencode/ai/providers/openai-compatible",
 				"settings": map[string]any{"baseURL": s.BaseURL, "apiKey": key},
-				"models":   map[string]any{s.Model: map[string]any{"name": s.Model}},
+				"models":   map[string]any{s.Model: model},
 			},
 		},
 		"model":     ProviderID + "/" + s.Model,

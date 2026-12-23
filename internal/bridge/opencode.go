@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"strings"
@@ -17,6 +18,9 @@ type OpenCode struct {
 	C         *opencode.Client
 	SessionID string
 	Directory string
+	// Model is the agent's model, which the session is switched to at the
+	// start; empty leaves the session's own.
+	Model string
 }
 
 // Start waits until the server answers, creates or adopts the agent's one
@@ -42,6 +46,13 @@ func (o *OpenCode) Start(ctx context.Context, allowed []string) error {
 	}
 	if _, err := o.C.CreateSession(ctx, opencode.CreateSession{ID: o.SessionID, Directory: o.Directory}); err != nil {
 		return err
+	}
+	// The conversation moves to the agent's model, which may have changed
+	// since a model was chosen for it at the terminal (issue #174).
+	if o.Model != "" {
+		if err := o.C.SwitchModel(ctx, o.SessionID, opencode.ProviderID, o.Model); err != nil {
+			return fmt.Errorf("switching the conversation to %s: %w", o.Model, err)
+		}
 	}
 	return o.SetRules(ctx, nil, allowed)
 }

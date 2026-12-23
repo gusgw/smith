@@ -170,6 +170,15 @@ func (c *Client) Prompt(ctx context.Context, sessionID string, p Prompt) error {
 	return c.do(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/prompt", p, nil)
 }
 
+// SwitchModel makes the session's turns use a model of a provider in the
+// settings, from the next turn. A session follows the settings' model until
+// one is chosen for it, as OpenCode's interface does when the owner picks a
+// model; it then keeps that one whatever the settings say.
+func (c *Client) SwitchModel(ctx context.Context, sessionID, providerID, model string) error {
+	body := map[string]any{"model": map[string]string{"providerID": providerID, "id": model}}
+	return c.do(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/model", body, nil)
+}
+
 // Interrupt stops the running turn.
 func (c *Client) Interrupt(ctx context.Context, sessionID string) error {
 	return c.do(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/interrupt", nil, nil)

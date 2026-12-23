@@ -172,6 +172,12 @@ it:`. These are the failures that need more than that line.
   container manager out of home folders, so a folder or a hidden file never
   reaches a running box; elsewhere the reason is in the brackets. Restart
   the agent when it suits you: `smith restart helper`.
+- **An agent whose model is pinned stops answering, and `!status` says the
+  last turn failed**: none of the hosts in the pin serves the model, or every
+  one is busy, and OpenRouter refuses the request because the pin allows no
+  others. Check the model's offers in OpenRouter's list, change the pin with
+  `smith pin helper openrouter HOST`, or end it with `smith pin helper off`;
+  then `smith restart helper`.
 - **A key holder that will not start** says why in `smith logs helper`.
   "the homeserver no longer accepts this device's login" means its device
   was signed out of Matrix; "opening the store" or "restoring the session"

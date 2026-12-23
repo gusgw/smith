@@ -60,3 +60,31 @@ func TestTheTerminalInterfaceRunsInItsOwnFolder(t *testing.T) {
 		t.Fatalf("environment %q", env)
 	}
 }
+
+// Fields for every request's body go on the model, and the settings stay
+// acceptable.
+func TestABodyGoesOnTheModel(t *testing.T) {
+	b, err := Settings{BaseURL: "http://x/v1", APIKey: "none", Model: "m",
+		Body: map[string]any{"provider": map[string]any{"only": []string{"coreweave"}}}}.JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckSettings(b); err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Providers map[string]struct {
+			Body   any
+			Models map[string]map[string]any
+		}
+	}
+	json.Unmarshal(b, &parsed)
+	p := parsed.Providers[ProviderID]
+	got, _ := json.Marshal(p.Models["m"]["body"])
+	if p.Body != nil || string(got) != `{"provider":{"only":["coreweave"]}}` {
+		t.Fatalf("settings:\n%s", b)
+	}
+	if b, _ := (Settings{BaseURL: "http://x/v1", APIKey: "none", Model: "m"}).JSON(); strings.Contains(string(b), "body") {
+		t.Fatalf("a body without a pin:\n%s", b)
+	}
+}

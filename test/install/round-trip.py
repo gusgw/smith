@@ -615,6 +615,38 @@ def a_vote(m, owner, room, name, mport):
     post({"fallback": ANSWER})
 
 
+def a_pin(m, owner, room, name, mport):
+    """The agent's model is pinned to a host behind OpenRouter. After a
+    restart, every request the stand-in model receives carries OpenRouter's
+    provider field, and status shows the pin; ended, the field is gone.
+    Nothing is checked if the installed release cannot pin."""
+    _, out = m.sh(f"{name} --version")
+    ver = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+    if not ver or tuple(map(int, ver.groups())) < (0, 2, 15):
+        log("this release cannot pin a model; no pin is tried")
+        return
+    standin = f"http://127.0.0.1:{mport}/_standin/"
+
+    def requests():
+        with urllib.request.urlopen(standin + "requests", timeout=30) as r:
+            return json.loads(r.read().decode()) or []
+    ok, out = m.sh(f"{name} pin {AGENT} openrouter coreweave int4")
+    check("a pin is accepted, from the next start",
+          ok and "will be pinned to coreweave at int4, through OpenRouter from its next start" in out, out)
+    ok, out = m.sh(f"{name} restart {AGENT} >/dev/null && sleep 6 && {name} status")
+    check("status shows the pin", "pinned to coreweave at int4, through OpenRouter" in out, out)
+    before = len(requests())
+    ask(owner, room, "hello through the pin", "a pinned agent answers")
+    want = {"only": ["coreweave"], "order": ["coreweave"], "quantizations": ["int4"], "allow_fallbacks": False}
+    got = [r.get("provider") for r in requests()[before:]]
+    check("every request of the pinned agent carries the pin", got and all(p == want for p in got), got)
+    ok, out = m.sh(f"{name} pin {AGENT} off && {name} restart {AGENT} >/dev/null && sleep 6")
+    before = len(requests())
+    ask(owner, room, "hello without the pin", "the agent answers once the pin is ended")
+    got = [r.get("provider") for r in requests()[before:]]
+    check("once the pin is ended, no request carries it", got and all(p is None for p in got), got)
+
+
 def remake(m, owner, server, name, made):
     """Removes the agent and makes it again with the same name, folder and
     Matrix account, as after removing it by mistake, typing the password and
@@ -782,6 +814,7 @@ def main():
             a_file(m, owner, room, name, mport)
         if room:
             a_vote(m, owner, room, name, mport)
+            a_pin(m, owner, room, name, mport)
             a_planted_plugin(m, owner, room, name, mport, a.keys)
             a_shell(m, name, a.keys)
             a_signed_commit(m, name, a.keys)

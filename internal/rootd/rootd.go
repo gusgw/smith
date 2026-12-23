@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -45,6 +46,9 @@ type Request struct {
 	Owner string `json:"owner,omitempty"`
 	Token string `json:"token,omitempty"`
 	Model string `json:"model,omitempty"`
+	// Precision is a pin's precision, for the op "pin", whose Kind is the
+	// service, or "off", and whose Value is the hosts.
+	Precision string `json:"precision,omitempty"`
 	// Args is a key holder command, for the op "keyholder".
 	Args []string `json:"args,omitempty"`
 	// Version is the command's version, which must be the root service's.
@@ -64,6 +68,8 @@ type Response struct {
 	Grants  []string `json:"grants,omitempty"`
 	// Model is the agent's model, for the op "model".
 	Model string `json:"model,omitempty"`
+	// Pin is the agent's pin, for the op "pin".
+	Pin *Pin `json:"pin,omitempty"`
 	// Version is the root service's version, for the op "version".
 	Version string `json:"version,omitempty"`
 	// Changes are the rooms an agent has stopped acting on, because they
@@ -83,6 +89,7 @@ type AgentStatus struct {
 	KeyHolder string `json:"keyholder,omitempty"` // its service's state, such as active or failed
 	Owner     string `json:"owner,omitempty"`     // its owner's Matrix id
 	Model     string `json:"model,omitempty"`     // its model at the endpoint
+	Pin       string `json:"pin,omitempty"`       // what its model is pinned to, if it is
 	// Versions are the versions its key holder and bridge recorded when
 	// they last started, by part.
 	Versions map[string]string `json:"versions,omitempty"`
@@ -136,6 +143,8 @@ type Agent struct {
 	Account string `json:"account,omitempty"`
 	// Owner is the agent's owner, when it is not the installation's.
 	Owner string `json:"owner,omitempty"`
+	// Pin keeps the agent's model to particular hosts behind a router.
+	Pin *Pin `json:"pin,omitempty"`
 }
 
 // OwnerOf is the agent's owner: its own, or the installation's.
@@ -472,6 +481,31 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		}
 		return Response{OK: true, Changed: true, Model: a.Model}
 
+	case "pin":
+		// The agent's pin, from its next start; no Kind asks only.
+		a, err := s.readAgent(r.Agent)
+		if err != nil {
+			return fail("%v", err)
+		}
+		var p *Pin
+		switch r.Kind {
+		case "":
+			return Response{OK: true, Pin: a.Pin}
+		case "off":
+		default:
+			if p, err = newPin(r.Kind, r.Value, r.Precision); err != nil {
+				return fail("%v", err)
+			}
+		}
+		if reflect.DeepEqual(a.Pin, p) {
+			return Response{OK: true, Pin: a.Pin}
+		}
+		a.Pin = p
+		if err := s.writeAgent(*a); err != nil {
+			return fail("%v", err)
+		}
+		return Response{OK: true, Changed: true, Pin: a.Pin}
+
 	case "enable", "disable":
 		if _, err := s.readAgent(r.Agent); err != nil {
 			return fail("%v", err)
@@ -518,6 +552,9 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 			running, _ := s.Engine.Running(ctx, name.Machine(a.Name))
 			st := AgentStatus{Name: a.Name, Running: running, Folder: a.Folder, Owner: s.OwnerOf(*a),
 				Model: s.ModelOf(*a), Stopped: len(s.roomChanges(a.Name)), Versions: map[string]string{}}
+			if a.Pin != nil {
+				st.Pin = a.Pin.String()
+			}
 			for part, dir := range map[string]string{"key holder": "keyholder", "bridge": "bridge"} {
 				if b, err := os.ReadFile(filepath.Join(s.agentDir(a.Name), dir, "version")); err == nil {
 					st.Versions[part] = strings.TrimSpace(string(b))
