@@ -264,8 +264,12 @@ func TestTheBridgesSocketRefusesOthers(t *testing.T) {
 		if err := srv.forBridge(sock, uid); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := opencode.NewOnSocket("http://127.0.0.1:"+port, "x", sock).Info(context.Background()); err == nil || !strings.Contains(err.Error(), "EOF") && !strings.Contains(err.Error(), "reset") {
-			t.Errorf("served, or failed otherwise: %v", err)
+		// Refused, the connection is closed, which the client may meet at
+		// any point: any error will do, and any answer is one too many.
+		resp, err := opencode.NewOnSocket("http://127.0.0.1:"+port, "x", sock).HTTP.Get("http://127.0.0.1:" + port + "/")
+		if err == nil {
+			resp.Body.Close()
+			t.Errorf("served for the account %d, with %s", uid, resp.Status)
 		}
 	}
 }

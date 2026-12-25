@@ -318,9 +318,7 @@ func (o *OpenCode) Status(ctx context.Context) (Status, error) {
 		}
 	}
 	s.Busy = slices.Contains(active, o.SessionID)
-	if !s.Busy && msgs[0].Type != "idle" {
-		// Its messages say that it works, and it does not: OpenCode
-		// stopped in the middle.
+	if !s.Busy && cutOff(msgs) {
 		s.LastOutcome, s.LastReason = "was cut off by a restart", ""
 	}
 	if s.Busy {
@@ -337,6 +335,22 @@ func (o *OpenCode) Status(ctx context.Context) (Status, error) {
 		s.Turn, s.Repeats, s.Repeated = repeats(msgs)
 	}
 	return s, nil
+}
+
+// cutOff reports whether a conversation, newest message first, ends in the
+// middle of a turn, though nothing works on it: OpenCode stopped there.
+// Other records may follow a turn's end, such as that of the agent's model,
+// which the bridge sets at every start.
+func cutOff(msgs []opencode.Message) bool {
+	for _, m := range msgs {
+		switch m.Type {
+		case "idle":
+			return false
+		case "user", "assistant", "synthetic":
+			return true
+		}
+	}
+	return false
 }
 
 // repeats looks at the running turn, newest message first: the message it

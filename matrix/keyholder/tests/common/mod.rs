@@ -235,6 +235,25 @@ impl Owner {
         Ok(self.client.create_dm(user).await?.room_id().to_owned())
     }
 
+    /// Marks a room as the direct chat with its other member, and waits until
+    /// this client knows it. Asked to verify before that, it would open a new
+    /// room for it, which the agent is not granted and does not join.
+    pub async fn make_direct(&self, room: &OwnedRoomId) -> Result<()> {
+        let room = self
+            .client
+            .get_room(room)
+            .ok_or_else(|| anyhow!("not in the room"))?;
+        room.set_is_direct(true).await?;
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while room.direct_targets().is_empty() {
+            if tokio::time::Instant::now() > deadline {
+                bail!("the room was not marked as a direct chat");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
     /// Plays the owner's part of the emoji comparison: requests it, accepts
     /// the agent's comparison, and returns the emoji once keys are
     /// exchanged, with the comparison to confirm.

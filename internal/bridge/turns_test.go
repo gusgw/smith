@@ -301,6 +301,17 @@ func TestEndToEndARestartSetsTheQueueGoing(t *testing.T) {
 	m.until(t, "the first answer", func() bool { return len(m.said()) == 1 })
 	m.idle(t)
 	ctx := context.Background()
+	// Another start, which records the agent's model after the turn's end,
+	// does not make that turn look cut off.
+	if err := m.agent.C.SwitchModel(ctx, m.agent.SessionID, opencode.ProviderID, "test-model"); err != nil {
+		t.Fatal(err)
+	}
+	if msgs, _ := m.agent.C.Messages(ctx, m.agent.SessionID); len(msgs) == 0 || msgs[0].Type == "idle" {
+		t.Fatal("the change of model left no record, so this shows nothing")
+	}
+	if s, err := m.agent.Status(ctx); err != nil || s.LastOutcome != "succeeded" {
+		t.Errorf("after a start the last turn %q (%v)", s.LastOutcome, err)
+	}
 	// Admitted, and not begun, as when the machine stops at that moment.
 	id := opencode.PromptID("$waiting")
 	start := false

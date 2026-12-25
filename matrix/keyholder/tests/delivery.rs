@@ -702,12 +702,7 @@ async fn the_owners_identity_reset() -> anyhow::Result<()> {
 
     // The owner compares emoji with the agent again, in their direct chat as
     // Element would; then the held message is delivered.
-    s.owner
-        .client
-        .get_room(&s.room)
-        .unwrap()
-        .set_is_direct(true)
-        .await?;
+    s.owner.make_direct(&s.room).await?;
     let (mut child, mut stdin, mut lines) = s.kh.spawn(&["verify", s.owner.user.as_str()])?;
     let (owner_emoji, sas) = s.owner.start_verification(&s.agent).await?;
     let shown = loop {
@@ -1293,12 +1288,7 @@ async fn a_failed_comparison_leaves_the_identity_refused() -> anyhow::Result<()>
     let v = send_as_agent(&mut kh, s.room.as_str(), "r-1", "secret (1)").await;
     assert_eq!(v["type"], "send_failed", "{v}");
     kh.kill().await?;
-    s.owner
-        .client
-        .get_room(&s.room)
-        .unwrap()
-        .set_is_direct(true)
-        .await?;
+    s.owner.make_direct(&s.room).await?;
     let (mut child, mut stdin, mut lines) = s.kh.spawn(&["verify", s.owner.user.as_str()])?;
     let _ = s.owner.start_verification(&s.agent).await?;
     loop {
@@ -1599,5 +1589,39 @@ async fn a_revoked_room_delivers_nothing() -> anyhow::Result<()> {
         }
     }
     assert!(!got, "a message from a revoked room was passed on");
+    Ok(())
+}
+
+/// The owner deletes a message that is held. Neither the messages after it
+/// nor those that wait at the next start are held up by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_message_holds_up_no_other() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let env = [
+        ("KEYHOLDER_RETRY_SECS", "1"),
+        ("KEYHOLDER_HOLD_ALERT_SECS", "1"),
+    ];
+    let (s, mut kh) = setup(&url, &url, &env).await?;
+    s.owner.send(&s.room, "before").await?;
+    kh.take("before").await?;
+    let new = Owner::login(&url, &s.owner.user, &s.owner.password, false).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let held = new.send(&s.room, "from a device not verified").await?;
+    kh.expect("held").await?;
+    s.owner
+        .client
+        .get_room(&s.room)
+        .unwrap()
+        .redact(&held, None, None)
+        .await?;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    s.owner.send(&s.room, "after the deletion").await?;
+    kh.take("after the deletion").await?;
+    assert_eq!(kh.stop().await?, Some(0));
+    s.owner.send(&s.room, "while it was stopped").await?;
+    let mut kh = s.kh.start().await?;
+    kh.take("while it was stopped").await?;
     Ok(())
 }

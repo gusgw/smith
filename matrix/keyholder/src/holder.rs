@@ -428,6 +428,15 @@ impl Holder {
             }
             _ => return Ok(Verdict::Skip(String::new())),
         }
+        // What was sent before a recovery may have been carried out before
+        // the store was lost, and nothing here remembers. So it is refused,
+        // whichever way its key has come, and without waiting for the key:
+        // the old keys come from the backup one after another, and each
+        // message would be refused by itself, with a notice of its own.
+        let sent: i64 = raw.get_field("origin_server_ts")?.unwrap_or(0);
+        if sent < self.recovered_at_ms {
+            return Ok(Verdict::Refuse(BEFORE_RECOVERY.into()));
+        }
         let ev: TimelineEvent = room.decrypt_event(raw.cast_ref_unchecked(), None).await?;
         let verdict = self.judge(&ev, id).await;
         if matches!(verdict, Verdict::Deliver { .. })
@@ -624,12 +633,6 @@ impl Holder {
             .ok()
             .flatten()
             .unwrap_or(0);
-        // What was sent before a recovery may have been carried out before
-        // the store was lost, and nothing here remembers. So it is refused
-        // whichever way its key has come.
-        if ts < self.recovered_at_ms {
-            return Verdict::Refuse(BEFORE_RECOVERY.into());
-        }
         let deliver = || Verdict::Deliver {
             device: info
                 .sender_device
