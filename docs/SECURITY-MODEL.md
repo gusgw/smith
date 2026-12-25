@@ -31,7 +31,8 @@ own user id inside a user namespace.
   settings, its standing instructions, its database or the model key, and
   cannot make or change anything in OpenCode's folders. It cannot read
   another process's memory or start-up environment, and cannot connect to
-  any agent's OpenCode server. On Linux 6.12 or later, it also cannot reach
+  any agent's OpenCode server, or listen on a port kept for another agent's.
+  On Linux 6.12 or later, it also cannot reach
   the host's abstract sockets, a kind of local socket that the box would
   otherwise share with the host; on older kernels, such as Ubuntu 24.04's
   6.8, it can.
@@ -43,6 +44,17 @@ own user id inside a user namespace.
   test command checks all of this from inside, and the agent does not start
   if any check fails. `smith doctor` checks that the kernel's Landlock is
   version 4 or later (Linux 6.7).
+- **Who answers for OpenCode.** OpenCode can serve only on a network port of
+  the machine itself, and while it is stopped any program on the machine
+  could listen there in its place. So nothing of smith's speaks to that port
+  directly. The program in the box that starts OpenCode passes on the
+  messages from your room, and what you type in an attached terminal, and it
+  does so only while the OpenCode it started holds the port itself. The part
+  of smith that carries your messages reaches it through a socket that no
+  other account can use. In releases up to 0.2.15 another program on the
+  machine, or a command in another agent's box, could take the port of a
+  stopped agent, and would then have been given OpenCode's password and your
+  messages.
 - **The terminal you attach.** `smith attach` runs OpenCode's own interface
   in the box. The interface is not restricted as the agent's commands are,
   and it holds OpenCode's password, because it must reach OpenCode's server.
@@ -87,7 +99,13 @@ own user id inside a user namespace.
 - **Who is listened to.** The agent acts only on messages from your own
   verified sessions. If someone joins the room, the room's settings or
   anyone's power change, or you reset your identity, the agent holds your
-  messages and acts on nothing until you look at the change at the terminal.
+  messages, acts on nothing and says nothing in the room, until you look at
+  the change at the terminal.
+- **Who can read.** The agent sends only to a room that is encrypted, whose
+  members are the ones you accepted, and only while your identity is the one
+  you confirmed by emoji. If any of these cannot be checked, it does not
+  send. A hostile homeserver that adds a member in the instant between the
+  check and the sending could read that one message; the next is stopped.
 - **Answers by poll.** A vote in a request's poll counts only if it comes from
   one of your verified sessions, encrypted, as a message must. Matrix leaves
   outside the encryption the link from a vote to its poll, so smith never

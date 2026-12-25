@@ -24,6 +24,9 @@ type Reply struct {
 	When      string     `json:"when,omitempty"`
 	Text      string     `json:"text,omitempty"`
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
+	// Status, if set, refuses the request with this HTTP status, giving
+	// Text as the reason.
+	Status int `json:"status,omitempty"`
 }
 
 // Script is the list of replies the server plays back.
@@ -121,6 +124,12 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply, id := s.pick(raw, lastUser(req), len(req.Tools) > 0)
+	if reply.Status != 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(reply.Status)
+		json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": reply.Text}})
+		return
+	}
 	if req.Stream {
 		s.stream(w, reply, id)
 		return

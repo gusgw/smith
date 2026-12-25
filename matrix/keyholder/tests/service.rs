@@ -199,7 +199,10 @@ async fn a_lost_store_is_recovered_from_key_backup() -> anyhow::Result<()> {
     let mut kh = s.kh.start().await?;
     let refused = kh.expect("refused").await?;
     assert!(
-        refused["reason"].as_str().unwrap().contains("key backup"),
+        refused["reason"]
+            .as_str()
+            .unwrap()
+            .contains("before the agent was recovered"),
         "{refused}"
     );
     // Once the owner's client knows the new device, it sends the room key
@@ -210,4 +213,180 @@ async fn a_lost_store_is_recovered_from_key_backup() -> anyhow::Result<()> {
     s.owner.send(&s.room, "after the recovery").await?;
     kh.take("after the recovery").await?;
     kh.quiet(QUICK).await
+}
+
+/// Log-in is cut short after the device is made and before the recovery key
+/// is shown: it must not count as done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_cut_short_does_not_count_as_done() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let proxy = Proxy::start(&url).await?;
+    proxy
+        .rules(serde_json::json!([{"method": "PUT", "path": "/account_data/m.secret_storage", "action": "drop"}]))
+        .await?;
+    let mut kh = KeyHolder::new(&proxy.url)?;
+    let first = kh.login().await;
+    assert!(first.is_err());
+    proxy.clear().await?;
+    let who = kh.command_output(&["whoami"], &[]).await?;
+    let who: serde_json::Value = serde_json::from_str(who.trim())?;
+    assert_eq!(who["logged_in"], false, "no recovery key was ever shown");
+    // The same command again goes on from there, with the same device, and
+    // shows the key.
+    let (user, password) = (kh.user.clone().unwrap(), kh.password.clone().unwrap());
+    let args = ["login", user.as_str(), "test agent"];
+    let (code, out) = kh.command_status(&args, &[&password]).await?;
+    assert_eq!(code, Some(0), "{out}");
+    let done: serde_json::Value = serde_json::from_str(out.trim())?;
+    assert!(done["recovery_key"].as_str().is_some_and(|k| k.len() > 40));
+    let who = kh.command_output(&["whoami"], &[]).await?;
+    let who: serde_json::Value = serde_json::from_str(who.trim())?;
+    assert_eq!(who["logged_in"], true);
+    assert_eq!(who["device_id"], done["device_id"]);
+    let devices = kh.command_output(&["devices"], &[]).await?;
+    assert_eq!(devices.matches("test agent").count(), 1, "{devices}");
+    // The key is the one that recovers the agent.
+    std::fs::remove_dir_all(kh.dir.path().join("state"))?;
+    let key = done["recovery_key"].as_str().unwrap();
+    let args = ["recover", user.as_str(), "again", "@owner:localhost"];
+    let (code, out) = kh.command_status(&args, &[&password, key]).await?;
+    assert_eq!(code, Some(0), "{out}");
+    Ok(())
+}
+
+/// A mistyped recovery key must not make the right one useless.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_recovery_key_can_be_corrected() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let (s, kh) = setup(&url, &url, &[]).await?;
+    assert_eq!(kh.stop().await?, Some(0));
+    std::fs::remove_dir_all(s.kh.dir.path().join("state"))?;
+    let user = s.agent.to_string();
+    let args = ["recover", user.as_str(), "again", s.owner.user.as_str()];
+    let password = s.kh.password.as_deref().unwrap();
+    let right = s.kh.recovery_key.as_deref().unwrap();
+    let (code, _) =
+        s.kh.command_status(&args, &[password, "EsTx wrong key"])
+            .await?;
+    assert_ne!(code, Some(0));
+    let who = s.kh.command_output(&["whoami"], &[]).await?;
+    assert!(who.contains("\"logged_in\":false"), "{who}");
+    let (code, out) = s.kh.command_status(&args, &[password, right]).await?;
+    assert_eq!(
+        code,
+        Some(0),
+        "the right recovery key is refused after a wrong one: {out}"
+    );
+    Ok(())
+}
+
+/// After the store is lost and recovered, a message the agent has already
+/// obeyed must not be delivered again, even if the owner writes before the
+/// recovered key holder first runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_does_not_deliver_an_old_message_again() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let (s, mut kh) = setup(&url, &url, &[]).await?;
+    s.owner.send(&s.room, "delete the old branch").await?;
+    kh.take("delete the old branch").await?;
+    assert_eq!(kh.stop().await?, Some(0));
+    std::fs::remove_dir_all(s.kh.dir.path().join("state"))?;
+    let user = s.agent.to_string();
+    let out =
+        s.kh.command_output(
+            &[
+                "recover",
+                &user,
+                "test agent (recovered)",
+                s.owner.user.as_str(),
+            ],
+            &[
+                s.kh.password.as_deref().unwrap(),
+                s.kh.recovery_key.as_deref().unwrap(),
+            ],
+        )
+        .await?;
+    let device: serde_json::Value = serde_json::from_str(out.trim())?;
+    s.owner
+        .wait_for_device(&s.agent, device["device_id"].as_str().unwrap())
+        .await?;
+    // The one difference from a_lost_store_is_recovered_from_key_backup: the
+    // owner writes before the recovered key holder starts, not after.
+    s.owner.send(&s.room, "are you back?").await?;
+    let mut kh = s.kh.start().await?;
+    let mut again = false;
+    while let Some(v) = kh.next(Duration::from_secs(15)).await {
+        if v["type"] == "message" {
+            again |= v["content"]["body"] == "delete the old branch";
+            let id = v["event_id"].clone();
+            kh.ack(&id).await?;
+        }
+    }
+    assert!(
+        !again,
+        "a message obeyed before the loss was delivered again"
+    );
+    Ok(())
+}
+
+/// A recovered key holder refuses twenty-five old messages with one notice,
+/// and gives it again at each connection until the bridge has posted it.
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_gives_one_notice_for_many_old_messages() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let (s, mut kh) = setup(&url, &url, &[]).await?;
+    for i in 0..25 {
+        s.owner.send(&s.room, &format!("old {i}")).await?;
+        kh.take(&format!("old {i}")).await?;
+    }
+    assert_eq!(kh.stop().await?, Some(0));
+    std::fs::remove_dir_all(s.kh.dir.path().join("state"))?;
+    let user = s.agent.to_string();
+    let out =
+        s.kh.command_output(
+            &[
+                "recover",
+                &user,
+                "test agent (recovered)",
+                s.owner.user.as_str(),
+            ],
+            &[
+                s.kh.password.as_deref().unwrap(),
+                s.kh.recovery_key.as_deref().unwrap(),
+            ],
+        )
+        .await?;
+    let device: serde_json::Value = serde_json::from_str(out.trim())?;
+    s.owner
+        .wait_for_device(&s.agent, device["device_id"].as_str().unwrap())
+        .await?;
+    let mut kh = s.kh.start().await?;
+    let first = kh.expect("refused").await?;
+    let reason = first["reason"].as_str().unwrap();
+    assert!(reason.contains("as were the 24 before it"), "{reason}");
+    assert!(
+        kh.next(Duration::from_secs(5)).await.is_none(),
+        "more notices"
+    );
+    kh.reconnect().await?;
+    let again = kh.expect("refused").await?;
+    assert_eq!(again["event_id"], first["event_id"]);
+    let request = format!("refused-{}", first["event_id"].as_str().unwrap());
+    kh.write(serde_json::json!({"type": "send", "request": request, "room": s.room, "body": "Old messages were refused."}))
+        .await?;
+    kh.expect("sent").await?;
+    kh.reconnect().await?;
+    assert!(
+        kh.next(Duration::from_secs(5)).await.is_none(),
+        "told again"
+    );
+    Ok(())
 }

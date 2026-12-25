@@ -22,28 +22,31 @@ var PATH = []string{"/usr/local/bin", "/usr/bin", "/bin"}
 
 // Commands is the restriction on every command the agent runs: it hides
 // OpenCode's password, its database, its settings and standing context,
-// the attach socket's folder, the terminal interface's folder and the model
-// key, none of which a command needs. The ports are closed by OpenCode's
+// the folders of the supervisor's sockets, the terminal interface's folder
+// and the model key, none of which a command needs. The ports are closed by OpenCode's
 // restriction, which every command inherits.
 func Commands() Policy {
 	return Policy{Root: "/", Hide: []string{
-		box.PasswordFile, box.ModelTokenFile, box.Config, box.Data, box.Attach, box.Terminal,
+		box.PasswordFile, box.ModelTokenFile, box.Config, box.Data, box.Attach, box.Server, box.Terminal,
 	}}
 }
 
 // OpenCode is the restriction on OpenCode itself, and so on everything it
 // starts: it hides the password file, which OpenCode is given at start,
-// the attach socket's folder, and the terminal interface's folder, where
-// the interface would load whatever OpenCode's tools wrote as its own
-// settings and plugins; it refuses connections to every agent's
-// OpenCode server, which only the bridge may reach; and it refuses
+// the folders of the supervisor's sockets, and the terminal interface's
+// folder, where the interface would load whatever OpenCode's tools wrote as
+// its own settings and plugins; it refuses connections to every agent's
+// OpenCode server, which only the bridge may reach, and listening on any
+// agent's port but port, OpenCode's own (0 for none), since a program that
+// listened there would be taken for that agent's OpenCode; and it refuses
 // abstract Unix sockets outside the box's restriction, such as the host's.
-func OpenCode() Policy {
+func OpenCode(port int) Policy {
 	return Policy{
 		Root:            "/",
-		Hide:            []string{box.PasswordFile, box.Attach, box.Terminal},
+		Hide:            []string{box.PasswordFile, box.Attach, box.Server, box.Terminal},
 		FirstPort:       FirstPort,
 		LastPort:        LastPort,
+		ListenPort:      port,
 		AbstractSockets: true,
 	}
 }

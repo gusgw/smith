@@ -52,15 +52,27 @@ type State struct {
 	Used     map[string]bool     `json:"used"`    // every code ever given out
 	Allowed  []Allowed           `json:"allowed"`
 	LastRoom string              `json:"last_room"`
-	// Relayed is the last assistant message whose text was passed on
-	// because its turn ended without a reply.
+	// Settled is OpenCode's record of the end of the last run whose
+	// answers the bridge has dealt with. Relayed is the last answer that a
+	// release up to 0.2.15 passed on, which kept no such record.
+	Settled string `json:"settled,omitempty"`
 	Relayed string `json:"relayed"`
+	// Answered are the owner's newest messages that got a reply, as
+	// OpenCode calls them. StandsFor says for which of them the bridge
+	// itself prompted the agent, and Woken how often it did so after a
+	// restart.
+	Answered  []string          `json:"replied_to,omitempty"`
+	StandsFor map[string]string `json:"stands_for,omitempty"`
+	Woken     map[string]int    `json:"woken,omitempty"`
+	// Failed is OpenCode's record of the last failed turn that the owner
+	// was told of.
+	Failed string `json:"failed,omitempty"`
 	// Turn is the owner's latest message. A reply's request id is made from
 	// the message its turn answers, asked of the agent, or from this if the
 	// agent cannot say.
 	Turn string `json:"turn,omitempty"`
 	// Sent counts the replies sent since the owner's last message, by a
-	// hash of their room and text, so that a turn OpenCode resumes after a
+	// hash of the message answered, their room and text, so that a turn OpenCode resumes after a
 	// power cut cannot send one again. No text
 	// is kept.
 	Sent map[string]int `json:"sent,omitempty"`

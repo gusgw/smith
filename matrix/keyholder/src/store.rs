@@ -29,6 +29,16 @@ pub struct Held {
     pub told: bool,
 }
 
+/// Something the owner is to be told of a message, until the bridge has
+/// posted it: kind is "held", "lost" or "refused".
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notice {
+    pub kind: String,
+    pub room: String,
+    pub event_id: String,
+    pub reason: String,
+}
+
 pub enum Replay {
     New,
     Same,
@@ -50,7 +60,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS sends (request TEXT PRIMARY KEY, room TEXT NOT NULL,
                  first_tried INTEGER NOT NULL, event_id TEXT);
              CREATE TABLE IF NOT EXISTS examined (event_id TEXT PRIMARY KEY, room TEXT NOT NULL,
-                 outcome TEXT NOT NULL, at INTEGER NOT NULL);",
+                 outcome TEXT NOT NULL, at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS notices (kind TEXT NOT NULL, event_id TEXT NOT NULL,
+                 room TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY (kind, event_id));",
         )?;
         Ok(Store { db })
     }
@@ -67,6 +79,47 @@ impl Store {
             "INSERT INTO kv (key, value) VALUES (?1, ?2)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             [key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove(&self, key: &str) -> Result<()> {
+        self.db.execute("DELETE FROM kv WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    /// Keeps a notice for the owner until notice_posted.
+    pub fn add_notice(&self, n: &Notice) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO notices (kind, event_id, room, reason) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (kind, event_id) DO UPDATE SET reason = excluded.reason",
+            params![n.kind, n.event_id, n.room, n.reason],
+        )?;
+        Ok(())
+    }
+
+    /// The notices that the owner has not been given, oldest first.
+    pub fn notices(&self) -> Result<Vec<Notice>> {
+        let mut st = self
+            .db
+            .prepare("SELECT kind, room, event_id, reason FROM notices ORDER BY rowid")?;
+        let rows = st.query_map([], |r| {
+            Ok(Notice {
+                kind: r.get(0)?,
+                room: r.get(1)?,
+                event_id: r.get(2)?,
+                reason: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Forgets a notice once it is posted. The bridge posts it under the
+    /// request id KIND-EVENT (docs/protocol.md).
+    pub fn notice_posted(&self, request: &str) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM notices WHERE kind || '-' || event_id = ?1",
+            [request],
         )?;
         Ok(())
     }
@@ -161,10 +214,12 @@ impl Store {
         Ok(())
     }
 
+    /// Ends the holding of a message. That it was held need not be told any
+    /// more, if it has not been.
     pub fn release(&self, event_id: &str) -> Result<()> {
         self.db
             .execute("DELETE FROM held WHERE event_id = ?1", [event_id])?;
-        Ok(())
+        self.notice_posted(&format!("held-{event_id}"))
     }
 
     /// Records that a room message used this session and index, and reports
@@ -247,6 +302,23 @@ mod tests {
         assert!(s.held().unwrap()[0].told);
         s.release("$a").unwrap();
         assert!(s.held().unwrap().is_empty());
+
+        let n = |kind: &str| Notice {
+            kind: kind.into(),
+            room: "!r".into(),
+            event_id: "$b".into(),
+            reason: "why".into(),
+        };
+        s.hold("!r", "$b", "no key", 10).unwrap();
+        for kind in ["held", "refused", "refused"] {
+            s.add_notice(&n(kind)).unwrap();
+        }
+        assert_eq!(s.notices().unwrap(), vec![n("held"), n("refused")]);
+        s.release("$b").unwrap();
+        assert_eq!(s.notices().unwrap(), vec![n("refused")]);
+        s.notice_posted("refused-$other").unwrap();
+        s.notice_posted("refused-$b").unwrap();
+        assert!(s.notices().unwrap().is_empty());
 
         assert!(matches!(s.check_replay("S", 0, "$x").unwrap(), Replay::New));
         assert!(matches!(

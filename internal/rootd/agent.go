@@ -169,30 +169,36 @@ func (s *Server) setUpServices(ctx context.Context, a Agent) error {
 		"KEYHOLDER_SEND_DIR=" + s.filesOutDir(a.Name),
 	}, "\n") + "\n"
 	// The speech-to-text endpoint's key, if there is one, is copied for the
-	// bridge alone, which makes the requests.
+	// bridge alone, which makes the requests, in the agent's record, where
+	// the bridge cannot put anything in its place. Releases up to 0.2.15
+	// kept it in the bridge's own folder.
 	speech := []string{"BRIDGE_SPEECH_ENDPOINT=" + s.Config.Speech.Endpoint, "BRIDGE_SPEECH_MODEL=" + s.Config.Speech.Model}
-	speechToken := filepath.Join(dir, "bridge", "speech-token")
+	speechToken := filepath.Join(dir, "speech-token")
+	os.Remove(filepath.Join(dir, "bridge", "speech-token"))
 	os.Remove(speechToken)
 	if s.Config.Speech.Endpoint != "" && s.Config.Speech.TokenFile != "" {
 		token, err := os.ReadFile(s.Config.Speech.TokenFile)
 		if err != nil {
 			return fmt.Errorf("reading the speech endpoint's key: %w", err)
 		}
-		if err := os.WriteFile(speechToken, token, 0o400); err != nil {
-			return err
-		}
-		if err := ownedBy(speechToken, buid, bgid, 0o400); err != nil {
+		if err := replaceFile(speechToken, token, 0, bgid, 0o440); err != nil {
 			return err
 		}
 		speech = append(speech, "BRIDGE_SPEECH_TOKEN_FILE="+speechToken)
+	}
+	pin := ""
+	if a.Pin != nil {
+		pin = a.Pin.String()
 	}
 	bridgeEnv := strings.Join(append([]string{
 		"BRIDGE_AGENT=" + a.Name,
 		"BRIDGE_STATE_DIR=" + filepath.Join(dir, "bridge"),
 		"BRIDGE_KEYHOLDER_SOCKET=" + units.KeyHolderSocket(a.Name),
 		"BRIDGE_OPENCODE_URL=http://127.0.0.1:" + strconv.Itoa(a.Port),
+		"BRIDGE_OPENCODE_SOCKET=" + filepath.Join(s.serverDir(a.Name), units.ServerSocketName),
 		"BRIDGE_DIRECTORY=" + a.Folder,
 		"BRIDGE_MODEL=" + s.ModelOf(a),
+		"BRIDGE_PIN=" + pin,
 		"BRIDGE_ALLOWS_FILE=" + rec.AllowsFile(),
 		"BRIDGE_FOLDERS_FILE=" + rec.FoldersFile(),
 		"BRIDGE_BACKLOG_MESSAGES=" + strconv.Itoa(s.Config.Backlog.Messages),
@@ -238,7 +244,7 @@ type RoomChange struct {
 // roomChanges reads the key holder's record of the rooms it has stopped
 // acting on.
 func (s *Server) roomChanges(agent string) []RoomChange {
-	b, err := os.ReadFile(filepath.Join(s.agentDir(agent), "keyholder", "suspended.json"))
+	b, err := readPlain(filepath.Join(s.agentDir(agent), "keyholder", "suspended.json"))
 	if err != nil {
 		return nil
 	}

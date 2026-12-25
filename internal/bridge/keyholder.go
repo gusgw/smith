@@ -23,6 +23,8 @@ type KeyHolder struct {
 
 	mu      sync.Mutex
 	waiting map[string]chan any
+	queue   []any         // read, and not yet in Events
+	more    chan struct{} // holds one sign that the queue has grown
 	done    chan struct{}
 }
 
@@ -69,9 +71,37 @@ func dialOnce(ctx context.Context, path string) (*KeyHolder, error) {
 		return nil, err
 	}
 	k := &KeyHolder{conn: conn, raw: raw, Welcome: w, Events: make(chan any, 16),
-		waiting: map[string]chan any{}, done: make(chan struct{})}
+		waiting: map[string]chan any{}, done: make(chan struct{}), more: make(chan struct{}, 1)}
 	go k.read()
+	go k.hand()
 	return k, nil
+}
+
+// hand passes on what read has put by. The bridge takes these one at a time,
+// and while it deals with one it waits for answers of the key holder's,
+// which come by the same connection; so read must never wait for the bridge.
+func (k *KeyHolder) hand() {
+	for {
+		k.mu.Lock()
+		var next any
+		if len(k.queue) > 0 {
+			next, k.queue = k.queue[0], k.queue[1:]
+		}
+		k.mu.Unlock()
+		if next == nil {
+			select {
+			case <-k.more:
+				continue
+			case <-k.done:
+				return
+			}
+		}
+		select {
+		case k.Events <- next:
+		case <-k.done:
+			return
+		}
+	}
 }
 
 func (k *KeyHolder) read() {
@@ -95,10 +125,12 @@ func (k *KeyHolder) read() {
 		}
 		switch m := msg.(type) {
 		case *khproto.Message, *khproto.Held, *khproto.Lost, *khproto.Refused:
+			k.mu.Lock()
+			k.queue = append(k.queue, m)
+			k.mu.Unlock()
 			select {
-			case k.Events <- m:
-			case <-k.done:
-				return
+			case k.more <- struct{}{}:
+			default:
 			}
 		case *khproto.Sent:
 			k.answer(m.Request, m)

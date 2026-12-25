@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"smith/internal/opencode"
@@ -21,6 +24,13 @@ type OpenCode struct {
 	// Model is the agent's model, which the session is switched to at the
 	// start; empty leaves the session's own.
 	Model string
+
+	// asked is the session that each request was made in: the agent's, or
+	// one that the agent made for a helper. helpers remembers of which
+	// sessions that is true.
+	mu      sync.Mutex
+	asked   map[string]string
+	helpers map[string]bool
 }
 
 // Start waits until the server answers, creates or adopts the agent's one
@@ -68,7 +78,31 @@ func (o *OpenCode) Prompt(ctx context.Context, eventID, text string, steer bool)
 func (o *OpenCode) Interrupt(ctx context.Context) error { return o.C.Interrupt(ctx, o.SessionID) }
 
 func (o *OpenCode) Pending(ctx context.Context) ([]Request, error) {
-	perms, err := o.C.Permissions(ctx, o.SessionID)
+	sessions, err := o.working(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []Request
+	asked := map[string]string{}
+	for _, s := range sessions {
+		requests, err := o.pendingIn(ctx, s)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range requests {
+			asked[r.ID] = s
+		}
+		out = append(out, requests...)
+	}
+	o.mu.Lock()
+	o.asked = asked
+	o.mu.Unlock()
+	return out, nil
+}
+
+// pendingIn lists what waits for an answer in one session.
+func (o *OpenCode) pendingIn(ctx context.Context, session string) ([]Request, error) {
+	perms, err := o.C.Permissions(ctx, session)
 	if err != nil {
 		return nil, err
 	}
@@ -107,18 +141,18 @@ func (o *OpenCode) Pending(ctx context.Context) ([]Request, error) {
 				r.Folder = meta.Root
 			}
 		case "shell":
-			// The request does not say where the command runs; the tool
-			// call that asked does.
+			// The request does not say where the command runs, nor all of
+			// it; the tool call that asked does.
 			if msgs == nil {
-				if msgs, err = o.C.Messages(ctx, o.SessionID); err != nil {
+				if msgs, err = o.C.Messages(ctx, session); err != nil {
 					return nil, err
 				}
 			}
-			r.Folder = workdir(msgs, p.Source.MessageID, p.Source.ID)
+			r.Command, r.Folder = asWritten(msgs, p.Source.MessageID, p.Source.ID)
 		}
 		out = append(out, r)
 	}
-	forms, err := o.C.Forms(ctx, o.SessionID)
+	forms, err := o.C.Forms(ctx, session)
 	if err != nil {
 		return nil, err
 	}
@@ -151,9 +185,10 @@ func (o *OpenCode) Pending(ctx context.Context) ([]Request, error) {
 	return out, nil
 }
 
-// workdir is the folder a shell tool call asked to run in, or "" if it named
-// none or the call is not found.
-func workdir(msgs []opencode.Message, messageID, callID string) string {
+// asWritten is the command of a shell tool call as the agent wrote it, and
+// the folder it asked to run in, or "" if it named none; both are "" if the
+// call is not found.
+func asWritten(msgs []opencode.Message, messageID, callID string) (command, folder string) {
 	for _, m := range msgs {
 		if m.ID != messageID {
 			continue
@@ -161,14 +196,15 @@ func workdir(msgs []opencode.Message, messageID, callID string) string {
 		for _, part := range m.Content {
 			if part.Type == "tool" && part.ID == callID {
 				var in struct {
+					Command string `json:"command"`
 					Workdir string `json:"workdir"`
 				}
 				json.Unmarshal(part.State.Input, &in)
-				return in.Workdir
+				return in.Command, in.Workdir
 			}
 		}
 	}
-	return ""
+	return "", ""
 }
 
 func notPending(err error) error {
@@ -181,19 +217,81 @@ func notPending(err error) error {
 // Allow answers once. OpenCode's "always" is never sent: it would save a
 // rule for the whole project.
 func (o *OpenCode) Allow(ctx context.Context, id string) error {
-	return notPending(o.C.ReplyPermission(ctx, o.SessionID, id, "once", ""))
+	return notPending(o.C.ReplyPermission(ctx, o.askedIn(id), id, "once", ""))
 }
 
 func (o *OpenCode) Refuse(ctx context.Context, id, reason string) error {
-	return notPending(o.C.ReplyPermission(ctx, o.SessionID, id, "reject", reason))
+	return notPending(o.C.ReplyPermission(ctx, o.askedIn(id), id, "reject", reason))
 }
 
 func (o *OpenCode) Answer(ctx context.Context, id string, answers map[string]any) error {
-	return notPending(o.C.ReplyForm(ctx, o.SessionID, id, answers))
+	return notPending(o.C.ReplyForm(ctx, o.askedIn(id), id, answers))
 }
 
 func (o *OpenCode) Cancel(ctx context.Context, id, message string) error {
-	return notPending(o.C.CancelForm(ctx, o.SessionID, id, message))
+	return notPending(o.C.CancelForm(ctx, o.askedIn(id), id, message))
+}
+
+// askedIn is the session in which a request was made, as Pending last saw.
+func (o *OpenCode) askedIn(request string) string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if s := o.asked[request]; s != "" {
+		return s
+	}
+	return o.SessionID
+}
+
+// working lists the agent's session and those of the helpers that work for
+// it now, or for one of its helpers. OpenCode gives each helper, which it
+// calls a subagent, a session of its own, and what the helper asks is asked
+// there. A session that the owner opened at the terminal is not a helper's:
+// what it asks, it asks there.
+func (o *OpenCode) working(ctx context.Context) ([]string, error) {
+	active, err := o.C.Active(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := []string{o.SessionID}
+	for _, s := range active {
+		if s == o.SessionID {
+			continue
+		}
+		helper, err := o.isHelper(ctx, s)
+		if err != nil {
+			return nil, err
+		}
+		if helper {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
+func (o *OpenCode) isHelper(ctx context.Context, session string) (bool, error) {
+	o.mu.Lock()
+	helper, known := o.helpers[session]
+	o.mu.Unlock()
+	if known {
+		return helper, nil
+	}
+	for at, depth := session, 0; at != "" && depth < 10; depth++ {
+		parent, err := o.C.Parent(ctx, at)
+		if err != nil {
+			return false, err
+		}
+		if at = parent; at == o.SessionID {
+			helper = true
+			break
+		}
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.helpers == nil {
+		o.helpers = map[string]bool{}
+	}
+	o.helpers[session] = helper
+	return helper, nil
 }
 
 func (o *OpenCode) SetRules(ctx context.Context, standing, commands []string) error {
@@ -201,18 +299,30 @@ func (o *OpenCode) SetRules(ctx context.Context, standing, commands []string) er
 }
 
 func (o *OpenCode) Status(ctx context.Context) (Status, error) {
-	msgs, err := o.C.Messages(ctx, o.SessionID)
+	msgs, err := o.untilUser(ctx)
 	if err != nil || len(msgs) == 0 {
+		return Status{}, err
+	}
+	active, err := o.C.Active(ctx)
+	if err != nil {
 		return Status{}, err
 	}
 	s := Status{LastActivity: time.UnixMilli(lastActivity(msgs[0]))}
 	for _, m := range msgs {
 		if m.Type == "idle" {
 			s.LastOutcome = m.Outcome
+			if m.Error != nil {
+				s.LastReason = m.Error.Message
+			}
 			break
 		}
 	}
-	s.Busy = msgs[0].Type != "idle"
+	s.Busy = slices.Contains(active, o.SessionID)
+	if !s.Busy && msgs[0].Type != "idle" {
+		// Its messages say that it works, and it does not: OpenCode
+		// stopped in the middle.
+		s.LastOutcome, s.LastReason = "was cut off by a restart", ""
+	}
 	if s.Busy {
 		for _, m := range msgs {
 			for _, p := range m.Content {
@@ -281,24 +391,178 @@ func lastActivity(m opencode.Message) int64 {
 	return last
 }
 
-func (o *OpenCode) LastText(ctx context.Context) (string, string, error) {
-	msgs, err := o.C.Messages(ctx, o.SessionID)
+// untilUser reads the conversation back to the newest message given to the
+// agent. A long turn's own messages fill many pages.
+func (o *OpenCode) untilUser(ctx context.Context) ([]opencode.Message, error) {
+	return o.C.MessagesUntil(ctx, o.SessionID, func(msgs []opencode.Message) bool {
+		return slices.ContainsFunc(msgs, func(m opencode.Message) bool { return m.Type == "user" })
+	})
+}
+
+// roomLine finds the room in the line that the bridge puts above each
+// message (Bridge.header).
+var roomLine = regexp.MustCompile(`^\[Matrix message from \S+ in room (\S+), event `)
+
+func (o *OpenCode) Ended(ctx context.Context, since string) ([]Answer, string, error) {
+	// Back to the end that is known, or without one to the end before the
+	// newest, and on to the message before it, which says where an answer
+	// of the agent's own belongs.
+	from := func(msgs []opencode.Message) int {
+		ends := 0
+		for i, m := range msgs {
+			if m.Type != "idle" {
+				continue
+			}
+			if ends++; m.ID == since || since == "" && ends == 2 {
+				return i
+			}
+		}
+		return -1
+	}
+	msgs, err := o.C.MessagesUntil(ctx, o.SessionID, func(msgs []opencode.Message) bool {
+		i := from(msgs)
+		return i >= 0 && slices.ContainsFunc(msgs[i:], func(m opencode.Message) bool { return m.Type == "user" })
+	})
 	if err != nil {
-		return "", "", err
+		return nil, "", err
 	}
-	for _, m := range msgs {
+	end := slices.IndexFunc(msgs, func(m opencode.Message) bool { return m.Type == "idle" })
+	if end < 0 {
+		return nil, "", nil
+	}
+	start := from(msgs)
+	if start < 0 {
+		since = ""
+		if start = from(msgs); start < 0 {
+			start = len(msgs)
+		}
+	}
+	// Oldest first from here.
+	var out []Answer
+	var turn Answer // the message in force
+	take := func(m opencode.Message) {
+		turn = Answer{Turn: m.ID, FromRoom: strings.HasPrefix(m.ID, opencode.PromptIDPrefix)}
+		if r := roomLine.FindStringSubmatch(m.Prompt); r != nil {
+			turn.Room = r[1]
+		}
+	}
+	for i := len(msgs) - 1; i >= start; i-- {
+		if msgs[i].Type == "user" {
+			take(msgs[i])
+		}
+	}
+	var last string // how the newest message of the agent's ended
+	open := false
+	for i := min(start, len(msgs)) - 1; i >= end; i-- {
+		m := msgs[i]
+		switch m.Type {
+		case "user":
+			// Words before more work, cut short by a message that the
+			// owner put in between, are no answer.
+			if open && last != "stop" {
+				out[len(out)-1].Text = ""
+			}
+			take(m)
+			out, open, last = append(out, turn), true, ""
+		case "synthetic":
+			// OpenCode's own message to the agent: the start of something
+			// new when the agent had finished, and otherwise part of what
+			// it is doing.
+			if !open || last == "stop" {
+				own := turn
+				own.Own = true
+				out, open, last = append(out, own), true, ""
+			}
+		case "assistant":
+			if !open {
+				continue
+			}
+			x := &out[len(out)-1]
+			last = m.Finish
+			if t := m.Text(); t != "" {
+				x.TextID, x.Text = m.ID, t
+			}
+			for _, p := range m.Content {
+				x.Replied = x.Replied || p.Type == "tool" && p.Name == replyToolName && p.State.Status == "completed"
+			}
+		case "idle":
+			open, last = false, ""
+		}
+	}
+	return out, msgs[end].ID, nil
+}
+
+func (o *OpenCode) Stranded(ctx context.Context) (Stranded, error) {
+	var s Stranded
+	active, err := o.C.Active(ctx)
+	if err != nil || slices.Contains(active, o.SessionID) {
+		return s, err
+	}
+	msgs, err := o.untilUser(ctx)
+	if err != nil {
+		return s, err
+	}
+	for i, m := range msgs {
+		if m.Type == "idle" {
+			// After a stop, what waits is meant to wait (Parked).
+			if m.Outcome == "interrupted" {
+				return s, nil
+			}
+			break
+		}
 		if m.Type == "user" {
-			return "", "", nil // nothing since the last prompt
-		}
-		if m.Type == "assistant" && m.Text() != "" {
-			return m.ID, m.Text(), nil
+			if strings.HasPrefix(m.ID, opencode.PromptIDPrefix) {
+				s.Turn, s.Begun = m.ID, i > 0
+			}
+			break
 		}
 	}
-	return "", "", nil
+	queue, err := o.C.Queue(ctx, o.SessionID)
+	for _, q := range queue {
+		if strings.HasPrefix(q.ID, opencode.PromptIDPrefix) {
+			s.Queued = q.ID
+			break
+		}
+	}
+	return s, err
+}
+
+func (o *OpenCode) Release(ctx context.Context, queued string) error {
+	return o.C.Release(ctx, o.SessionID, queued)
+}
+
+func (o *OpenCode) LastFailure(ctx context.Context) (Failure, error) {
+	msgs, err := o.C.MessagesUntil(ctx, o.SessionID, func(msgs []opencode.Message) bool {
+		i := slices.IndexFunc(msgs, func(m opencode.Message) bool { return m.Type == "idle" })
+		return i >= 0 && (msgs[i].Outcome != "failed" ||
+			slices.ContainsFunc(msgs[i:], func(m opencode.Message) bool { return m.Type == "user" }))
+	})
+	if err != nil {
+		return Failure{}, err
+	}
+	// A newer turn may be running already, so the newest record of an end
+	// need not be the newest message.
+	var f Failure
+	for _, m := range msgs {
+		switch {
+		case f.ID == "" && m.Type == "idle":
+			if m.Outcome != "failed" {
+				return Failure{}, nil
+			}
+			f.ID = m.ID
+			if m.Error != nil {
+				f.Reason = m.Error.Message
+			}
+		case f.ID != "" && m.Type == "user":
+			f.FromRoom = strings.HasPrefix(m.ID, opencode.PromptIDPrefix)
+			return f, nil
+		}
+	}
+	return f, nil
 }
 
 func (o *OpenCode) FromRoom(ctx context.Context) (bool, error) {
-	msgs, err := o.C.Messages(ctx, o.SessionID)
+	msgs, err := o.untilUser(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -315,7 +579,7 @@ func (o *OpenCode) FromRoom(ctx context.Context) (bool, error) {
 const replyToolName = "matrix_reply"
 
 func (o *OpenCode) CurrentTurn(ctx context.Context) (string, error) {
-	msgs, err := o.C.Messages(ctx, o.SessionID)
+	msgs, err := o.untilUser(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -325,42 +589,6 @@ func (o *OpenCode) CurrentTurn(ctx context.Context) (string, error) {
 		}
 	}
 	return "", nil
-}
-
-func (o *OpenCode) Unstarted(ctx context.Context) (string, error) {
-	msgs, err := o.C.Messages(ctx, o.SessionID)
-	if err != nil || len(msgs) == 0 {
-		return "", err
-	}
-	if m := msgs[0]; m.Type == "user" && strings.HasPrefix(m.ID, opencode.PromptIDPrefix) {
-		return m.ID, nil
-	}
-	return "", nil
-}
-
-func (o *OpenCode) LastTurn(ctx context.Context) (string, string, bool, error) {
-	msgs, err := o.C.Messages(ctx, o.SessionID)
-	if err != nil || len(msgs) == 0 || msgs[0].Type != "idle" {
-		return "", "", false, err // nothing yet, or still running
-	}
-	var id, text string
-	for _, m := range msgs[1:] {
-		if m.Type == "user" {
-			break
-		}
-		if m.Type != "assistant" {
-			continue
-		}
-		for _, p := range m.Content {
-			if p.Type == "tool" && p.Name == replyToolName && p.State.Status == "completed" {
-				return "", "", true, nil
-			}
-		}
-		if id == "" && m.Text() != "" {
-			id, text = m.ID, m.Text()
-		}
-	}
-	return id, text, false, nil
 }
 
 // Watch follows OpenCode's events for the session, reconnecting, and sends
@@ -378,11 +606,13 @@ func (o *OpenCode) Watch(ctx context.Context, out chan<- Event) {
 			if os.Getenv("BRIDGE_DEBUG_EVENTS") != "" {
 				log.Printf("event %s for %q", e.Type, e.SessionID())
 			}
-			if sid := e.SessionID(); sid != "" && sid != o.SessionID {
-				return
-			}
 			switch e.Type {
 			case "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted":
+				// A helper's end settles what it asked.
+				if sid := e.SessionID(); sid != "" && sid != o.SessionID {
+					send(ctx, out, Event{Kind: "requests_changed"})
+					return
+				}
 				send(ctx, out, Event{Kind: "turn_ended", Outcome: e.Type[len("session.execution."):]})
 			default:
 				send(ctx, out, Event{Kind: "requests_changed"})

@@ -113,7 +113,8 @@ checked out in the clone, so changes you have not committed are left out. It
 puts the programs in `/usr/lib/smith` and the command at `/usr/bin/smith`. If
 you installed smith from a release package before, first remove those
 programs with `sudo ./uninstall.sh` in that package's folder; your agents and
-configuration are kept.
+configuration are kept. Up to release 0.2.15 this also ends each agent's
+start at boot, so run `smith enable helper` again for each one that had it.
 
 ### With GNU Guix
 
@@ -243,7 +244,10 @@ needs, and step 5 runs it.
 4. **Make the agent's Matrix account.** Give each agent an account of its
    own, never one that a person or another program uses. It helps to choose
    a name that shows the account belongs to an agent, such as
-   `@smith.helper:example.org`. Make the account in one of two ways.
+   `@smith.helper:example.org`. Use small letters only: a Synapse homeserver
+   changes capitals to small letters when it makes an account, and Element
+   then finds the account only by the name in small letters. Make the
+   account in one of two ways.
 
    - **smith makes it.** This needs a Synapse homeserver and its
      registration secret, which is the `registration_shared_secret` line in
@@ -529,6 +533,21 @@ they apply when you restart the agent. The agent still sees the name. A copy
 of the file elsewhere in the folder, or a version git holds in its history, is
 not hidden: hide only what git does not track.
 
+Many programs save a file by writing a new one in its place: `sed -i`, git and
+many editors do. If you save a hidden file that way on this machine while the
+agent runs, its cover falls away, and smith covers the new file at once, but
+the agent could read it in the moment between. Where that matters, keep the
+file in a folder of its own and hide the folder: files saved inside a hidden
+folder stay covered throughout. The agent can neither rename nor remove the
+folders above a hidden file. If you move or delete a hidden file yourself, the
+agent does not start again until you have hidden it at its new place or
+revoked the old line, because smith cannot tell whether it can be read
+elsewhere.
+
+A folder that has another granted folder or a hidden file inside it cannot
+change in a running box, so granting it, revoking it or uncovering it applies
+when you restart the agent, and the command says so.
+
 A bundle is a named group of grants that go together, such as a forge's ssh
 key and its token: a file `~/.config/smith/bundles/WORD`, one grant a line, in
 which `%NAME%` stands for the agent's name, with `#` comments and, if you
@@ -593,9 +612,9 @@ effect at the agent's next start, so follow it with `smith restart helper`;
 `smith status` then shows it beside the model.
 
 No other host answers, even when the ones you name are busy: the agent's
-request fails instead. Nothing is said in the room when a turn fails, but
-`!status` then says that the last turn failed. A model's hosts, with their
-names and precisions, are in OpenRouter's list of the model's offers, such as
+request fails instead, and smith says so in the room, with the reason and the
+pin. A model's hosts, with their names and precisions, are in OpenRouter's
+list of the model's offers, such as
 https://openrouter.ai/api/v1/models/moonshotai/kimi-k2.7-code/endpoints. Name
 a host that has only one offer for the model, or name the offer itself, such
 as `deepinfra/turbo`. The pin reaches OpenRouter only if your model endpoint
@@ -611,7 +630,9 @@ is made afresh at each start, so files the agent left in the box outside its
 working folder and granted folders, such as programs it installed in its home
 folder, are gone. Its conversation, grants and folders are kept, and messages
 you send while it is stopped are answered when it starts. If it was part-way
-through a long task, tell it to carry on.
+through a task, it goes on with it when it starts, and then takes up the
+messages that waited behind it. If it should not, write `!stop` in the room
+before you stop it.
 
 ### Checking everything
 
@@ -646,7 +667,10 @@ message text.
 
 ## 5. When the agent holds your messages
 
-The agent holds your messages, and tells you so in the room, in three cases.
+The agent holds your messages in three cases. In the first two it can say
+nothing in the room, because the wrong person might read it: the agent simply
+stops answering there, even `!status`. `smith status` and `smith doctor` at
+the terminal say why. In the third it tells you in the room.
 
 - **You reset your identity in Element**, for example after losing all your
   devices. The agent can no longer be sure the messages come from you. Run
@@ -695,7 +719,9 @@ To remove smith itself, change to the package's folder and run:
 
 This stops every agent and removes the programs and services, but keeps the
 agents' records and the configuration, so that installing again brings them
-back. `sudo ./uninstall.sh --purge` removes those too.
+back. An agent that started at boot does so again after that, but the first
+time you start each agent yourself, with `smith start helper`.
+`sudo ./uninstall.sh --purge` removes the records and the configuration too.
 
 On Arch Linux, `sudo pacman -R smith` does the same as `sudo ./uninstall.sh`.
 To remove the records and the configuration as well, first run

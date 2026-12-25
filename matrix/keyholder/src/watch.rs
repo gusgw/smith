@@ -13,7 +13,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use matrix_sdk::{
-    Client,
+    Client, RoomMemberships,
     ruma::{RoomId, UserId, api::client::state::get_state_events},
 };
 use serde_json::{Value, json};
@@ -23,7 +23,9 @@ use sha2::{Digest, Sha256};
 /// equal states have equal text. It is read whole from the homeserver,
 /// because the client's own copy fills in only gradually after a join, and
 /// a baseline taken from a partial copy would see the rest arrive as a
-/// change.
+/// change. The members are also those in the client's copy, because the
+/// client encrypts to them: a homeserver that names a member in one place
+/// and not in the other would otherwise hide a reader from this check.
 pub(crate) async fn snapshot(client: &Client, room: &RoomId, me: &UserId) -> Result<Value> {
     let resp = client
         .send(get_state_events::v3::Request::new(room.to_owned()))
@@ -79,7 +81,15 @@ pub(crate) async fn snapshot(client: &Client, room: &RoomId, me: &UserId) -> Res
             _ => {}
         }
     }
+    if let Some(r) = client.get_room(room) {
+        for m in r.members(RoomMemberships::ACTIVE).await? {
+            if m.user_id() != me {
+                members.push(m.user_id().to_string());
+            }
+        }
+    }
     members.sort();
+    members.dedup();
     creators.sort();
     // The power levels, with the specification's defaults for what the
     // event leaves out.

@@ -10,7 +10,9 @@
 //
 // Started by its own name, it does one of two jobs for the supervisor:
 //
-//	restrict opencode -- PROGRAM ARGS...   run OpenCode under its restriction
+//	restrict opencode [PORT] -- PROGRAM ARGS...
+//	                                       run OpenCode under its restriction,
+//	                                       free to listen on its own port
 //	restrict check PORT PID                prove, from inside a command,
 //	                                       that the restriction is in force
 package main
@@ -23,9 +25,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"smith/internal/box"
 	"smith/internal/name"
@@ -44,22 +49,37 @@ func main() {
 	switch {
 	case len(os.Args) > 1 && os.Args[1] == "--version":
 		fmt.Printf("%s %s\n", name.Restrict(), version.Version)
-	case len(os.Args) > 3 && os.Args[1] == "opencode" && os.Args[2] == "--":
-		path, err := exec.LookPath(os.Args[3])
+	case len(os.Args) > 3 && os.Args[1] == "opencode":
+		port, args := 0, os.Args[2:]
+		if args[0] != "--" {
+			var err error
+			if port, err = strconv.Atoi(args[0]); err != nil || port < restrict.FirstPort || port > restrict.LastPort {
+				fail("%q is not one of the agents' ports", args[0])
+			}
+			args = args[1:]
+		}
+		if len(args) < 2 || args[0] != "--" {
+			usage()
+		}
+		path, err := exec.LookPath(args[1])
 		if err != nil {
 			fail("%v", err)
 		}
 		runtime.LockOSThread()
-		if err := restrict.OpenCode().Apply(); err != nil {
+		if err := restrict.OpenCode(port).Apply(); err != nil {
 			fail("%v", err)
 		}
-		run(path, os.Args[3:], os.Environ())
+		run(path, args[1:], os.Environ())
 	case len(os.Args) == 4 && os.Args[1] == "check":
 		os.Exit(check(os.Args[2], os.Args[3]))
 	default:
-		fmt.Fprintf(os.Stderr, "usage: %s opencode -- PROGRAM ARGS... | check PORT PID\n", name.Restrict())
-		os.Exit(2)
+		usage()
 	}
+}
+
+func usage() {
+	fmt.Fprintf(os.Stderr, "usage: %s opencode [PORT] -- PROGRAM ARGS... | check PORT PID\n", name.Restrict())
+	os.Exit(2)
 }
 
 // wrapped runs the real program mounted under box.Real, restricted.
@@ -88,8 +108,8 @@ func fail(format string, args ...any) {
 // check tries, from inside a command, each thing the restriction takes
 // away, and reports any that is not refused: reading OpenCode's password,
 // the model key, the standing context and OpenCode's database, and making
-// a file in OpenCode's folder; the agent's OpenCode port; and the
-// supervisor's environment, which stands for every process outside the
+// a file in OpenCode's folder; reaching the agent's OpenCode port, or
+// listening there; and the supervisor's environment, which stands for every process outside the
 // command's restriction.
 func check(port, pid string) int {
 	var problems []string
@@ -128,6 +148,19 @@ func check(port, pid string) int {
 	case errors.Is(err, syscall.EACCES):
 	default:
 		problems = append(problems, fmt.Sprintf("OpenCode's port %s is not refused by the restriction: %v", port, err))
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:"+port)
+	switch {
+	case err == nil:
+		l.Close()
+		problems = append(problems, "a command can listen on OpenCode's port "+port)
+	case errors.Is(err, syscall.EACCES):
+	default:
+		problems = append(problems, fmt.Sprintf("listening on OpenCode's port %s is not refused by the restriction: %v", port, err))
+	}
+	if fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, unix.IPPROTO_MPTCP); err == nil {
+		unix.Close(fd)
+		problems = append(problems, "a command can use multipath TCP, which the rules on ports do not cover")
 	}
 	if len(problems) > 0 {
 		fmt.Fprintf(os.Stderr, "the restriction is not in force: %s\n", strings.Join(problems, "; "))

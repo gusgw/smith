@@ -437,6 +437,72 @@ def a_hidden_file(m, name, keys):
     m.sh("rm -f ~/work/hidden-notes.txt")
 
 
+def newer_than(m, name, *version):
+    """Whether the installed release is this version or a later one."""
+    _, out = m.sh(f"{name} --version")
+    ver = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+    return ver and tuple(map(int, ver.groups())) >= version
+
+
+def a_moved_folder(m, name):
+    """The agent cannot move the folder above a hidden file or a folder
+    granted inside its own, and a hidden file that the owner replaces is
+    covered again, or, where nothing can be mounted in a running box, named
+    by the doctor. An agent whose hidden file is gone does not start."""
+    if not newer_than(m, name, 0, 2, 16):
+        log("this release does not hold folders in place; it is not tried")
+        return
+    _, out = m.sh("mkdir -p ~/work/site/prod ~/work/third/lib && echo SECRET-1 > ~/work/site/prod/.env && echo ~")
+    work = out.strip().splitlines()[-1] + "/work"
+    env = f"{work}/site/prod/.env"
+
+    def inside(command):
+        return m.sh(f"{name} shell {AGENT} -- sh -c {shlex.quote(command)}")[1]
+    ok, out = m.sh(f"{name} grant {AGENT} hide {env} && {name} grant {AGENT} bind {work}/third/lib:ro; {name} restart {AGENT} && sleep 6")
+    check("a file is hidden, and a folder granted read-only inside the agent's own", ok, out)
+    out = inside(f"cd {work}; mv site moved; mv third fourth; touch site/new && echo made; cat {env}")
+    check("the agent can move no folder above them, and works beside them",
+          out.count("busy") == 2 and "made" in out and "SECRET" not in out, out)
+    # Nothing that is done in the box shows on the host.
+    ok, out = m.sh(f"! grep -F {work} /proc/self/mountinfo && touch {work}/third/lib/mine && cat {env}")
+    check("on the host the owner's files are as they were", ok and "SECRET-1" in out, out)
+    ok, out = m.sh(f"sed -i s/SECRET-1/SECRET-2/ {env} && cat {env}")
+    check("the owner can save the hidden file on the host", ok and "SECRET-2" in out, out)
+    _, out = m.sh(f"sleep 3; {name} doctor; true")
+    named = "is hidden from it, but is open in its running box" in out
+    out = inside(f"cat {env}")
+    check("a hidden file that the owner replaces is covered again, or named by the doctor",
+          named or ("SECRET" not in out and "denied" in out), out)
+    log("the doctor names it" if named else "it was covered again")
+    _, out = m.sh(f"{name} stop {AGENT}; rm {env}; {name} start {AGENT}; true")
+    check("without its hidden file the agent does not start, and says what to do",
+          f"does not start: {env} is hidden from it" in out and f"revoke {AGENT} hide {env}" in out, out)
+    ok, out = m.sh(f"{name} revoke {AGENT} hide {env} && {name} revoke {AGENT} bind {work}/third/lib && {name} start {AGENT} && sleep 6; "
+                   f"rm -rf {work}/site {work}/third")
+    check("with the old line revoked, it starts", f"{AGENT} started" in out, out)
+
+
+def a_taken_port(m, owner, room, name):
+    """While the agent is stopped, another program takes its port. The agent
+    then starts on another port and answers, and the program is sent
+    nothing."""
+    if not newer_than(m, name, 0, 2, 16):
+        log("this release does not guard the agent's port; it is not tried")
+        return
+    record = f"/var/lib/{name}/agents/{AGENT}/agent.json"
+    port = json.loads(m.sh(f"sudo cat {record}")[1])["port"]
+    m.sh(f"{name} stop {AGENT}")
+    listener = ("import socket,sys\ns=socket.socket(); s.setsockopt(1,2,1); s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen()\n"
+                "while True:\n c,_=s.accept(); c.settimeout(3)\n try: open('taken.log','ab').write(c.recv(4096) or b'nothing')\n"
+                " except OSError: open('taken.log','ab').write(b'silence')\n c.close()\n")
+    m.sh(f"printf %s {shlex.quote(listener)} > taken.py; rm -f taken.log; setsid python3 taken.py {port} >/dev/null 2>&1 </dev/null & sleep 1")
+    ok, out = m.sh(f"{name} start {AGENT}")
+    check("an agent whose port is taken starts on another, and says so", ok and f"listens on port {port}, which was {AGENT}'s" in out, out)
+    ask(owner, room, "hello on another port", "the owner's message is answered on the new port")
+    _, out = m.sh("cat taken.log 2>&1; pkill -f taken.py; rm -f taken.py taken.log")
+    check("the program that took the port was sent nothing", "No such file" in out, out)
+
+
 def a_box_that_stops(m, owner, room, name):
     """A box that stops is reported: by the doctor if it stops by itself,
     and by the start if it stops as soon as it starts. Nothing is checked if
@@ -474,6 +540,45 @@ def a_box_that_stops(m, owner, room, name):
     took = re.search(r"took (\d+) ms", out)
     check("an ordinary start does not wait out the watch", took and int(took.group(1)) < 8000, out)
     ask(owner, room, "hello after the failed start", "the agent starts and answers once the fault is mended")
+
+
+def a_reinstall(m, owner, room, name, kind, base):
+    """The package is removed and installed again, its records kept. The agent
+    still starts at boot, its ssh filter still starts at login, and once
+    started it answers. Nothing is checked if the installed release loses
+    these settings."""
+    _, out = m.sh(f"{name} --version")
+    ver = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+    if not ver or tuple(map(int, ver.groups())) < (0, 2, 16):
+        log("this release's removal ends start at boot; it is not tried")
+        return
+    enabled = (f"systemctl is-enabled {name}-agent@{AGENT}.service; "
+               f"XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user is-enabled {name}-ssh@{AGENT}.service; true")
+    ok, out = m.sh(f"{name} enable {AGENT} && {enabled}")
+    check("the agent is set to start at boot, and its ssh filter at login", ok and out.split()[-2:] == ["enabled"] * 2, out)
+    remove, install = {
+        "deb": (f"sudo apt-get remove -y {name}", f"sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./{base}"),
+        "rpm": (f"sudo dnf remove -y {name}", f"sudo dnf install -y ./{base}"),
+        "tar": (f"cd {base[:-7]} && sudo ./uninstall.sh",
+                f"cd {base[:-7]} && sudo ./install.sh && sudo {name} setup --keep")}[kind]
+    ok, out = m.sh(remove)
+    _, gone = m.sh(f"ls /etc/systemd/system | grep '^{name}'; command -v {name}; true")
+    check("the package is removed, its services with it", ok and gone.strip() == "", out[-600:] + gone)
+    # The links that start the agent at boot now lead nowhere.
+    _, boot = m.sh("cat /proc/sys/kernel/random/boot_id; sudo systemctl reboot")
+    for _ in range(60):
+        time.sleep(3)
+        ok, out = m.sh("cat /proc/sys/kernel/random/boot_id")
+        if ok and out.split() and out.split()[0] not in boot:
+            break
+    _, out = m.sh(f"systemctl is-system-running --wait >/dev/null; systemctl is-active multi-user.target; "
+                  f"systemctl list-units --failed --plain --no-legend '{name}*'; true")
+    check("the machine boots without it, and no service of it fails", out.split() == ["active"], out)
+    ok, out = m.sh(f"{install} >/dev/null 2>&1; {enabled}")
+    check("installed again, both settings are as they were", ok and out.split()[-2:] == ["enabled"] * 2, out)
+    ok, out = m.sh(f"{name} start {AGENT}")
+    check("the agent starts after the new installation", ok, out)
+    ask(owner, room, "hello after installing again", "the agent answers after the new installation")
 
 
 def ask(owner, room, text, what):
@@ -618,8 +723,10 @@ def a_vote(m, owner, room, name, mport):
 def a_pin(m, owner, room, name, mport):
     """The agent's model is pinned to a host behind OpenRouter. After a
     restart, every request the stand-in model receives carries OpenRouter's
-    provider field, and status shows the pin; ended, the field is gone.
-    Nothing is checked if the installed release cannot pin."""
+    provider field, and status shows the pin; ended, the field is gone. A
+    turn that the endpoint refuses meanwhile is reported in the room with
+    its reason and the pin, from the release that does so. Nothing is
+    checked if the installed release cannot pin."""
     _, out = m.sh(f"{name} --version")
     ver = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
     if not ver or tuple(map(int, ver.groups())) < (0, 2, 15):
@@ -640,6 +747,17 @@ def a_pin(m, owner, room, name, mport):
     want = {"only": ["coreweave"], "order": ["coreweave"], "quantizations": ["int4"], "allow_fallbacks": False}
     got = [r.get("provider") for r in requests()[before:]]
     check("every request of the pinned agent carries the pin", got and all(p == want for p in got), got)
+    if tuple(map(int, ver.groups())) >= (0, 2, 16):
+        def post(s):
+            urllib.request.urlopen(urllib.request.Request(standin + "script", data=json.dumps(s).encode(), method="POST",
+                                                          headers={"Content-Type": "application/json"}), timeout=30).read()
+        post({"replies": [{"status": 404, "text": "No endpoints found for example/withdrawn."}], "fallback": ANSWER})
+        owner.cmd(cmd="send", room=room, text="ask a model that is gone")
+        ans = owner.cmd(cmd="wait_message", room=room, **{"from": AGENT_ID}, timeout=120).get("body", "")
+        check("a failed turn is reported in the room, with its reason and the pin",
+              "turn failed before it finished" in ans and "No endpoints found for example/withdrawn." in ans
+              and "pinned to coreweave at int4, through OpenRouter" in ans, ans)
+        post({"fallback": ANSWER})
     ok, out = m.sh(f"{name} pin {AGENT} off && {name} restart {AGENT} >/dev/null && sleep 6")
     before = len(requests())
     ask(owner, room, "hello without the pin", "the agent answers once the pin is ended")
@@ -660,6 +778,11 @@ def remake(m, owner, server, name, made):
     check("the account has no device left", server.devices(AGENT_ID) == [], server.devices(AGENT_ID))
     ok, out = m.sh(f"sudo test ! -e /var/lib/{name}/agents/{AGENT} && ! getent passwd {name}-k-{AGENT} {name}-b-{AGENT}")
     check("its record and its system accounts are gone", ok, out)
+    _, out = m.sh(f"{name} --version")
+    ver = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+    if ver and tuple(map(int, ver.groups())) >= (0, 2, 16):
+        ok, out = m.sh(f"! ls /etc/systemd/system/*.wants | grep '{name}-agent@{AGENT}'")
+        check("it no longer starts at boot", ok, out)
     room, out, status = make_agent(m, owner, f"{name} new {AGENT} --folder ~/work --account {AGENT_ID} --model standin",
                                    answers={"password (used once": password.group(1), "Its recovery key, shown then": recovery.group(1).strip()},
                                    counted=False)
@@ -819,11 +942,16 @@ def main():
             a_shell(m, name, a.keys)
             a_signed_commit(m, name, a.keys)
             a_hidden_file(m, name, a.keys)
+            a_moved_folder(m, name)
+            a_taken_port(m, owner, room, name)
             a_box_that_stops(m, owner, room, name)
+            a_reinstall(m, owner, room, name, kind, base)
         if a.remake and room:
             remake(m, owner, server, name, made)
 
-        # Uninstalling leaves nothing behind.
+        # Uninstalling leaves nothing behind, not even an agent's start at
+        # boot.
+        m.sh(f"{name} enable {AGENT}")
         purge = {"deb": f"sudo /usr/lib/{name}/uninstall.sh {name} /usr --purge --keep-programs && "
                         f"sudo apt-get remove -y {name}",
                  "rpm": f"sudo /usr/libexec/{name}/uninstall.sh {name} /usr --purge --keep-programs && "
@@ -835,7 +963,8 @@ def main():
             f"for p in /etc/{name} /var/lib/{name} /run/{name} /usr/lib/{name} /usr/libexec/{name} /usr/bin/{name} "
             f"/usr/local/lib/{name} /usr/local/bin/{name}; do test -e $p && echo $p; done; "
             f"getent group {name}; getent passwd | grep '^{name}-'; "
-            f"ls /etc/systemd/system /usr/lib/systemd/system /run/systemd/system 2>/dev/null | grep '^{name}'; true")
+            f"ls /etc/systemd/system /etc/systemd/system/*.wants ~/.config/systemd/user/*.wants "
+            f"/usr/lib/systemd/system /run/systemd/system 2>/dev/null | grep '^{name}'; true")
         check("nothing is left behind", ok and out.strip() == "", out)
         return 0 if all(results) else 1
     finally:

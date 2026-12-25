@@ -17,6 +17,24 @@ import (
 	"smith/internal/units"
 )
 
+// movePort gives a stopped agent another port if a program listens on its
+// own, so that a stranger there cannot keep it from starting, and says so.
+func (s *Server) movePort(a *Agent) (string, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(a.Port))
+	if err == nil {
+		l.Close()
+		return "", nil
+	}
+	was := a.Port
+	if a.Port, err = s.allocatePort(); err != nil {
+		return "", err
+	}
+	if err := s.writeAgent(*a); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("another program on this machine listens on port %d, which was %s's; it now uses port %d", was, a.Name, a.Port), nil
+}
+
 // allocatePort finds a port no other agent has and nothing listens on.
 func (s *Server) allocatePort() (int, error) {
 	used := map[int]bool{}
@@ -174,7 +192,21 @@ func (s *Server) prepareOpenCode(a Agent, owner box.Owner, runDir string) ([]box
 		{Source: s.Restrict, ReadOnly: true},
 	}
 	binds = append(binds, wrapped...)
-	env := []string{
+	// The bridge's way to OpenCode, which only its own account may use.
+	var bridge []string
+	if s.Accounts != nil {
+		uid, gid, err := s.Accounts.Lookup(units.BridgeUser(a.Name))
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := s.makeServerDir(a.Name, owner, gid); err != nil {
+			return nil, nil, err
+		}
+		binds = append(binds, box.Bind{Source: s.serverDir(a.Name), Target: box.Server})
+		bridge = []string{"SUPERVISOR_SERVER_SOCKET=" + box.Server + "/" + units.ServerSocketName,
+			"SUPERVISOR_BRIDGE_UID=" + strconv.Itoa(uid)}
+	}
+	env := append(bridge, []string{
 		"SUPERVISOR_OPENCODE=" + s.Config.OpenCode.Binary,
 		"SUPERVISOR_PORT=" + strconv.Itoa(a.Port),
 		"SUPERVISOR_PASSWORD_FILE=" + box.PasswordFile,
@@ -193,7 +225,7 @@ func (s *Server) prepareOpenCode(a Agent, owner box.Owner, runDir string) ([]box
 		// bash loads the granted variables before each command.
 		"BASH_ENV=" + envFile,
 		"SSH_AUTH_SOCK=" + boxSSH + "/" + units.SSHSocketName,
-	}
+	}...)
 	return binds, env, nil
 }
 

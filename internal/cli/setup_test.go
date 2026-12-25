@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -109,5 +110,21 @@ func TestGuixProgramsAreKeptFromTheCollector(t *testing.T) {
 	}
 	if err := guixRoot("/gnu/store/abc/lib/x", filepath.Join(roots, "none")); err != nil {
 		t.Errorf("a machine without the roots folder: %v", err)
+	}
+}
+
+// A group that was there before set-up is taken over only if nobody is in
+// it: its members, and an account whose own group it is, are named.
+func TestTheAccountsOfAGroup(t *testing.T) {
+	const passwd = "root:x:0:0:root:/root:/bin/bash\nann:x:1000:1000::/home/ann:/bin/sh\nagentd:x:1001:990::/home/agentd:/bin/sh\n"
+	for group, want := range map[string][]string{
+		"agentd:x:990:\n":        {"agentd"},
+		"agentd:x:990:bob,ann\n": {"agentd", "ann", "bob"},
+		"empty:x:991:\n":         nil,
+		"":                       nil,
+	} {
+		if got := inGroupOf(group, passwd); !slices.Equal(got, want) {
+			t.Errorf("%q: %q, want %q", group, got, want)
+		}
 	}
 }

@@ -134,6 +134,11 @@ func newAgent(args []string, e *Env) error {
 			return err
 		}
 	}
+	respelt := *account != who.UserID && strings.EqualFold(*account, who.UserID)
+	if respelt {
+		fmt.Fprintf(e.Out, "\n   The homeserver writes this account's name as %s, not %s. In Matrix, capital and small letters make different names, so use the homeserver's in Element.\n",
+			who.UserID, *account)
+	}
 
 	// The key holder's commands for the next steps need it stopped; a
 	// running agent is stopped once, and started again at the last step.
@@ -175,7 +180,11 @@ func newAgent(args []string, e *Env) error {
 		// It must be a direct chat: Element sends its request to verify there,
 		// making one if there is none, and the key holder joins only granted
 		// rooms.
-		fmt.Fprintf(e.Out, "   In Element, start a direct chat with %s. Waiting for the invitation …\n", who.UserID)
+		exactly := ""
+		if respelt {
+			exactly = ", written exactly so"
+		}
+		fmt.Fprintf(e.Out, "   In Element, start a direct chat with %s%s. Waiting for the invitation …\n", who.UserID, exactly)
 		granted := false
 		var refused error
 		err := waitFor(30*time.Minute, 5*time.Second, func() (bool, error) {
@@ -358,6 +367,11 @@ func verify(args []string, e *Env) error {
 // the owner is asked for it.
 func makeAccount(e *Env, homeserver, secretFile, account string) (string, error) {
 	user, err := register.Localpart(account)
+	if low := strings.ToLower(account); err != nil && low != account {
+		if _, lowErr := register.Localpart(low); lowErr == nil {
+			return "", fail("a new account's name can have no capital letters, and "+account+" has some", "give --account "+low)
+		}
+	}
 	if err != nil {
 		return "", fail(err.Error(), "give --account as @agent:server")
 	}

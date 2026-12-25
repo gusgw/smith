@@ -409,6 +409,10 @@ async fn late_keys() -> anyhow::Result<()> {
         s.owner.send(&s.room, "sent before the key").await?;
         let held = kh.expect("held").await?;
         eprintln!("late keys, {delay} s: held because {}", held["reason"]);
+        // The bridge posts the notice, which is then not given again.
+        let request = format!("held-{}", held["event_id"].as_str().unwrap());
+        let sent = send_as_agent(&mut kh, s.room.as_str(), &request, "held").await;
+        assert_eq!(sent["type"], "sent", "{sent}");
         tokio::time::sleep(Duration::from_secs(delay / 2)).await;
         kh.kill().await?;
         let mut kh = s.kh.start().await?;
@@ -1145,5 +1149,455 @@ async fn the_self_check_flags_a_stuck_delivery() -> anyhow::Result<()> {
     kh.ack(&m["event_id"]).await?;
     kh.quiet(QUICK).await?;
     assert_eq!(audit_report(&s)?["stuck"], json!([]));
+    Ok(())
+}
+
+/// Sends as the agent and returns the key holder's answer, passing over
+/// anything else it says meanwhile.
+async fn send_as_agent(
+    kh: &mut Running,
+    room: &str,
+    request: &str,
+    body: &str,
+) -> serde_json::Value {
+    kh.write(json!({"type": "send", "request": request, "room": room, "body": body}))
+        .await
+        .unwrap();
+    loop {
+        let v = kh.next(WAIT).await.expect("an answer to the send");
+        if v["request"] == request {
+            return v;
+        }
+    }
+}
+
+/// A stranger joins the room and the homeserver does not answer GET /state:
+/// the agent's words must not go to the stranger.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_that_cannot_be_checked_gets_nothing() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let proxy = Proxy::start(&url).await?;
+    let (s, mut kh) = setup(&url, &proxy.url, &[]).await?;
+    s.owner.send(&s.room, "before").await?;
+    kh.take("before").await?;
+    let stranger = Owner::new(&url).await?;
+    s.owner
+        .client
+        .get_room(&s.room)
+        .unwrap()
+        .invite_user_by_id(&stranger.user)
+        .await?;
+    stranger.client.join_room_by_id(&s.room).await?;
+    s.owner.wait_joined(&s.room, &stranger.user).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // As now: the change is seen and the send refused.
+    let v = send_as_agent(&mut kh, s.room.as_str(), "r-1", "for the owner only (1)").await;
+    assert_eq!(v["type"], "send_failed", "{v}");
+    let mut read = Vec::new();
+    for (request, rule) in [
+        // The connection fails, as by plain bad luck.
+        (
+            "r-2",
+            json!({"path": "/rooms/[^/]+/state$", "action": "drop"}),
+        ),
+        // The homeserver answers with an error.
+        (
+            "r-3",
+            json!({"path": "/rooms/[^/]+/state$", "action": "fail", "status": 403}),
+        ),
+    ] {
+        proxy.rules(json!([rule])).await?;
+        let body = format!("for the owner only ({request})");
+        let v = send_as_agent(&mut kh, s.room.as_str(), request, &body).await;
+        if v["type"] == "sent" {
+            let id = v["event_id"].as_str().unwrap().try_into()?;
+            read.push(stranger.read(&s.room, &id).await?["body"].clone());
+        }
+    }
+    assert!(read.is_empty(), "the stranger decrypted {read:?}");
+    Ok(())
+}
+
+/// The homeserver tells the library of a member (in /sync) and hides it from
+/// GET /state, the only place the key holder looks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_hidden_from_the_check_gets_no_keys() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let proxy = Proxy::start(&url).await?;
+    let (s, mut kh) = setup(&url, &proxy.url, &[]).await?;
+    s.owner.send(&s.room, "before").await?;
+    kh.take("before").await?;
+    let stranger = Owner::new(&url).await?;
+    // In the answer to GET /state the stranger's membership is given as the
+    // agent's own, which the check leaves out.
+    proxy
+        .rules(json!([{"path": "/rooms/[^/]+/state$", "action": "rewrite",
+            "find": format!("\"state_key\":\"{}\"", stranger.user),
+            "replace": format!("\"state_key\":\"{}\"", s.agent)}]))
+        .await?;
+    s.owner
+        .client
+        .get_room(&s.room)
+        .unwrap()
+        .invite_user_by_id(&stranger.user)
+        .await?;
+    stranger.client.join_room_by_id(&s.room).await?;
+    s.owner.wait_joined(&s.room, &stranger.user).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let v = send_as_agent(&mut kh, s.room.as_str(), "r-1", "for the owner only").await;
+    if v["type"] == "sent" {
+        let id = v["event_id"].as_str().unwrap().try_into()?;
+        let read = stranger.read(&s.room, &id).await?;
+        panic!("the hidden member decrypted: {}", read["body"]);
+    }
+    Ok(())
+}
+
+async fn reset_identity(owner: &Owner) -> anyhow::Result<()> {
+    use matrix_sdk::ruma::api::client::uiaa;
+    let handle = owner
+        .client
+        .encryption()
+        .recovery()
+        .reset_identity()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no reset was needed"))?;
+    let mut pw = uiaa::Password::new(
+        uiaa::UserIdentifier::from(&owner.user),
+        owner.password.clone(),
+    );
+    if let matrix_sdk::encryption::CrossSigningResetAuthType::Uiaa(info) = handle.auth_type() {
+        pw.session = Some(info.session().to_owned());
+    }
+    handle.reset(uiaa::AuthData::Password(pw)).await?;
+    Ok(())
+}
+
+/// The owner's identity is replaced; the owner compares emoji and says they
+/// do not match. Nothing may then be encrypted to the refused identity.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_comparison_leaves_the_identity_refused() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let (s, mut kh) = setup(&url, &url, &[("KEYHOLDER_RETRY_SECS", "1")]).await?;
+    s.owner.send(&s.room, "before").await?;
+    kh.take("before").await?;
+    // Stands for a homeserver that gives the owner a new identity of its own.
+    reset_identity(&s.owner).await?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let v = send_as_agent(&mut kh, s.room.as_str(), "r-1", "secret (1)").await;
+    assert_eq!(v["type"], "send_failed", "{v}");
+    kh.kill().await?;
+    s.owner
+        .client
+        .get_room(&s.room)
+        .unwrap()
+        .set_is_direct(true)
+        .await?;
+    let (mut child, mut stdin, mut lines) = s.kh.spawn(&["verify", s.owner.user.as_str()])?;
+    let _ = s.owner.start_verification(&s.agent).await?;
+    loop {
+        let line = tokio::time::timeout(WAIT, lines.recv()).await?.unwrap();
+        if line["type"] == "emoji" {
+            break;
+        }
+    }
+    stdin.write_all(b"no\n").await?;
+    let status = tokio::time::timeout(WAIT, child.wait()).await??;
+    assert!(!status.success());
+    let mut kh = s.kh.start().await?;
+    let v = send_as_agent(&mut kh, s.room.as_str(), "r-2", "secret (2)").await;
+    if v["type"] == "sent" {
+        let id = v["event_id"].as_str().unwrap().try_into()?;
+        let read = s.owner.read(&s.room, &id).await?;
+        panic!("the refused identity's device decrypted: {}", read["body"]);
+    }
+    Ok(())
+}
+
+/// A granted room that is not encrypted: nothing may be sent there.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_sent_to_an_unencrypted_room() -> anyhow::Result<()> {
+    use matrix_sdk::ruma::api::client::room::{create_room, get_room_event};
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let (s, mut kh) = setup(&url, &url, &[]).await?;
+    let mut req = create_room::v3::Request::new();
+    req.invite = vec![s.agent.clone()];
+    let plain = s.owner.client.create_room(req).await?.room_id().to_owned();
+    s.kh.grant(&plain)?;
+    // Any event in a room makes the key holder look for invitations.
+    s.owner.send(&s.room, "nudge").await?;
+    kh.take("nudge").await?;
+    s.owner.wait_joined(&plain, &s.agent).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let v = send_as_agent(&mut kh, plain.as_str(), "r-1", "the agent's secret words").await;
+    if v["type"] == "sent" {
+        let id: matrix_sdk::ruma::OwnedEventId = v["event_id"].as_str().unwrap().try_into()?;
+        let raw = s
+            .owner
+            .client
+            .send(get_room_event::v3::Request::new(plain.clone(), id))
+            .await?
+            .event;
+        panic!("the homeserver holds in the clear: {}", raw.json().get());
+    }
+    Ok(())
+}
+
+/// An encrypted room, whose encryption the homeserver hides from the agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_homeserver_hiding_encryption_gets_no_plain_text() -> anyhow::Result<()> {
+    use matrix_sdk::ruma::api::client::room::get_room_event;
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let proxy = Proxy::start(&url).await?;
+    let (s, mut kh) = setup(&url, &proxy.url, &[]).await?;
+    proxy
+        .rules(json!([
+            // Asked for the setting alone, it says there is none.
+            {"path": "/state/m\\.room\\.encryption", "action": "fail", "status": 404},
+            // The first room is shown as it is.
+            {"path": format!("/rooms/{}/state$", s.room), "action": "delay", "delay_ms": 0},
+            {"path": "(/sync|/state|/messages)$", "action": "rewrite",
+             "find": "\"m\\.room\\.encryption\"", "replace": "\"m.room.hidden\""},
+        ]))
+        .await?;
+    let second = s.owner.create_room(&s.agent).await?;
+    s.kh.grant(&second)?;
+    s.owner.send(&s.room, "nudge").await?;
+    kh.take("nudge").await?;
+    s.owner.wait_joined(&second, &s.agent).await?;
+    s.owner.send(&second, "an encrypted question").await?;
+    kh.take("an encrypted question").await?;
+    let v = send_as_agent(&mut kh, second.as_str(), "r-1", "the agent's secret answer").await;
+    if v["type"] == "sent" {
+        let id: matrix_sdk::ruma::OwnedEventId = v["event_id"].as_str().unwrap().try_into()?;
+        let raw = s
+            .owner
+            .client
+            .send(get_room_event::v3::Request::new(second.clone(), id))
+            .await?
+            .event;
+        let kind: Option<String> = raw.get_field("type")?;
+        assert_eq!(kind.as_deref(), Some("m.room.encrypted"));
+    }
+    Ok(())
+}
+
+/// An invitation to a room that is not encrypted must be shown as such, since
+/// the command that makes an agent grants the room on this answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unencrypted_invitation_is_shown_as_such() -> anyhow::Result<()> {
+    use matrix_sdk::ruma::api::client::room::create_room;
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let (s, kh) = setup(&url, &url, &[]).await?;
+    kh.kill().await?;
+    let mut req = create_room::v3::Request::new();
+    req.invite = vec![s.agent.clone()];
+    let plain = s.owner.client.create_room(req).await?.room_id().to_owned();
+    let encrypted = s.owner.create_room(&s.agent).await?;
+    let out =
+        s.kh.command_output(&["invites", s.owner.user.as_str()], &[])
+            .await?;
+    let mut said = Vec::new();
+    for l in out.lines() {
+        let v: serde_json::Value = serde_json::from_str(l)?;
+        if v["room"] == plain.as_str() {
+            said.push(("not encrypted", v["encrypted"].clone()));
+        }
+        if v["room"] == encrypted.as_str() {
+            said.push(("encrypted", v["encrypted"].clone()));
+        }
+    }
+    assert!(
+        said.iter().any(|(k, v)| *k == "not encrypted" && v == "no"),
+        "{said:?}"
+    );
+    Ok(())
+}
+
+/// The homeserver repeats an event the bridge has already acknowledged, under
+/// the same event id: the owner's old "yes" or "!stop" must not come again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_dealt_with_is_not_delivered_again() -> anyhow::Result<()> {
+    use matrix_sdk::ruma::api::client::room::get_room_event;
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let proxy = Proxy::start(&url).await?;
+    let (s, mut kh) = setup(&url, &proxy.url, &[]).await?;
+    let old = s.owner.send(&s.room, "yes KD").await?;
+    let first = kh.take("yes KD").await?;
+    s.owner.send(&s.room, "carry on").await?;
+    kh.take("carry on").await?;
+    let raw = s
+        .owner
+        .client
+        .send(get_room_event::v3::Request::new(
+            s.room.clone(),
+            old.clone(),
+        ))
+        .await?
+        .event;
+    // The same event, with a new time, which is outside the encryption.
+    let mut event: serde_json::Value = serde_json::from_str(raw.json().get())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as u64;
+    event["origin_server_ts"] = json!(now + 3_600_000);
+    proxy
+        .rules(
+            json!([{"path": "/messages$", "query": "(^|&)dir=f(&|$)", "action": "rewrite",
+            "find": r#""chunk":\[\{"#, "times": 1,
+            "replace": format!(r#""chunk":[{},{{"#, event.to_string().replace('$', "$$"))}]),
+        )
+        .await?;
+    s.owner.send(&s.room, "next").await?;
+    let mut again = 0;
+    while let Some(v) = kh.next(Duration::from_secs(8)).await {
+        if v["type"] == "message" {
+            if v["event_id"] == first["event_id"] {
+                again += 1;
+            }
+            let id = v["event_id"].clone();
+            kh.ack(&id).await?;
+        }
+    }
+    assert_eq!(again, 0, "delivered again after its acknowledgement");
+    Ok(())
+}
+
+/// What the owner must be told of a refused message survives the bridge
+/// stopping before it could tell them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_survives_a_bridge_that_stops() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let (s, mut kh) = setup(&url, &url, &[("KEYHOLDER_AUDIT_SECS", "5")]).await?;
+    s.owner.send(&s.room, "one").await?;
+    kh.take("one").await?;
+    s.owner.send_unencrypted(&s.room, "two").await?;
+    // The key holder has written "refused"; the bridge is killed before it
+    // reads it, and starts again.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    kh.reconnect().await?;
+    let mut told = false;
+    while let Some(v) = kh.next(Duration::from_secs(20)).await {
+        told |= v["type"] == "refused";
+    }
+    assert!(told, "nothing says that the message was refused");
+    Ok(())
+}
+
+/// A message the owner has been told was refused, or given up, must never be
+/// passed on afterwards, whatever the homeserver sends again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_message_is_not_obeyed_later() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let proxy = Proxy::start(&url).await?;
+    let files = tempfile::tempdir()?;
+    let env = [
+        ("KEYHOLDER_FILES_DIR", files.path().to_str().unwrap()),
+        ("KEYHOLDER_RETRY_SECS", "1"),
+        ("KEYHOLDER_HOLD_ALERT_SECS", "1"),
+        ("KEYHOLDER_GIVE_UP_SECS", "4"),
+    ];
+    let (s, mut kh) = setup(&url, &proxy.url, &env).await?;
+    // The homeserver says at first that it does not have the file.
+    proxy
+        .rules(json!([{"path": "/media/", "action": "fail", "status": 404}]))
+        .await?;
+    let file = s.owner.upload_encrypted(b"instructions").await?;
+    let event = s
+        .owner
+        .send_content(
+            &s.room,
+            json!({"msgtype": "m.file", "body": "instructions.txt", "file": file}),
+        )
+        .await?;
+    kh.expect("refused").await?;
+    proxy.clear().await?;
+    let copy = s.owner.replay(&s.room, &event).await?;
+    let mut obeyed = Vec::new();
+    while let Some(v) = kh.next(Duration::from_secs(8)).await {
+        if v["type"] == "message" {
+            assert_eq!(v["event_id"], copy.as_str());
+            obeyed.push("the refused file message");
+            let id = v["event_id"].clone();
+            kh.ack(&id).await?;
+        }
+    }
+    // A message from a device not cross-signed yet is held, then given up;
+    // the owner is told to send it again. Then the homeserver repeats it.
+    let new = Owner::login(&url, &s.owner.user, &s.owner.password, false).await?;
+    let old = {
+        // The new device learns of the agent's device on its first send.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        new.send(&s.room, "deploy the release").await?
+    };
+    loop {
+        let v = kh.next(WAIT).await.expect("held, then lost");
+        if v["type"] == "lost" {
+            break;
+        }
+    }
+    s.owner.cross_sign(&new.device_id()).await?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    s.owner.replay(&s.room, &old).await?;
+    while let Some(v) = kh.next(Duration::from_secs(8)).await {
+        if v["type"] == "message" {
+            obeyed.push("the message given up as lost");
+            let id = v["event_id"].clone();
+            kh.ack(&id).await?;
+        }
+    }
+    assert!(obeyed.is_empty(), "passed on after all: {obeyed:?}");
+    Ok(())
+}
+
+/// A message held from a room is not passed on once the room is revoked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_room_delivers_nothing() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let env = [
+        ("KEYHOLDER_RETRY_SECS", "1"),
+        ("KEYHOLDER_HOLD_ALERT_SECS", "1"),
+    ];
+    let (s, mut kh) = setup(&url, &url, &env).await?;
+    s.owner.send(&s.room, "before").await?;
+    kh.take("before").await?;
+    let new = Owner::login(&url, &s.owner.user, &s.owner.password, false).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    new.send(&s.room, "from a room since revoked").await?;
+    kh.expect("held").await?;
+    // A revoke rewrites the list of granted rooms.
+    let p = s.kh.dir.path().join("rooms");
+    std::fs::write(&p, "")?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    s.owner.cross_sign(&new.device_id()).await?;
+    let mut got = false;
+    while let Some(v) = kh.next(Duration::from_secs(10)).await {
+        got |= v["type"] == "message";
+        if v["type"] == "message" {
+            let id = v["event_id"].clone();
+            kh.ack(&id).await?;
+        }
+    }
+    assert!(!got, "a message from a revoked room was passed on");
     Ok(())
 }

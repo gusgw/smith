@@ -13,8 +13,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -28,6 +31,20 @@ type Client struct {
 // New returns a client for the server at baseURL.
 func New(baseURL, password string) *Client {
 	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Password: password, HTTP: &http.Client{}}
+}
+
+// NewOnSocket returns a client for the server at baseURL that reaches it
+// only through a Unix socket, whatever listens at the address itself.
+func NewOnSocket(baseURL, password, socket string) *Client {
+	c := New(baseURL, password)
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	t.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", socket)
+	}
+	c.HTTP = &http.Client{Transport: t}
+	return c
 }
 
 // Error is an unexpected HTTP status from the server.
@@ -152,6 +169,8 @@ type Prompt struct {
 	Text     string `json:"text"`
 	Files    []File `json:"files,omitempty"`
 	Delivery string `json:"delivery,omitempty"`
+	// Resume, if false, admits the message and starts nothing.
+	Resume *bool `json:"resume,omitempty"`
 }
 
 // PromptID derives a prompt id from a Matrix event id, so that a message
@@ -187,12 +206,25 @@ func (c *Client) Interrupt(ctx context.Context, sessionID string) error {
 // Message is one stored message. Type is "user", "assistant", "idle" and
 // so on; an "idle" message marks the end of a turn and carries its Outcome.
 type Message struct {
-	ID      string          `json:"id"`
-	Type    string          `json:"type"`
-	Outcome string          `json:"outcome,omitempty"`
+	ID      string   `json:"id"`
+	Type    string   `json:"type"`
+	Outcome string   `json:"outcome,omitempty"`
+	Error   *Failure `json:"error,omitempty"`
+	// Finish is how an assistant's message ended: "stop" when it was the
+	// answer, "tool-calls" when the agent went on.
+	Finish string `json:"finish,omitempty"`
+	// Prompt is a user's message, as it was given.
+	Prompt  string          `json:"text,omitempty"`
 	Time    Times           `json:"time"`
 	Content []Part          `json:"content,omitempty"`
 	Raw     json.RawMessage `json:"-"`
+}
+
+// Failure is why a turn failed, in OpenCode's words or the model
+// endpoint's. It can quote whatever the endpoint answered.
+type Failure struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
 }
 
 // Part is one piece of a message: text, or a tool call with its state, its
@@ -243,22 +275,96 @@ func (m Message) Text() string {
 	return b.String()
 }
 
-// Messages lists a session's stored messages, newest first.
+// maxPages is how many pages of messages MessagesUntil reads at most. A
+// page holds up to 200, the most that OpenCode gives at once.
+const maxPages = 10
+
+// Messages lists a session's newest 50 stored messages, newest first.
 func (c *Client) Messages(ctx context.Context, sessionID string) ([]Message, error) {
-	var out envelope[[]json.RawMessage]
-	if err := c.do(ctx, http.MethodGet, "/api/session/"+url.PathEscape(sessionID)+"/message", nil, &out); err != nil {
-		return nil, err
+	msgs, _, err := c.page(ctx, sessionID, "")
+	return msgs, err
+}
+
+// MessagesUntil lists a session's stored messages, newest first, back to
+// where enough says that they suffice, or to the first.
+func (c *Client) MessagesUntil(ctx context.Context, sessionID string, enough func([]Message) bool) ([]Message, error) {
+	var all []Message
+	query := ""
+	for range maxPages {
+		msgs, next, err := c.page(ctx, sessionID, query)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, msgs...)
+		if next == "" || len(msgs) == 0 || enough(all) {
+			break
+		}
+		query = "?limit=200&cursor=" + url.QueryEscape(next)
+	}
+	return all, nil
+}
+
+// page lists one page of messages, and the cursor of the page before it.
+func (c *Client) page(ctx context.Context, sessionID, query string) ([]Message, string, error) {
+	var out struct {
+		Data   []json.RawMessage `json:"data"`
+		Cursor struct {
+			Next string `json:"next"`
+		} `json:"cursor"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/session/"+url.PathEscape(sessionID)+"/message"+query, nil, &out); err != nil {
+		return nil, "", err
 	}
 	msgs := make([]Message, 0, len(out.Data))
 	for _, raw := range out.Data {
 		var m Message
 		if err := json.Unmarshal(raw, &m); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		m.Raw = raw
 		msgs = append(msgs, m)
 	}
-	return msgs, nil
+	return msgs, out.Cursor.Next, nil
+}
+
+// Active lists the sessions that OpenCode is working on now. It works on
+// none after a restart, whatever their messages say, until it is prompted.
+func (c *Client) Active(ctx context.Context) ([]string, error) {
+	var out envelope[map[string]any]
+	if err := c.do(ctx, http.MethodGet, "/api/session/active", nil, &out); err != nil {
+		return nil, err
+	}
+	return slices.Sorted(maps.Keys(out.Data)), nil
+}
+
+// Waiting is a prompt that waits in a session's queue.
+type Waiting struct {
+	ID   string `json:"id"`
+	Type string `json:"type"`
+}
+
+// Queue lists the prompts that wait in a session's queue, oldest first.
+func (c *Client) Queue(ctx context.Context, sessionID string) ([]Waiting, error) {
+	var out envelope[[]Waiting]
+	err := c.do(ctx, http.MethodGet, "/api/session/"+url.PathEscape(sessionID)+"/inbox", nil, &out)
+	return out.Data, err
+}
+
+// Release puts a waiting prompt at the front of the queue, which sets the
+// agent going if it is idle.
+func (c *Client) Release(ctx context.Context, sessionID, promptID string) error {
+	return c.do(ctx, http.MethodPatch, "/api/session/"+url.PathEscape(sessionID)+"/inbox/"+url.PathEscape(promptID),
+		map[string]any{"delivery": "steer"}, nil)
+}
+
+// Parent is the session for which a session was made, as an agent makes one
+// for a helper, or "".
+func (c *Client) Parent(ctx context.Context, sessionID string) (string, error) {
+	var out envelope[struct {
+		ParentID string `json:"parentID"`
+	}]
+	err := c.do(ctx, http.MethodGet, "/api/session/"+url.PathEscape(sessionID), nil, &out)
+	return out.Data.ParentID, err
 }
 
 // PermissionRequest is a request from the agent for permission to act.

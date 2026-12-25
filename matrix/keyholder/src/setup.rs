@@ -13,7 +13,11 @@ use matrix_sdk::{
         OwnedUserId, RoomId, UserId,
         events::{
             key::verification::request::ToDeviceKeyVerificationRequestEvent,
-            room::message::{MessageType, OriginalSyncRoomMessageEvent},
+            room::{
+                encryption::RoomEncryptionEventContent,
+                join_rules::RoomJoinRulesEventContent,
+                message::{MessageType, OriginalSyncRoomMessageEvent},
+            },
         },
     },
 };
@@ -37,15 +41,24 @@ pub(crate) async fn invites(cfg: &Config, owner: &str) -> Result<()> {
             .await
             .map(|i| i.inviter_id.to_string())
             .unwrap_or_default();
-        // Before joining, the room's settings may not be known yet; the
-        // check that matters comes after joining (join_owner_rooms).
-        let state = room.encryption_state();
-        let encrypted = if state.is_encrypted() {
+        // Before joining, only the few settings that come with the
+        // invitation are known. If it brings some and not this one, the
+        // room is not encrypted; a homeserver need not send any. The check
+        // that matters is made before every send (Holder::ready).
+        let shown = room
+            .get_state_events_static::<RoomEncryptionEventContent>()
+            .await
+            .is_ok_and(|e| !e.is_empty());
+        let others = room
+            .get_state_events_static::<RoomJoinRulesEventContent>()
+            .await
+            .is_ok_and(|e| !e.is_empty());
+        let encrypted = if shown || room.encryption_state().is_encrypted() {
             "yes"
-        } else if state.is_unknown() {
-            "unknown"
-        } else {
+        } else if others {
             "no"
+        } else {
+            "unknown"
         };
         println!(
             "{}",

@@ -11,13 +11,17 @@
 //	SUPERVISOR_RESTRICT        the program that restricts OpenCode and the
 //	                           agent's commands (cmd/restrict)
 //	SUPERVISOR_PORT            the port on 127.0.0.1 chosen for the agent
+//	SUPERVISOR_SERVER_SOCKET   where to serve OpenCode to the bridge
+//	SUPERVISOR_BRIDGE_UID      the bridge's account, the only one served there
 //	SUPERVISOR_PASSWORD_FILE   the server password
 //	SUPERVISOR_WORKDIR         the agent's working folder
 //	SUPERVISOR_ATTACH_SOCKET   where to serve attached terminals (optional)
 //	SUPERVISOR_SESSION         the agent's OpenCode session, for them
 //
 // Every attached terminal runs OpenCode's interface on the agent's session,
-// started here so that it carries the box's restrictions.
+// started here so that it carries the box's restrictions. The interface and
+// the bridge reach OpenCode only through the supervisor, which makes sure
+// that it is OpenCode that answers (see child.go).
 //
 // OpenCode runs under its own restriction, and every command it runs for
 // the agent under the commands' restriction. Before OpenCode first starts,
@@ -26,16 +30,16 @@
 package main
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -45,6 +49,10 @@ import (
 	"smith/internal/opencode"
 	"smith/internal/version"
 )
+
+// slowStart is how long OpenCode may take to serve before attached
+// terminals are offered without it.
+const slowStart = 30 * time.Second
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--version" {
@@ -91,30 +99,77 @@ func run() int {
 	env = append(env, "OPENCODE_PASSWORD="+strings.TrimSpace(string(pw)))
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
-	if sock := os.Getenv("SUPERVISOR_ATTACH_SOCKET"); sock != "" {
-		if err := serveAttach(sock, bin, port, os.Getenv("SUPERVISOR_SESSION"),
-			os.Getenv("SUPERVISOR_TERMINAL_DIR"), os.Getenv("SUPERVISOR_TERMINAL_RUN"), env, shell, run); err != nil {
-			log.Printf("attached terminals are not available: %v", err)
+	srv := &server{}
+	if sock := os.Getenv("SUPERVISOR_SERVER_SOCKET"); sock != "" {
+		uid, err := strconv.ParseUint(os.Getenv("SUPERVISOR_BRIDGE_UID"), 10, 32)
+		if err != nil {
+			log.Printf("SUPERVISOR_BRIDGE_UID is not an account's number: %v", err)
+			return 78
 		}
+		if err := srv.forBridge(sock, uint32(uid)); err != nil {
+			log.Printf("serving OpenCode to the bridge: %v", err)
+			return 1
+		}
+	}
+	// The root service takes the socket for attached terminals as the sign
+	// that the box stays up, so it is opened once OpenCode serves, or is
+	// seen to fail for a reason that another try may mend, or is slow.
+	var open sync.Once
+	up := func() {
+		open.Do(func() {
+			sock := os.Getenv("SUPERVISOR_ATTACH_SOCKET")
+			if sock == "" {
+				return
+			}
+			terminalPort, err := srv.forTerminal()
+			if err == nil {
+				err = serveAttach(sock, bin, terminalPort, os.Getenv("SUPERVISOR_SESSION"),
+					os.Getenv("SUPERVISOR_TERMINAL_DIR"), os.Getenv("SUPERVISOR_TERMINAL_RUN"), env, shell, run)
+			}
+			if err != nil {
+				log.Printf("attached terminals are not available: %v", err)
+			}
+		})
 	}
 
 	// OpenCode is started again if it stops by itself, after a delay that
 	// doubles up to a minute and starts again from a second once it has
 	// run for a minute; the bridge reconnects.
 	delay := time.Second
-	for {
+	for first := true; ; first = false {
 		started := time.Now()
-		cmd, stdin, done, err := startOpenCode(restrictBin, bin, port, dir, env)
+		c, err := startOpenCode(restrictBin, bin, port, dir, env)
 		if err != nil {
 			log.Printf("starting OpenCode: %v", err)
 			return 1
 		}
+		srv.set(c)
+		ended := make(chan struct{})
+		go func() {
+			select {
+			case <-c.serving:
+				up()
+			case <-time.After(slowStart):
+				up()
+			case <-ended:
+			}
+		}()
 		select {
-		case err := <-done:
+		case err := <-c.done:
+			close(ended)
 			if time.Since(started) > time.Minute {
 				delay = time.Second
 			}
-			log.Printf("OpenCode stopped (%v); starting it again in %s", err, delay)
+			why := fmt.Sprint(err)
+			if portTaken(port) {
+				why = "another program listens on its port " + port
+				if first {
+					log.Printf("OpenCode cannot start: %s", why)
+					return 1
+				}
+			}
+			up()
+			log.Printf("OpenCode stopped (%s); starting it again in %s", why, delay)
 			select {
 			case <-time.After(delay):
 			case s := <-sig:
@@ -125,15 +180,15 @@ func run() int {
 			continue
 		case s := <-sig:
 			log.Printf("stopping OpenCode (%s)", s)
-			stdin.Close()
+			c.stdin.Close()
 		}
 		select {
-		case err := <-done:
+		case err := <-c.done:
 			return exitCode(err)
 		case <-time.After(20 * time.Second):
 			log.Print("OpenCode did not stop within 20 seconds; killing it")
-			cmd.Process.Kill()
-			<-done
+			c.cmd.Process.Kill()
+			<-c.done
 			return 1
 		}
 	}
@@ -222,37 +277,6 @@ func prove(restrictBin, port, dir string, env []string) error {
 	}
 	log.Print(strings.TrimSpace(string(out)))
 	return nil
-}
-
-// startOpenCode starts OpenCode's server, under its restriction, with its
-// input held open, and returns that input and a channel that receives its
-// end.
-func startOpenCode(restrictBin, bin, port, dir string, env []string) (*exec.Cmd, io.WriteCloser, chan error, error) {
-	cmd := exec.Command(restrictBin, "opencode", "--", bin, "serve", "--stdio", "--hostname", "127.0.0.1", "--port", port)
-	cmd.Dir = dir
-	cmd.Env = env
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		return nil, nil, nil, err
-	}
-	go func() {
-		r := bufio.NewReader(stdout)
-		if line, err := r.ReadString('\n'); err == nil {
-			log.Printf("OpenCode is serving: %s", strings.TrimSpace(line))
-		}
-		io.Copy(os.Stderr, r)
-	}()
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	return cmd, stdin, done, nil
 }
 
 func exitCode(err error) int {

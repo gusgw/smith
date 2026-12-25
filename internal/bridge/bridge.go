@@ -40,6 +40,7 @@ type Config struct {
 	Command   string // the command line's name, for grant hints
 	Owner     string // the owner's Matrix id
 	Directory string // the agent's working folder in the box
+	Pin       string // the hosts its model is pinned to, in words, if any
 	// AllowsFile holds the owner's standing permissions, one ACTION:PATTERN
 	// per line, written by the root service when an allow grant changes.
 	AllowsFile string
@@ -104,11 +105,15 @@ type Bridge struct {
 	judge   Judge
 	records *Records
 
-	mu   sync.Mutex // guards state, room, noPolls, replied, unacked, repeats and the rules' record
+	// passing is held while the agent's answers are passed on, or the
+	// agent is set going again: catch-ups can overlap, as at the bridge's
+	// start and its first connection to OpenCode. It comes before mu.
+	passing sync.Mutex
+
+	mu   sync.Mutex // guards state, room, noPolls, unacked, repeats and the rules' record
 	room Room
 	// noPolls is set when the key holder cannot post polls.
 	noPolls bool
-	replied bool
 	// unacked is set from handing a message from a room to the agent until
 	// it is safely accepted and acknowledged; replies wait for it.
 	unacked bool
@@ -370,31 +375,11 @@ const MaxRepeats = 3
 func (b *Bridge) newPrompt(turn string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.replied = false
 	b.state.Turn = turn
 	b.state.Sent = nil
 	b.state.SentFiles = nil
 	b.state.Save()
 	b.repeats = 0
-}
-
-// resumeTurn starts a turn the bridge asks for itself, after a restart: the
-// replies already sent since the owner's last message stay on record, so
-// the agent cannot send one again.
-func (b *Bridge) resumeTurn() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.replied = false
-	b.repeats = 0
-}
-
-// answered reports whether a reply has gone to the owner since the owner's
-// last message, by the bridge's own record, which a power cut cannot undo
-// as it can OpenCode's newest records.
-func (b *Bridge) answered() bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return len(b.state.Sent) > 0
 }
 
 // header tells the model where a message comes from, because OpenCode never
@@ -506,8 +491,8 @@ func (b *Bridge) answer(ctx context.Context, m *khproto.Message, verb string, p 
 		if r := b.find(ctx, p.RequestID); r != nil {
 			req = *r
 		}
-		if req.Action != "shell" || len(req.Resources) != 1 {
-			reply(fmt.Sprintf("run applies only to a single command; answer yes %s or no %s.", p.Code, p.Code))
+		if !req.exact() {
+			reply(fmt.Sprintf("run applies only to a single command that is shown whole and holds no * or ?, which would allow others too; answer yes %s or no %s.", p.Code, p.Code))
 			return
 		}
 		b.mu.Lock()
@@ -561,7 +546,7 @@ func (b *Bridge) update(ctx context.Context, p *Pending, outcome string) {
 	if p.Posted == "" {
 		return
 	}
-	if _, err := b.send(ctx, khproto.Send{Request: "settled-" + p.Code, Room: p.Room, Body: body, Replaces: p.Posted}); err != nil {
+	if _, err := b.send(ctx, khproto.Send{Request: requestID("settled", p), Room: p.Room, Body: body, Replaces: p.Posted}); err != nil {
 		log.Printf("updating the message for %s: %v", p.Code, err)
 	}
 }
@@ -730,7 +715,19 @@ func (b *Bridge) ask(ctx context.Context, r Request) {
 
 func (b *Bridge) post(ctx context.Context, p *Pending, r Request) {
 	body, htmlBody := b.requestText(p, r)
-	id, err := b.send(ctx, khproto.Send{Request: "ask-" + p.Code, Room: p.Room, Body: body, HTML: htmlBody})
+	if len(body)+len(htmlBody) > maxMessage {
+		htmlBody = ""
+	}
+	id, err := b.send(ctx, khproto.Send{Request: requestID("ask", p), Room: p.Room, Body: body, HTML: htmlBody})
+	var refused *SendError
+	if errors.As(err, &refused) && !refused.Retry {
+		// As it is, it can never be posted. The owner must still know that
+		// the agent waits, and that there is more to see.
+		log.Printf("posting the request %s: %v; posting it in short", p.Code, err)
+		id, err = b.send(ctx, khproto.Send{Request: requestID("ask-short", p), Room: p.Room, Body: fmt.Sprintf(
+			"The agent waits for your answer (code %s): %s\n\nThe whole request could not be posted here (%s). Look at it at the terminal, with %s attach %s, before you allow it. Answer \"yes %s\" to allow it once, or \"no %s\" with a reason to refuse.",
+			p.Code, visible(p.Summary), refused.Reason, b.cfg.Command, b.cfg.Agent, p.Code, p.Code)})
+	}
 	if err != nil {
 		log.Printf("posting the request %s: %v", p.Code, err)
 		return
@@ -746,7 +743,7 @@ func summary(code string, r Request) string {
 	if r.Kind == "question" {
 		return fmt.Sprintf("Question %s", code)
 	}
-	return fmt.Sprintf("Permission %s: %s %s", code, r.Action, shorten(strings.Join(r.Resources, " "), 200))
+	return fmt.Sprintf("Permission %s: %s %s", code, r.Action, shorten(visible(strings.Join(r.Resources, " ")), 200))
 }
 
 // shorten cuts s to at most n bytes, between characters.
@@ -793,11 +790,29 @@ func (b *Bridge) requestText(p *Pending, r Request) (string, string) {
 	fmt.Fprintf(&t, "Permission needed (code %s): the agent wants to %s.\n\n", p.Code, what)
 	fmt.Fprintf(&h, "<p>Permission needed (code <b>%s</b>): the agent wants to %s.</p>", p.Code, html.EscapeString(what))
 	folders := b.folders()
+	left := maxShownAll
+	// A command as it will run, where the parts that need permission are not
+	// all of it.
+	if whole := strings.TrimSpace(r.Command); whole != "" && (len(r.Resources) != 1 || whole != strings.TrimSpace(r.Resources[0])) {
+		text := shown(whole, maxShown)
+		left -= len(text)
+		fmt.Fprintf(&t, "%s\n\nWhat needs your permission in it:\n\n", indented(text))
+		fmt.Fprintf(&h, "<pre><code>%s</code></pre><p>What needs your permission in it:</p>", html.EscapeString(text))
+	}
 	for i, res := range r.Resources {
-		fmt.Fprintf(&t, "    %s\n", shorten(res, 2000))
-		fmt.Fprintf(&h, "<pre><code>%s</code></pre>", html.EscapeString(shorten(res, 2000)))
+		if left <= 0 {
+			more := fmt.Sprintf("[%d more are not shown]", len(r.Resources)-i)
+			fmt.Fprintf(&t, "    %s\n", more)
+			fmt.Fprintf(&h, "<p>%s</p>", more)
+			break
+		}
+		text := shown(res, min(maxShown, left))
+		left -= len(text)
+		fmt.Fprintf(&t, "%s\n", indented(text))
+		fmt.Fprintf(&h, "<pre><code>%s</code></pre>", html.EscapeString(text))
 		if i < len(r.Paths) && r.Paths[i] != "" {
-			where := place(folders, b.abs(r.Paths[i]))
+			where := visible(place(folders, b.abs(r.Paths[i])))
+			left -= len(where)
 			fmt.Fprintf(&t, "    (%s)\n", where)
 			fmt.Fprintf(&h, "<p>(%s)</p>", html.EscapeString(where))
 		}
@@ -814,17 +829,25 @@ func (b *Bridge) requestText(p *Pending, r Request) (string, string) {
 		fmt.Fprintf(&h, "<p>in <code>%s</code></p>", html.EscapeString(in))
 	}
 	if len(r.Changes) > 0 {
-		change := shorten(changeText(r.Changes), 3000)
+		change := shown(changeText(r.Changes), 2000)
 		fmt.Fprintf(&t, "\n%s\n", change)
 		fmt.Fprintf(&h, "<pre><code>%s</code></pre>", html.EscapeString(change))
 	}
 	how := fmt.Sprintf("Answer \"yes %s\" to allow it once, \"run %s\" to allow this command until the box stops, or \"no %s\" with a reason to refuse.", p.Code, p.Code, p.Code)
-	if r.Action != "shell" {
+	if len(r.Resources) == 1 && strings.TrimSpace(r.Command) != strings.TrimSpace(r.Resources[0]) && r.Command != "" {
+		how = strings.Replace(how, "this command", "what needs permission, in any command,", 1)
+	}
+	if !r.exact() {
 		how = fmt.Sprintf("Answer \"yes %s\" to allow it once, or \"no %s\" with a reason to refuse.", p.Code, p.Code)
 	}
-	grant := fmt.Sprintf("To allow it always: %s grant %s allow '%s:%s'", b.cfg.Command, b.cfg.Agent, r.Action, strings.Join(r.Resources, " "))
-	fmt.Fprintf(&t, "\n%s\n%s", how, grant)
-	fmt.Fprintf(&h, "<p>%s</p><p>%s</p>", html.EscapeString(how), html.EscapeString(grant))
+	fmt.Fprintf(&t, "\n%s", how)
+	fmt.Fprintf(&h, "<p>%s</p>", html.EscapeString(how))
+	if r.grantable() {
+		// Made to be pasted into a terminal of the owner's, outside the box.
+		grant := fmt.Sprintf("To allow it always: %s grant %s allow %s", b.cfg.Command, b.cfg.Agent, shellQuote(r.Action+":"+r.Resources[0]))
+		fmt.Fprintf(&t, "\n%s", grant)
+		fmt.Fprintf(&h, "<p>%s</p>", html.EscapeString(grant))
+	}
 	return t.String(), h.String()
 }
 
@@ -940,134 +963,10 @@ func (b *Bridge) Tick(ctx context.Context) {
 			p.Reminded = n
 			b.state.Save()
 			b.mu.Unlock()
-			b.say(ctx, p.Room, fmt.Sprintf("remind-%s-%d", p.Code, n),
+			b.say(ctx, p.Room, requestID(fmt.Sprintf("remind-%d", n), p),
 				fmt.Sprintf("Still waiting for an answer to %s (%s). %s", p.Code, p.Summary, fate))
 		}
 	}
-}
-
-// TurnEnded relays a turn's final text if the turn ended without a reply.
-// It goes as an ordinary reply, without a label: some models answer
-// in plain text more often than with the reply tool.
-func (b *Bridge) TurnEnded(ctx context.Context) {
-	b.mu.Lock()
-	replied := b.replied || len(b.state.Sent) > 0
-	b.replied = true
-	b.mu.Unlock()
-	// A reply sent since the owner's message, even before a restart that
-	// lost the turn's own records, means nothing need be passed on.
-	if replied {
-		return
-	}
-	// A turn the owner began at the terminal is answered there; only a
-	// message from the room is owed a reply in the room.
-	if fromRoom, err := b.agent.FromRoom(ctx); err != nil || !fromRoom {
-		return
-	}
-	id, text, err := b.agent.LastText(ctx)
-	if err != nil || text == "" || id == b.state.Relayed {
-		return
-	}
-	if _, err := b.send(ctx, khproto.Send{Request: "final-" + id,
-		Body: text}); err != nil {
-		log.Printf("relaying the final text: %v", err)
-		return
-	}
-	b.mu.Lock()
-	b.state.Relayed = id
-	b.state.Save()
-	b.mu.Unlock()
-}
-
-// CatchUp recovers a turn that ended without a reply while the bridge was
-// not running to see it end, as when the bridge restarted mid-answer and
-// the reply tool was missing. It asks the agent, once, to
-// send its answer again; if that cannot be done, it relays the agent's
-// last words.
-func (b *Bridge) CatchUp(ctx context.Context) {
-	// Asked before OpenCode has the reply tool back, the agent would find
-	// it missing again.
-	select {
-	case <-b.toolsUp:
-	case <-time.After(30 * time.Second):
-	case <-ctx.Done():
-		return
-	}
-	if fromRoom, err := b.agent.FromRoom(ctx); err != nil || !fromRoom {
-		return
-	}
-	if b.wakeUnstarted(ctx) {
-		return
-	}
-	id, text, replied, err := b.agent.LastTurn(ctx)
-	if err != nil || replied || text == "" || b.answered() {
-		return
-	}
-	// Checked and recorded in one step: catch-ups can overlap, as at the
-	// bridge's start and its first connection to OpenCode.
-	b.mu.Lock()
-	done := id == b.state.Relayed
-	if !done {
-		b.state.Relayed = id
-		b.state.Save()
-	}
-	b.mu.Unlock()
-	if done {
-		return
-	}
-	b.resumeTurn()
-	ask := "[From the bridge, not the owner: the bridge restarted while you were answering, so your answer did not reach the owner. Send it again now with the reply tool, and do nothing else.]"
-	if err := b.agent.Prompt(ctx, "catchup-"+id, ask, false); err == nil {
-		log.Print("asked the agent to send again an answer lost in a restart")
-		return
-	}
-	if _, err := b.send(ctx, khproto.Send{Request: "final-" + id,
-		Body: text}); err != nil {
-		log.Printf("relaying the final text: %v", err)
-	}
-}
-
-// wakeUnstarted wakes the agent, once, for a message from a room that
-// OpenCode admitted but never began to answer, because the machine stopped
-// in between. OpenCode resumes after a restart only turns it had begun, and
-// re-wakes only its own scheduled prompts. It
-// reports whether there was such a message.
-func (b *Bridge) wakeUnstarted(ctx context.Context) bool {
-	id, err := b.agent.Unstarted(ctx)
-	if err != nil || id == "" {
-		return false
-	}
-	// A turn that replied and then lost its records to the power cut
-	// looks the same in OpenCode; the bridge's record tells them apart.
-	if b.answered() {
-		return true
-	}
-	select {
-	case <-time.After(WakeWait):
-	case <-ctx.Done():
-		return true
-	}
-	if again, err := b.agent.Unstarted(ctx); err != nil || again != id {
-		return false
-	}
-	b.mu.Lock()
-	done := b.state.Relayed == id
-	if !done {
-		b.state.Relayed = id
-		b.state.Save()
-	}
-	b.mu.Unlock()
-	if done {
-		return true
-	}
-	b.resumeTurn()
-	ask := "[From the bridge, not the owner: the machine stopped after the owner's last message reached you and before you began to answer it. Answer it now.]"
-	if err := b.agent.Prompt(ctx, "wake-"+id, ask, false); err != nil {
-		log.Printf("waking the agent for a message it had not begun to answer: %v", err)
-		return false
-	}
-	log.Print("woke the agent for a message it had not begun to answer")
-	return true
 }
 
 // ToolsConnected records that OpenCode has connected to the reply tool.
@@ -1119,6 +1018,9 @@ func (b *Bridge) statusText(ctx context.Context) string {
 		if s.LastOutcome != "" {
 			fmt.Fprintf(&t, " The last turn %s.", s.LastOutcome)
 		}
+		if reason := b.failureReason(s.LastReason); reason != "" {
+			fmt.Fprintf(&t, " The reason given: %s", reason)
+		}
 	}
 	if !s.LastActivity.IsZero() {
 		fmt.Fprintf(&t, " Last activity %s ago.", b.cfg.Now().Sub(s.LastActivity).Round(time.Second))
@@ -1156,8 +1058,8 @@ func (b *Bridge) ReplyTool() opencode.Tool {
 			if strings.TrimSpace(text) == "" {
 				return "", errors.New("text is empty")
 			}
-			// The same text to the same room again since the owner's last
-			// message is not sent: a model can fall into repeating itself.
+			// The same text to the same room again, for the same message,
+			// is not sent: a model can fall into repeating itself.
 			// After a few refusals the turn is stopped.
 			b.waitAdmitted(ctx)
 			// The same reply to the same message is the same request,
@@ -1168,18 +1070,16 @@ func (b *Bridge) ReplyTool() opencode.Tool {
 			if err != nil || turn == "" {
 				turn = b.state.Turn
 			}
+			turn = b.standsFor(turn)
 			target := room
 			if target == "" {
 				target = b.state.LastRoom
 			}
 			sum := sha256.Sum256([]byte(target + "\x00" + strings.TrimSpace(text)))
-			key := hex.EncodeToString(sum[:])
-			req := sha256.Sum256([]byte(turn + "\x00" + key))
-			request := "reply-" + hex.EncodeToString(req[:20])
+			req := sha256.Sum256([]byte(turn + "\x00" + hex.EncodeToString(sum[:])))
+			key := hex.EncodeToString(req[:20])
+			request := "reply-" + key
 			if b.state.Sent[key] > 0 {
-				// The owner has this reply already, so the turn counts
-				// as answered and its last words are not passed on.
-				b.replied = true
 				b.repeats++
 				stop := b.repeats == MaxRepeats
 				b.mu.Unlock()
@@ -1193,7 +1093,7 @@ func (b *Bridge) ReplyTool() opencode.Tool {
 							"(The agent kept sending the same reply, so its turn was stopped after %d repeats were held back. %s)", MaxRepeats, Parked))
 					}()
 				}
-				return "Not sent: you already sent exactly this message to this room since the owner's last message. Do not send it again.", nil
+				return "Not sent: you already sent exactly this message to this room in answer to the same message of the owner's. Do not send it again.", nil
 			}
 			b.mu.Unlock()
 			ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -1202,7 +1102,7 @@ func (b *Bridge) ReplyTool() opencode.Tool {
 				return "", err
 			}
 			b.mu.Lock()
-			b.replied = true
+			b.setAnswered(turn)
 			if b.state.Sent == nil {
 				b.state.Sent = map[string]int{}
 			}

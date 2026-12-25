@@ -38,6 +38,7 @@ type Fake struct {
 	closed  bool
 	nextID  int
 	connGen int
+	conn    *khproto.Conn // the bridge's connection, once it is made
 }
 
 // Start serves on a socket in dir.
@@ -125,6 +126,20 @@ func (f *Fake) Files() []khproto.SendFile {
 	return append([]khproto.SendFile(nil), f.files...)
 }
 
+// Tell writes reports to the bridge at once, one after another, as the key
+// holder does when it looks through the messages it holds.
+func (f *Fake) Tell(reports ...any) {
+	f.mu.Lock()
+	for f.conn == nil && !f.closed {
+		f.cond.Wait()
+	}
+	conn := f.conn
+	f.mu.Unlock()
+	for _, r := range reports {
+		conn.Write(r)
+	}
+}
+
 func (f *Fake) DropConnection() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -176,6 +191,10 @@ func (f *Fake) serve(c net.Conn, gen int) {
 	if conn.Write(f.Welcome) != nil {
 		return
 	}
+	f.mu.Lock()
+	f.conn = conn
+	f.cond.Broadcast()
+	f.mu.Unlock()
 	// Watch for a dropped connection or a closed fake.
 	go func() {
 		f.mu.Lock()

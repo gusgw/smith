@@ -275,22 +275,22 @@ func (b *Bridge) sendFile(ctx context.Context, path, caption, room string) (stri
 		return "", fmt.Errorf("not sent: the file holds %s, a secret you were granted. Take it out, and never send a secret", scan.found)
 	}
 
-	// The same file to the same room again since the owner's last message
-	// is not sent, and the same request is the same file of the same turn,
+	// The same file to the same room again, for the same message, is not
+	// sent, and the same request is the same file for the same message,
 	// whichever run of the turn sends it.
 	turn, terr := b.agent.CurrentTurn(ctx)
-	key := fileKey(target, sum)
 	b.mu.Lock()
 	if terr != nil || turn == "" {
 		turn = b.state.Turn
 	}
+	req := sha256.Sum256([]byte(b.standsFor(turn) + "\x00" + fileKey(target, sum)))
+	key := hex.EncodeToString(req[:16])
 	again := b.state.SentFiles[key] > 0
 	b.mu.Unlock()
 	if again {
-		return "Not sent: you already sent exactly this file to this room since the owner's last message.", nil
+		return "Not sent: you already sent exactly this file to this room in answer to the same message of the owner's.", nil
 	}
-	req := sha256.Sum256([]byte(turn + "\x00" + key))
-	spool := hex.EncodeToString(req[:16])
+	spool := key
 	if err := os.Chmod(tmp.Name(), 0o640); err != nil {
 		return "", fmt.Errorf("handing the file on: %v", err)
 	}

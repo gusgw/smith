@@ -10,7 +10,9 @@
 #
 # It stops and removes the units, the programs and the command. Agents'
 # records, state and the configuration stay unless --purge is given, which
-# also removes the group. Agents' Matrix accounts and devices remain on the
+# also removes the group. So does each agent's start at boot, a link that
+# systemd passes over while the units are gone and that works again once
+# set-up has written them. Agents' Matrix accounts and devices remain on the
 # homeserver.
 set -euo pipefail
 if [[ -z ${1:-} || $1 == -* || $1 == /* ]]; then
@@ -33,16 +35,19 @@ done
 for unit in $(systemctl list-units --all --no-legend --plain "$NAME-*" "${NAME}d.*" 2>/dev/null | awk '{print $1}'); do
     systemctl stop "$unit" 2>/dev/null && echo "stopped $unit" || true
 done
-for unit in $(systemctl list-unit-files --no-legend "$NAME-agent@*" 2>/dev/null | awk '{print $1}'); do
-    systemctl disable "$unit" 2>/dev/null || true
-done
+# Links left by an earlier removal go too, which systemctl may not know.
+[[ $PURGE == yes ]] && rm -f /etc/systemd/system/*.wants/"$NAME"-agent@*.service
 systemctl disable "${NAME}d.socket" 2>/dev/null || true
-# The ssh filters are owners' user services: stop and disable them in each
-# signed-in owner's service manager.
+# The ssh filters are owners' user services: stop them in each signed-in
+# owner's service manager, and with --purge end their start at login.
 for u in $(loginctl list-users --no-legend 2>/dev/null | awk '{print $2}'); do
     for unit in $(systemctl --user -M "$u@" list-units --all --no-legend --plain "$NAME-ssh@*" 2>/dev/null | awk '{print $1}'); do
-        systemctl --user -M "$u@" disable --now "$unit" 2>/dev/null && echo "stopped $unit for $u" || true
+        systemctl --user -M "$u@" stop "$unit" 2>/dev/null && echo "stopped $unit for $u" || true
     done
+    if [[ $PURGE == yes ]]; then
+        # As the owner, whose folder it is.
+        runuser -u "$u" -- sh -c 'rm -f "$(getent passwd "$(id -u)" | cut -d: -f6)"/.config/systemd/user/*.wants/"$0"-ssh@*.service' "$NAME" || true
+    fi
 done
 for f in /etc/systemd/system/${NAME}d.socket /etc/systemd/system/${NAME}d.service \
          /etc/systemd/system/$NAME-matrix@.socket /etc/systemd/system/$NAME-matrix@.service \

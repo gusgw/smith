@@ -554,6 +554,8 @@ impl KeyHolder {
         let name = unique("agent");
         let password = format!("pw-{name}");
         let user = register(&name, &password).await?;
+        self.user = Some(user.clone());
+        self.password = Some(password.clone());
         let mut child = self
             .command(&["login", user.as_str(), "test agent"])
             .stdin(Stdio::piped())
@@ -569,8 +571,6 @@ impl KeyHolder {
         if !out.status.success() {
             bail!("login failed");
         }
-        self.user = Some(user);
-        self.password = Some(password);
         let v: Value = serde_json::from_slice(&out.stdout)?;
         self.recovery_key = v["recovery_key"].as_str().map(str::to_string);
         self.device = v["device_id"].as_str().map(str::to_string);
@@ -645,6 +645,7 @@ impl KeyHolder {
         let mut r = Running {
             child,
             conn: None,
+            socket: self.socket(),
             pid,
         };
         let deadline = tokio::time::Instant::now() + WAIT;
@@ -783,10 +784,29 @@ impl Bridge {
 pub struct Running {
     child: Child,
     conn: Option<Bridge>,
+    socket: PathBuf,
     pub pid: u32,
 }
 
 impl Running {
+    /// Ends the bridge's connection, unread lines and all, as when the bridge
+    /// is killed, and makes another.
+    pub async fn reconnect(&mut self) -> Result<()> {
+        self.conn = None;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            match Bridge::connect(&self.socket).await {
+                Ok(b) => {
+                    self.conn = Some(b);
+                    return Ok(());
+                }
+                Err(e) if tokio::time::Instant::now() > deadline => return Err(e),
+                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+    }
+
     fn conn(&mut self) -> &mut Bridge {
         self.conn.as_mut().expect("connected")
     }

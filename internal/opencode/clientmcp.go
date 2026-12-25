@@ -74,7 +74,7 @@ func (c *Client) serveOnce(ctx context.Context, s ToolServer, initialised func()
 	req, _ := http.NewRequest(http.MethodGet, c.BaseURL, nil)
 	req.SetBasicAuth("opencode", c.Password)
 	hdr.Set("Authorization", req.Header.Get("Authorization"))
-	conn, _, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{HTTPHeader: hdr})
+	conn, _, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{HTTPHeader: hdr, HTTPClient: c.HTTP})
 	if err != nil {
 		return err
 	}

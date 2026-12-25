@@ -168,6 +168,14 @@ func agentFindings(e *Env, a rootd.AgentStatus) []doctor.Finding {
 		out = append(out, trouble(fmt.Sprintf("%sstopped acting in %d room(s) that changed", who, a.Stopped),
 			"look at the change and accept it with "+name.Command()+" accept "+a.Name))
 	}
+	if a.IdentityChanged {
+		out = append(out, trouble(who+"your Matrix identity is not the one you confirmed by emoji, so the agent takes nothing from you and says nothing in the room",
+			"compare emoji again: "+name.Command()+" verify "+a.Name))
+	}
+	for _, p := range a.Open {
+		out = append(out, trouble(who+p+" is hidden from it, but is open in its running box",
+			"restart it: "+name.Command()+" restart "+a.Name))
+	}
 	if a.Running && !e.Root() {
 		if s := sshProblem(e, a.Name); s != "" {
 			out = append(out, trouble(who+s, "start it, or load the key in your ssh agent"))

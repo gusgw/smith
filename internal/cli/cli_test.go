@@ -57,7 +57,11 @@ func (f *fakeEngine) Running(_ context.Context, m string) (bool, error) {
 	return f.running[m], nil
 }
 func (f *fakeEngine) Bind(context.Context, string, string, string, bool) error { return nil }
-func (f *fakeEngine) Unbind(context.Context, string, string) error             { return nil }
+func (f *fakeEngine) BindExact(context.Context, string, string, string, bool) error {
+	return nil
+}
+func (f *fakeEngine) Unbind(context.Context, string, string) error          { return nil }
+func (f *fakeEngine) Mounted(context.Context, string, string) (bool, error) { return true, nil }
 
 // env runs commands against a root service on a temporary socket.
 func env(t *testing.T, input string) (*Env, *bytes.Buffer, *bytes.Buffer) {
@@ -714,6 +718,73 @@ func TestNewMakesTheAccount(t *testing.T) {
 	if _, err := makeAccount(e, srv.URL, secret, "@agent:elsewhere.org"); err == nil || !strings.Contains(err.Error(), "not @agent:elsewhere.org") {
 		t.Fatalf("another server's name: %v", err)
 	}
+	if _, err := makeAccount(e, srv.URL, secret, "@agent.21cmFAST:example.org"); err == nil || !strings.Contains(err.Error(), "no capital letters") ||
+		!strings.Contains(err.Error(), "--account @agent.21cmfast:example.org") {
+		t.Fatalf("a name with capitals: %v", err)
+	}
+}
+
+// An account given with capitals logs in, because the homeserver ignores
+// them there, but Element finds it only by the homeserver's own spelling:
+// new says which that is, as it logs in and where the owner needs it
+// (issue #192).
+func TestNewSaysHowTheHomeserverSpellsTheAccount(t *testing.T) {
+	const real = "@agent.21cmfast:example.org"
+	for _, c := range []struct {
+		given   string
+		respelt bool
+	}{{"@agent.21cmFAST:example.org", true}, {real, false}} {
+		e, out, errb := env(t, "y\n")
+		doctorConfig(t, e)
+		e.Password = func(string) (string, error) { return "pw", nil }
+		e.Socket = filepath.Join(t.TempDir(), "s")
+		l, err := net.Listen("unix", e.Socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		// A root service that agrees to everything, and a key holder that
+		// logs in, finds the owner's invitation, and is verified already.
+		go func() {
+			for {
+				conn, err := l.Accept()
+				if err != nil {
+					return
+				}
+				var r rootd.Request
+				in := bufio.NewReader(conn)
+				line, _ := in.ReadBytes('\n')
+				json.Unmarshal(line, &r)
+				if r.Op != "keyholder" {
+					json.NewEncoder(conn).Encode(rootd.Response{OK: true, Changed: true})
+					conn.Close()
+					continue
+				}
+				switch r.Args[0] {
+				case "whoami":
+					fmt.Fprintln(conn, `{"logged_in":false,"owner":"@owner:example.org"}`)
+				case "login":
+					in.ReadBytes('\n') // the password
+					fmt.Fprintf(conn, `{"user_id":%q,"device_id":"D","recovery_key":"k"}`+"\n", real)
+				case "invites":
+					fmt.Fprintln(conn, `{"room":"!r:example.org","from_owner":true,"encrypted":"yes"}`)
+				}
+				fmt.Fprintln(conn, `{"type":"exit","code":0}`)
+				conn.Close()
+			}
+		}()
+		if code := run(e, "new", "21cmfast", "--folder", t.TempDir(), "--account", c.given); code != 0 {
+			t.Fatalf("%s: new failed: %s\n%s", c.given, errb, out)
+		}
+		for _, s := range []string{"writes this account's name as " + real + ", not " + c.given, "a direct chat with " + real + ", written exactly so."} {
+			if strings.Contains(out.String(), s) != c.respelt {
+				t.Errorf("%s: %q said: %v\n%s", c.given, s, !c.respelt, out)
+			}
+		}
+		if !strings.Contains(out.String(), "a direct chat with "+real) {
+			t.Errorf("%s: step 3 does not name %s:\n%s", c.given, real, out)
+		}
+	}
 }
 
 // doctorConfig writes a configuration in order, with OpenCode at a file
@@ -897,5 +968,53 @@ func TestAPinThroughVercelIsMarkedAlpha(t *testing.T) {
 	errb.Reset()
 	if code := run(e, "pin", "alice", "vercel"); code == 0 || !strings.Contains(errb.String(), "pin AGENT [off | openrouter|vercel HOST") {
 		t.Fatalf("a pin without hosts: %d %q", code, errb.String())
+	}
+}
+
+// What a homeserver calls its rooms and members is written plainly where
+// the owner decides on it: no name can move the cursor and write over a line
+// (issue #216). A changed identity is named by the status and the doctor.
+func TestAcceptShowsWhatTheHomeserverWrote(t *testing.T) {
+	e, out, _ := env(t, "n\n")
+	doctorConfig(t, e)
+	e.Socket = filepath.Join(t.TempDir(), "s")
+	l, err := net.Listen("unix", e.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			var r rootd.Request
+			json.NewDecoder(conn).Decode(&r)
+			resp := rootd.Response{OK: true}
+			switch r.Op {
+			case "changes":
+				resp.Changes = []rootd.RoomChange{{Room: "!r:x", Digest: "d",
+					Changes: "new members @stranger:x; power levels @\x1b[2K\r\u202e:x 0 to 50; join rule \"invite\" to \"public\""}}
+			case "status":
+				resp.Agents = []rootd.AgentStatus{{Name: "alice", Running: true, IdentityChanged: true, Model: "m"}}
+			}
+			json.NewEncoder(conn).Encode(resp)
+			conn.Close()
+		}
+	}()
+	run(e, "accept", "alice")
+	if s := out.String(); strings.ContainsAny(s, "\x1b\r\u202e") || !strings.Contains(s, `new members @stranger:x; power levels @\x1b[2K\r\u202e:x 0 to 50; join rule "invite" to "public"`) {
+		t.Errorf("shown as %q", s)
+	}
+	out.Reset()
+	run(e, "status")
+	if s := out.String(); !strings.Contains(s, "your identity has changed: run "+name.Command()+" verify alice") {
+		t.Errorf("status: %q", s)
+	}
+	out.Reset()
+	run(e, "doctor")
+	if s := out.String(); !strings.Contains(s, "not the one you confirmed by emoji") {
+		t.Errorf("doctor: %q", s)
 	}
 }

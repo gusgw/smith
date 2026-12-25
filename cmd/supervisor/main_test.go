@@ -25,17 +25,11 @@ func TestOpenCodeIsStartedAgain(t *testing.T) {
 	starts := filepath.Join(dir, "starts")
 	// A stand-in for OpenCode: the first time it fails at once; then it
 	// serves until its input closes.
-	fake := filepath.Join(dir, "opencode")
-	os.WriteFile(fake, []byte(`#!/bin/sh
-echo start >> `+starts+`
-[ "$(wc -l < `+starts+`)" -eq 1 ] && exit 3
-echo '{"url":"http://127.0.0.1:1"}'
-cat > /dev/null
-`), 0o755)
+	fake := fakeOpenCode(t, dir, "echo start >> "+starts+"\n[ \"$(wc -l < "+starts+")\" -eq 1 ] && exit 3\n")
 	pw := filepath.Join(dir, "pw")
 	os.WriteFile(pw, []byte("secret\n"), 0o600)
 	cmd := exec.Command(prog)
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "SUPERVISOR_OPENCODE=" + fake, "SUPERVISOR_PORT=1",
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "SUPERVISOR_OPENCODE=" + fake, "SUPERVISOR_PORT=" + freePort(t),
 		"SUPERVISOR_PASSWORD_FILE=" + pw, "SUPERVISOR_WORKDIR=" + dir,
 		"SUPERVISOR_RESTRICT=" + fakeRestrict(t, dir, true)}
 	logs := &lockedBuilder{}
@@ -105,7 +99,7 @@ func fakeRestrict(t *testing.T, dir string, pass bool) string {
 	p := filepath.Join(dir, "restrict")
 	os.WriteFile(p, []byte(`#!/bin/sh
 case "$1" in
-opencode) shift 2; exec "$@" ;;
+opencode) while [ "$1" != "--" ]; do shift; done; shift; exec "$@" ;;
 check) `+check+` ;;
 esac
 `), 0o755)

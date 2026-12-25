@@ -221,6 +221,43 @@ func TestEndToEndPermissionRequestAnsweredFromTheRoom(t *testing.T) {
 	}
 }
 
+// A turn that the model endpoint refuses is reported in the room with the
+// endpoint's reason, once, and the next message takes up the one that went
+// unanswered (issue #204).
+func TestEndToEndAFailedTurnIsReported(t *testing.T) {
+	e := startE2E(t)
+	e.model.SetScript(standin.Script{Replies: []standin.Reply{
+		{Status: 404, Text: "No endpoints found for example/withdrawn-2512."},
+		{ToolCalls: []standin.ToolCall{{Name: "matrix_reply", Arguments: map[string]any{"text": "Both read."}}}},
+		{Text: "Done."},
+	}})
+	e.owner("the first question")
+	e.waitSend(t, `^The agent's turn failed before it finished\. The reason given:\n\n    No endpoints found for example/withdrawn-2512\.\n\nThe agent still has your message`)
+	e.owner("!status")
+	e.waitSend(t, `The last turn failed\. The reason given: No endpoints found for example/withdrawn-2512\.`)
+	e.owner("the second question")
+	e.waitSend(t, `^Both read\.$`)
+	var both bool
+	for _, r := range e.model.Requests() {
+		both = both || strings.Contains(string(r), "the first question") && strings.Contains(string(r), "the second question")
+	}
+	if !both {
+		t.Fatal("the message whose turn failed was not in the next turn")
+	}
+	// A bridge that starts again finds the failure behind it, and says
+	// nothing more.
+	e.b.CatchUp(context.Background())
+	var told int
+	for _, s := range e.kh.Sends() {
+		if strings.HasPrefix(s.Request, "failed-") {
+			told++
+		}
+	}
+	if told != 1 {
+		t.Fatalf("the failure was reported %d times", told)
+	}
+}
+
 // The same request answered by the poll's button: the vote allows the
 // command, which runs, and the poll is ended.
 func TestEndToEndPermissionRequestAnsweredByThePoll(t *testing.T) {

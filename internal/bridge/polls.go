@@ -43,7 +43,7 @@ func choices(p *Pending, r *Request) []choice {
 		return append(cs, choice{"cancel", "Cancel the question"})
 	}
 	cs := []choice{{"yes", "Allow once"}}
-	if r != nil && r.Action == "shell" && len(r.Resources) == 1 {
+	if r != nil && r.exact() {
 		cs = append(cs, choice{"run", "Allow this command until the box stops"})
 	}
 	return append(cs, choice{"no", "Refuse"})
@@ -90,7 +90,7 @@ func (b *Bridge) offerPoll(ctx context.Context, p *Pending, r *Request) {
 		texts[i] = fmt.Sprintf("%d. %s", i+1, c.text)
 	}
 	body := fmt.Sprintf("%s\n%s\n(A poll: if it does not show here, answer as the request says.)", question, strings.Join(texts, "\n"))
-	id, err := room.SendPoll(ctx, khproto.SendPoll{Request: pollRequest("poll", p), Room: p.Room, Body: body, Question: question, Answers: answers})
+	id, err := room.SendPoll(ctx, khproto.SendPoll{Request: requestID("poll", p), Room: p.Room, Body: body, Question: question, Answers: answers})
 	if err != nil {
 		var e *khproto.Error
 		if errors.As(err, &e) && e.Code == khproto.CodeUnknownType {
@@ -114,10 +114,11 @@ func (b *Bridge) offerPoll(ctx context.Context, p *Pending, r *Request) {
 	}
 }
 
-// pollRequest is the request id for a poll or its end: the same for the
-// same request, however often it is tried, and never carrying the secret,
-// since the homeserver sees it.
-func pollRequest(what string, p *Pending) string {
+// requestID is the id by which the key holder knows a message about a
+// request: the same for the same request, however often it is tried, and
+// another for a later request under the same code, since codes come round
+// again. It never carries the poll's secret, since the homeserver sees it.
+func requestID(what string, p *Pending) string {
 	return fmt.Sprintf("%s-%s-%d", what, p.Code, p.Created.UnixNano())
 }
 
@@ -129,7 +130,7 @@ func (b *Bridge) endPoll(ctx context.Context, p *Pending, body string) {
 	if poll == "" || room == nil {
 		return
 	}
-	if _, err := room.EndPoll(ctx, khproto.EndPoll{Request: pollRequest("endpoll", p), Room: p.Room, Poll: poll, Body: body}); err != nil {
+	if _, err := room.EndPoll(ctx, khproto.EndPoll{Request: requestID("endpoll", p), Room: p.Room, Poll: poll, Body: body}); err != nil {
 		log.Printf("ending the poll for %s: %v", p.Code, err)
 	}
 }

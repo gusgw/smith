@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"smith/internal/config"
@@ -48,7 +49,15 @@ func setup(args []string, e *Env) error {
 	if err := setupAnswers(e, old, *keep, hs, owner, endpoint, model, token); err != nil {
 		return err
 	}
-	if _, err := user.LookupGroup(name.Group()); err != nil {
+	if g, err := user.LookupGroup(name.Group()); err == nil && old == nil {
+		// Not made by set-up, or by one that did not finish: whoever is in
+		// it would have full use of the root service.
+		if in := groupAccounts(g.Gid, os.Getenv("SUDO_USER")); len(in) > 0 {
+			return fail(fmt.Sprintf("this machine has a group %s already, and its members would have full use of %[1]s's root service: %s",
+				name.Group(), strings.Join(in, ", ")),
+				fmt.Sprintf("take each account out of it, with sudo gpasswd -d ACCOUNT %s, or, for an account whose own group it is, sudo usermod -g OTHERGROUP ACCOUNT; then run setup again", name.Group()))
+		}
+	} else if err != nil {
 		if out, err := exec.Command("groupadd", "--system", name.Group()).CombinedOutput(); err != nil {
 			return fail(fmt.Sprintf("creating the group %s failed: %s", name.Group(), strings.TrimSpace(string(out))), "check that groupadd works")
 		}
@@ -320,4 +329,35 @@ func inGroup(username string) bool {
 		}
 	}
 	return false
+}
+
+// groupAccounts lists the accounts in a group, whether it is their own group
+// or one they were added to, but for the one named.
+func groupAccounts(gid, but string) []string {
+	group, _ := exec.Command("getent", "group", gid).Output()
+	passwd, _ := exec.Command("getent", "passwd").Output()
+	return slices.DeleteFunc(inGroupOf(string(group), string(passwd)), func(a string) bool { return a == but })
+}
+
+// inGroupOf reads the accounts of a group from its line in the group
+// database and from the whole of the account database, in their own forms:
+// name:password:number:members, and name:password:uid:gid and more.
+func inGroupOf(group, passwd string) []string {
+	f := strings.Split(strings.TrimSpace(group), ":")
+	if len(f) < 4 {
+		return nil
+	}
+	var out []string
+	for _, m := range strings.Split(f[3], ",") {
+		if m != "" {
+			out = append(out, m)
+		}
+	}
+	for _, line := range strings.Split(passwd, "\n") {
+		if a := strings.Split(line, ":"); len(a) > 3 && a[3] == f[2] {
+			out = append(out, a[0])
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }

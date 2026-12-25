@@ -98,6 +98,12 @@ type AgentStatus struct {
 	Stopped int    `json:"stopped,omitempty"`
 	Bridge  string `json:"bridge,omitempty"`
 	Enabled bool   `json:"enabled,omitempty"`
+	// IdentityChanged is set while its owner's Matrix identity is not the
+	// one that the owner confirmed by emoji, so that it says nothing.
+	IdentityChanged bool `json:"identity_changed,omitempty"`
+	// Open are paths hidden from it that nothing covers in its running
+	// box.
+	Open []string `json:"open,omitempty"`
 	// SelfCheck is what the key holder's last self-check found; nil if it
 	// has not run.
 	SelfCheck *SelfCheck `json:"self_check,omitempty"`
@@ -219,6 +225,10 @@ type Server struct {
 	// user.Lookup. Tests replace it to give the owner a home of their own.
 	OwnerAccount func(username string) (*user.User, error)
 
+	// CoversChanged tells KeepCovered to look again; nil if it does not
+	// run. It must hold one sign.
+	CoversChanged chan struct{}
+
 	mu sync.Mutex // one change at a time
 }
 
@@ -330,6 +340,15 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 	defer s.mu.Unlock()
 	fail := func(f string, a ...any) Response { return Response{Error: fmt.Sprintf(f, a...)} }
 	switch r.Op {
+	case "start", "grant", "revoke":
+		defer func() {
+			select {
+			case s.CoversChanged <- struct{}{}:
+			default:
+			}
+		}()
+	}
+	switch r.Op {
 	case "version":
 		return Response{OK: true, Version: version.Version}
 
@@ -400,6 +419,10 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		if running, _ := s.Engine.Running(ctx, name.Machine(a.Name)); running {
 			return fail("%s is already running", r.Agent)
 		}
+		moved, err := s.movePort(a)
+		if err != nil {
+			return fail("%v", err)
+		}
 		if err := s.setUpServices(ctx, *a); err != nil {
 			return fail("%v", err)
 		}
@@ -411,6 +434,9 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		spec, warnings, err := s.spec(*a, r.Display)
 		if err != nil {
 			return fail("%v", err)
+		}
+		if moved != "" {
+			warnings = append(warnings, moved)
 		}
 		for _, w := range warnings {
 			log.Printf("starting %s: %s", a.Name, w)
@@ -525,6 +551,13 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		if running, _ := s.Engine.Running(ctx, name.Machine(r.Agent)); running {
 			return fail("%s is running; stop it first", r.Agent)
 		}
+		// Left enabled, it would fail at every boot, and a new agent of the
+		// same name would start at boot unasked.
+		if s.Units != nil {
+			if out, err := s.Units.Run(ctx, "systemctl", "disable", units.AgentUnit(r.Agent)); err != nil {
+				log.Printf("ending %s's start at boot: %v: %s", r.Agent, err, strings.TrimSpace(string(out)))
+			}
+		}
 		// The command line has signed the agent's device out of Matrix.
 		if err := os.RemoveAll(s.agentDir(r.Agent)); err != nil {
 			return fail("%v", err)
@@ -539,6 +572,7 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		os.RemoveAll(filepath.Join(s.RunDir, "boxes", r.Agent))
 		os.RemoveAll(s.sshDir(r.Agent))
 		os.RemoveAll(s.attachDir(r.Agent))
+		os.RemoveAll(s.serverDir(r.Agent))
 		return Response{OK: true, Changed: true}
 
 	case "status":
@@ -556,7 +590,7 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 				st.Pin = a.Pin.String()
 			}
 			for part, dir := range map[string]string{"key holder": "keyholder", "bridge": "bridge"} {
-				if b, err := os.ReadFile(filepath.Join(s.agentDir(a.Name), dir, "version")); err == nil {
+				if b, err := readPlain(filepath.Join(s.agentDir(a.Name), dir, "version")); err == nil {
 					st.Versions[part] = strings.TrimSpace(string(b))
 				}
 			}
@@ -571,6 +605,12 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 				st.Enabled = strings.TrimSpace(string(o)) == "enabled"
 			}
 			st.SelfCheck = s.selfCheck(a.Name, st.KeyHolder)
+			if _, err := os.Lstat(filepath.Join(s.agentDir(a.Name), "keyholder", "identity-changed")); err == nil {
+				st.IdentityChanged = true
+			}
+			if running {
+				st.Open = s.open(ctx, *a)
+			}
 			out = append(out, st)
 		}
 		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -656,6 +696,11 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 				return fail("%s", why)
 			}
 		}
+		if path := granted(g); add && path != "" {
+			if _, err := s.realPath(path); err != nil {
+				return fail("%v; give the path that it leads to", err)
+			}
+		}
 		if add && slices.Contains(grants.Single, g.Kind) {
 			// One of these to an agent: the new value replaces the old.
 			for _, old := range before {
@@ -670,13 +715,8 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		if err != nil {
 			return fail("%v", err)
 		}
-		if add && changed && slices.ContainsFunc(before, func(x grants.Grant) bool { return grants.SameFolder(x, g) }) {
-			// The folder is bound with the other mode: take it out first.
-			if running, _ := s.Engine.Running(ctx, name.Machine(r.Agent)); running {
-				s.Engine.Unbind(ctx, name.Machine(r.Agent), g.Folder())
-			}
-		}
-		live, warnings := s.applyLive(ctx, r.Agent, g, add, changed)
+		replaced := add && slices.ContainsFunc(before, func(x grants.Grant) bool { return grants.SameFolder(x, g) })
+		live, warnings := s.applyLive(ctx, r.Agent, g, add, changed, replaced)
 		if add && changed && g.Kind == "bind" {
 			warnings = append(warnings, s.sharedFolders(r.Agent, g)...)
 		}
@@ -692,8 +732,9 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 // applyLive applies a grant to a running box where the system allows:
 // folders through systemd-machined, files and variables at once, rooms when
 // the key holder next reads its list, standing permissions when the bridge
-// next reads them, within seconds. Others wait for the next start.
-func (s *Server) applyLive(ctx context.Context, agent string, g grants.Grant, add, changed bool) (bool, []string) {
+// next reads them, within seconds. Others wait for the next start. replaced
+// says that a granted folder had the other mode until now.
+func (s *Server) applyLive(ctx context.Context, agent string, g grants.Grant, add, changed, replaced bool) (bool, []string) {
 	if !changed {
 		return false, nil
 	}
@@ -723,32 +764,23 @@ func (s *Server) applyLive(ctx context.Context, agent string, g grants.Grant, ad
 			return false, nil
 		}
 		return true, nil
-	case "bind":
+	case "bind", "hide":
 		if !running {
 			return false, nil
 		}
-		machine := name.Machine(agent)
-		path, mode, _ := strings.Cut(g.Value, ":")
-		var err error
-		if add {
-			err = s.Engine.Bind(ctx, machine, path, path, mode == "ro")
-		} else {
-			err = s.Engine.Unbind(ctx, machine, path)
+		a, err := s.readAgent(agent)
+		if err != nil {
+			return false, nil
+		}
+		all, err := s.record(agent).Read()
+		if err == nil && g.Kind == "bind" {
+			err = s.applyFolderLive(ctx, *a, all, g, add, replaced)
+		} else if err == nil {
+			err = s.applyHideLive(ctx, *a, all, g, add)
 		}
 		if err != nil {
 			log.Printf("applying %s to the running box of %s: %v", g, agent, err)
 			return false, notLive(agent, err)
-		}
-		// A folder bound afresh is bound without the covers inside it.
-		if add {
-			all, _ := s.record(agent).Read()
-			for _, h := range all {
-				if h.Kind == "hide" && strings.HasPrefix(h.Value, path+"/") {
-					if err := s.cover(ctx, agent, h.Value); err != nil {
-						return false, notLive(agent, err)
-					}
-				}
-			}
 		}
 		return true, nil
 	case "gpu":
@@ -756,30 +788,6 @@ func (s *Server) applyLive(ctx context.Context, agent string, g grants.Grant, ad
 			return false, nil
 		}
 		return s.applyGPULive(ctx, agent, add)
-	case "hide":
-		if !running {
-			return false, nil
-		}
-		if add {
-			if err := s.cover(ctx, agent, g.Value); err != nil {
-				return false, notLive(agent, err)
-			}
-			return true, nil
-		}
-		// A file mounted into a running box cannot be unmounted from it
-		// (umount answers "No such file or directory", found in testing),
-		// so the path itself is bound back over the cover, as its folder
-		// is granted.
-		a, err := s.readAgent(agent)
-		if err != nil {
-			return false, nil
-		}
-		all, _ := s.record(agent).Read()
-		if err := s.Engine.Bind(ctx, name.Machine(agent), g.Value, g.Value, grantedReadOnly(*a, all, g.Value)); err != nil {
-			log.Printf("uncovering %s in the running box of %s: %v", g.Value, agent, err)
-			return false, notLive(agent, err)
-		}
-		return true, nil
 	}
 	return false, nil
 }
@@ -896,19 +904,6 @@ func hideable(a Agent, all []grants.Grant, path string) string {
 	return ""
 }
 
-// grantedReadOnly reports whether the innermost granted folder holding a
-// path is granted read-only; the agent's own folder is not.
-func grantedReadOnly(a Agent, all []grants.Grant, path string) bool {
-	best, ro := a.Folder, false
-	for _, g := range all {
-		f := g.Folder()
-		if g.Kind == "bind" && strings.HasPrefix(path, strings.TrimSuffix(f, "/")+"/") && len(f) > len(best) {
-			best, ro = f, strings.HasSuffix(g.Value, ":ro")
-		}
-	}
-	return ro
-}
-
 // cover covers a path in a running box with an empty node of its kind that
 // nothing in the box may open, as nspawn's --inaccessible does at a start,
 // and reports whether it did.
@@ -917,7 +912,7 @@ func (s *Server) cover(ctx context.Context, agent, path string) error {
 	if err == nil {
 		var node string
 		if node, err = s.emptyNode(fi.IsDir()); err == nil {
-			err = s.Engine.Bind(ctx, name.Machine(agent), node, path, true)
+			err = s.bindLive(ctx, agent, node, path, true)
 		}
 	}
 	if err != nil {
@@ -1033,26 +1028,53 @@ func (s *Server) spec(a Agent, display string) (box.Spec, []string, error) {
 	if err != nil {
 		return box.Spec{}, nil, err
 	}
+	var warnings []string
 	for _, g := range all {
 		if g.Kind != "bind" {
 			continue
 		}
 		path, mode, _ := strings.Cut(g.Value, ":")
-		binds = append(binds, box.Bind{Source: path, Target: path, ReadOnly: mode == "ro"})
+		real, err := s.realPath(path)
+		switch {
+		case err != nil && path == a.Folder:
+			return box.Spec{}, nil, fmt.Errorf("the folder of %s cannot be given to it: %w", a.Name, err)
+		case err != nil:
+			warnings = append(warnings, fmt.Sprintf("%s is not given: %v", path, err))
+			continue
+		}
+		binds = append(binds, box.Bind{Source: real, Target: path, ReadOnly: mode == "ro"})
 	}
-	extra, warnings := grantBinds(owner, all)
+	extra, missing := s.grantBinds(a.Name, owner, all)
 	binds = append(binds, extra...)
+	warnings = append(warnings, missing...)
 	// What the owner hides inside the granted folders, covered at the start.
+	// A path that is not where it was may lie elsewhere in the folder, where
+	// the agent could read it, so the agent does not start without it.
 	var hidden []string
 	for _, g := range all {
 		if g.Kind != "hide" {
 			continue
 		}
-		if why := hideable(a, all, g.Value); why != "" {
+		why := hideable(a, all, g.Value)
+		if _, ok := holder(a, all, g.Value); !ok || slices.ContainsFunc(folders(a, all), func(f folder) bool { return f.path == g.Value }) {
 			warnings = append(warnings, "not hidden: "+why)
 			continue
 		}
+		if _, err := s.realPath(g.Value); why == "" && err != nil {
+			why = err.Error()
+		}
+		if why != "" {
+			return box.Spec{}, nil, fmt.Errorf("%s does not start: %s is hidden from it, and may have been moved to where it can be read (%s). Hide it where it is now, or, if it is gone, run %s revoke %s hide %s",
+				a.Name, g.Value, why, name.Command(), a.Name, g.Value)
+		}
 		hidden = append(hidden, g.Value)
+	}
+	for _, d := range anchors(a, all, all) {
+		real, err := s.realPath(d)
+		if err != nil {
+			return box.Spec{}, nil, err
+		}
+		binds = append(binds, box.Bind{Source: real, Target: d})
 	}
 	var props []string
 	for _, g := range all {
@@ -1371,7 +1393,7 @@ func exchange(conn net.Conn, r Request) (Response, error) {
 // it has not run for three of its intervals, and a minute more, while the
 // key holder is active.
 func (s *Server) selfCheck(agent, keyHolder string) *SelfCheck {
-	b, err := os.ReadFile(filepath.Join(s.agentDir(agent), "keyholder", "audit.json"))
+	b, err := readPlain(filepath.Join(s.agentDir(agent), "keyholder", "audit.json"))
 	if err != nil {
 		return nil
 	}

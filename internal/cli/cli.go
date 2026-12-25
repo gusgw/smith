@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -255,7 +256,8 @@ grants (KIND VALUE):
   env VAR=token:NAME        VAR set to that token in the agent's shells
   aws PROFILE               that profile from ~/.aws, and AWS_PROFILE
   gcp NAME                  the service-account key ~/.config/%[1]s/gcp/NAME.json
-  gh true | glab true       the GitHub or GitLab command line's settings
+  gh true | glab true       the GitHub or GitLab command line's settings;
+                            of glab's, a copy made at each start
   memory SIZE | cpus N      a limit on the box's memory (8G, 512M, 50%%) or processors (2, 1.5);
                             a new value replaces the old
   sign yes | sign always    a key of its own for signing commits, made at its next start;
@@ -381,6 +383,9 @@ func status(e *Env) error {
 		}
 		if a.Stopped > 0 {
 			parts += fmt.Sprintf(", %d room changed: see %s accept %s", a.Stopped, name.Command(), a.Name)
+		}
+		if a.IdentityChanged {
+			parts += fmt.Sprintf(", your identity has changed: run %s verify %s", name.Command(), a.Name)
 		}
 		parts += selfCheckText(a)
 		if a.Running {
@@ -603,6 +608,11 @@ func DefaultEnv() *Env {
 // acceptChanges shows each room the agent has stopped acting on, and how it
 // changed, and accepts the change if the owner agrees.
 func acceptChanges(args []string, e *Env) error {
+	// The names in a change come from the homeserver.
+	plain := func(s string) string {
+		q := strconv.QuoteToGraphic(s)
+		return strings.ReplaceAll(q[1:len(q)-1], `\"`, `"`)
+	}
 	if err := need(args, 1, "the agent's name"); err != nil {
 		return err
 	}
@@ -616,10 +626,10 @@ func acceptChanges(args []string, e *Env) error {
 		return nil
 	}
 	for _, c := range resp.Changes {
-		fmt.Fprintf(e.Out, "The room %s has changed: %s.\n", c.Room, c.Changes)
+		fmt.Fprintf(e.Out, "The room %s has changed: %s.\n", plain(c.Room), plain(c.Changes))
 		fmt.Fprintf(e.Out, "%s holds your messages there and sends nothing there until you accept this.\n", agent)
 		if !strings.HasPrefix(strings.ToLower(ask(e, "Accept it? [y/N] ")), "y") {
-			fmt.Fprintln(e.Out, "Not accepted. To leave the room instead, revoke it: "+name.Command()+" revoke "+agent+" room "+c.Room)
+			fmt.Fprintln(e.Out, "Not accepted. To leave the room instead, revoke it: "+name.Command()+" revoke "+agent+" room "+plain(c.Room))
 			continue
 		}
 		if _, err := call(e, rootd.Request{Op: "accept", Agent: agent, Value: c.Digest}); err != nil {

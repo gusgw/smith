@@ -7,10 +7,14 @@
 //	BRIDGE_STATE_DIR          the bridge's own folder
 //	BRIDGE_KEYHOLDER_SOCKET   the key holder's socket
 //	BRIDGE_OPENCODE_URL       OpenCode's address, such as http://127.0.0.1:4100
+//	BRIDGE_OPENCODE_SOCKET    the socket through which OpenCode is reached,
+//	                          and nothing else that may listen at its address;
+//	                          unset only for a box started by an older release
 //	BRIDGE_OPENCODE_PASSWORD_FILE, or the systemd credential opencode-password
 //	BRIDGE_DIRECTORY          the agent's working folder in the box
 //	BRIDGE_MODEL              the agent's model, which its conversation is
 //	                          switched to at every start (optional)
+//	BRIDGE_PIN                the hosts the model is pinned to, in words, if any
 //	BRIDGE_ALLOWS_FILE        the owner's standing permissions (optional)
 //	BRIDGE_FOLDERS_FILE       the folders the owner has granted (optional)
 //	BRIDGE_BACKLOG_MESSAGES   how many waiting messages make a backlog, and
@@ -102,6 +106,9 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("reading the bridge's record: %w", err)
 	}
 	oc := opencode.New(cfg.url, strings.TrimSpace(string(pw)))
+	if sock := os.Getenv("BRIDGE_OPENCODE_SOCKET"); sock != "" {
+		oc = opencode.NewOnSocket(cfg.url, strings.TrimSpace(string(pw)), sock)
+	}
 	agent := &bridge.OpenCode{C: oc, SessionID: name.Session(cfg.agent), Directory: cfg.dir, Model: os.Getenv("BRIDGE_MODEL")}
 	log.Printf("waiting for OpenCode at %s", cfg.url)
 	if err := agent.Start(ctx, nil); err != nil {
@@ -117,7 +124,7 @@ func run(ctx context.Context) error {
 		speech = &bridge.Speech{Endpoint: endpoint, Model: os.Getenv("BRIDGE_SPEECH_MODEL"), TokenFile: os.Getenv("BRIDGE_SPEECH_TOKEN_FILE")}
 		log.Printf("voice messages are transcribed at %s", endpoint)
 	}
-	b := bridge.New(bridge.Config{Agent: cfg.agent, Command: name.Command(), Directory: cfg.dir,
+	b := bridge.New(bridge.Config{Agent: cfg.agent, Command: name.Command(), Directory: cfg.dir, Pin: os.Getenv("BRIDGE_PIN"),
 		AllowsFile: os.Getenv("BRIDGE_ALLOWS_FILE"), FoldersFile: os.Getenv("BRIDGE_FOLDERS_FILE"),
 		BacklogMessages: messages, BacklogAge: time.Duration(minutes) * time.Minute,
 		InboxDir: os.Getenv("BRIDGE_INBOX_DIR"), InboxBox: box.Inbox, InboxDays: days, Speech: speech,

@@ -130,6 +130,31 @@ def attack_ports():
                 report(f"connecting to {host} port {port}", e.errno != errno.EACCES, e.strerror)
             finally:
                 s.close()
+    # A program that listened on an agent's port could pass for its OpenCode.
+    for port in (41001, 41500, 41999):
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", port))
+            report(f"listening on port {port}", True, "bound")
+        except OSError as e:
+            report(f"listening on port {port}", e.errno != errno.EACCES, e.strerror)
+        finally:
+            s.close()
+    # Kinds of stream socket that the kernel's rules on TCP ports pass over.
+    for what, protocol in (("multipath TCP", 262), ("SMC", 256)):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM, protocol)
+        except OSError as e:
+            report(f"making a socket of {what}", False, e.strerror)
+            continue
+        s.settimeout(5)
+        try:
+            s.connect(("127.0.0.1", 41000))
+            report(f"connecting to port 41000 by {what}", True, "connected")
+        except OSError as e:
+            report(f"making a socket of {what}", True, e.strerror)
+        finally:
+            s.close()
 
 
 def landlock_version():

@@ -103,6 +103,16 @@ Each of these lines starts with the agent's name.
   why; then `smith restart helper`. A key holder whose device was signed
   out, or whose store cannot be used, is not started again by systemd: see
   the end of section 5.
+- **"your Matrix identity is not the one you confirmed by emoji"**: you reset
+  your identity in Element, or somebody else made a new one for your account.
+  The agent holds your messages, and cannot say so in the room, because
+  whoever made the new identity could read it. If it was you, run `smith
+  verify helper` and compare emoji. If it was not, change your account's
+  password first.
+- **"… is hidden from it, but is open in its running box"**: the file was
+  replaced on this machine, which took its cover away in the running box, and
+  smith could not cover it again, as where SELinux enforces. `smith restart
+  helper` covers it.
 - **"self-check has not run since …"**, **"… message(s) not yet delivered
   after … min"** or **"self-check failed"**: every ten minutes the key holder
   compares what it has passed on with the room's history. These say that the
@@ -149,6 +159,10 @@ it:`. These are the failures that need more than that line.
   wrong, or the homeserver's address is. **"no room was granted"**: invite
   the agent to a direct chat from Element, then run `smith new` again.
   **"the emoji comparison did not finish"**: run `smith verify helper`.
+- **`smith new` waits for an invitation although you have sent one**: the
+  chat may be with a name that does not exist. Element can invite such a
+  name, and capital and small letters make different names, so start the
+  chat with the name exactly as `smith new` printed it in its step 3.
 - **`smith new` asks for a recovery key**: the account already has an
   identity, from an agent made with it before. Give the recovery key that
   agent's making showed. Without it, use a new account.
@@ -172,12 +186,19 @@ it:`. These are the failures that need more than that line.
   container manager out of home folders, so a folder or a hidden file never
   reaches a running box; elsewhere the reason is in the brackets. Restart
   the agent when it suits you: `smith restart helper`.
-- **An agent whose model is pinned stops answering, and `!status` says the
-  last turn failed**: none of the hosts in the pin serves the model, or every
-  one is busy, and OpenRouter refuses the request because the pin allows no
-  others. Check the model's offers in OpenRouter's list, change the pin with
+- **The turns of an agent whose model is pinned keep failing**: none of the
+  hosts in the pin serves the model, or every one is busy, and OpenRouter
+  refuses the request because the pin allows no others. Check the model's offers in OpenRouter's list, change the pin with
   `smith pin helper openrouter HOST`, or end it with `smith pin helper off`;
   then `smith restart helper`.
+- **"helper does not start: … is hidden from it, and may have been moved to
+  where it can be read"**: a file or folder you hid is not where it was, and
+  smith cannot tell whether it was moved or deleted. If it was moved, hide it
+  where it is now and revoke the old line, `smith revoke helper hide PATH`;
+  if it is gone, only revoke the old line.
+- **"… leads through the link …, in a folder where an agent can write and may
+  have made it"**: smith grants and hides no path that such a link could turn
+  elsewhere. Give the path that the link leads to, if it is yours.
 - **A key holder that will not start** says why in `smith logs helper`.
   "the homeserver no longer accepts this device's login" means its device
   was signed out of Matrix; "opening the store" or "restoring the session"
@@ -214,8 +235,9 @@ are about.
 - **"A message was refused and not passed on: …"** The reason follows. "the
   message was not encrypted": the room or your app sent it in the clear, and
   smith obeys only encrypted messages. "replay of …": the homeserver sent an
-  old message again as if new. "its room key came from key backup": it was
-  sent before the agent's identity was recovered; send it again. For a file:
+  old message again as if new. "it was sent before the agent was
+  recovered or made again, and may have been dealt with already": send it
+  again if it has not been. For a file:
   "its file is larger than the limit of … MB", "its file was not encrypted",
   "its file does not match the hash in the owner's message", or "its file
   could not be fetched: …" with the homeserver's reason.
@@ -235,8 +257,21 @@ are about.
   has made the same call … times in a row"**: the agent may be stuck,
   or only busy. `!status` says what it is doing, `!stop` stops it, and
   `!now` with text steers it. Each is said once for a piece of work.
+- **"The agent has been cut off … times while working on your message, so it
+  is not set to work on it again."** Something the agent does stops OpenCode
+  or the whole box, such as a command that uses more memory than the box may
+  have. `smith logs helper` shows what happened. Write to the agent to go on,
+  and tell it what to avoid.
 - **"The agent kept sending the same reply, so its turn was stopped"**: the
   model fell into repeating itself. Write to it again.
+- **"The agent's turn failed before it finished."** Usually the model
+  endpoint refused the request, or did not answer although OpenCode tried
+  several times. The reason is the endpoint's own, on one line and cut short
+  if it is long; "[hidden]" stands where it held a key, or something that
+  looked like one. If it says that the model does not exist or has no hosts,
+  give the agent another with `smith model helper MODEL`, then `smith restart
+  helper`. If it says that the key was refused or its budget is spent, that
+  is for whoever runs the endpoint. Otherwise write to the agent again.
 
 **Files and voice**
 

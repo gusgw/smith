@@ -46,7 +46,7 @@ use keyholder::store::Store;
 use matrix_sdk::{
     Client,
     authentication::matrix::MatrixSession,
-    encryption::{BackupDownloadStrategy, EncryptionSettings},
+    encryption::{BackupDownloadStrategy, EncryptionSettings, recovery::RecoveryError},
     ruma::UserId,
 };
 use matrix_sdk_base::crypto::{CollectStrategy, DecryptionSettings, TrustRequirement};
@@ -304,11 +304,41 @@ fn read_stdin_line() -> Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
+/// Set in the store from a login's first moment until its recovery key has
+/// been shown. A login cut short is not done: the agent would work, and its
+/// owner would never have been given the key to recover it with.
+const LOGIN_BEGUN: &str = "login begun";
+
+/// Removes what a login that will not be finished has left: the Matrix
+/// library's store and, if the homeserver can be reached, the device.
+async fn undo_login(cfg: &Config, store: &Store, client: Option<Client>) -> Result<()> {
+    if let Some(client) = client {
+        if let Err(e) = client.matrix_auth().logout().await {
+            log(format!("signing the unfinished device out: {e}"));
+        }
+        drop(client);
+    }
+    std::fs::remove_dir_all(cfg.state_dir.join("sdk")).ok();
+    store.remove("session")?;
+    store.remove(LOGIN_BEGUN)
+}
+
 async fn login(cfg: &Config, user: &str, device_name: &str) -> Result<()> {
     let password = read_stdin_line()?;
     let store = open_store(cfg)?;
-    if store.get("session")?.is_some() {
-        bail!("already logged in");
+    let begun = store.get(LOGIN_BEGUN)?.is_some();
+    match store.get("session")? {
+        Some(_) if !begun => bail!("already logged in"),
+        Some(_) => {
+            // Cut short after the device was made. If its identity is
+            // there too, only the recovery key is missing.
+            let client = restore(cfg, &store).await?;
+            if signed_up(&client).await {
+                return show_recovery_key(&store, &client).await;
+            }
+            undo_login(cfg, &store, Some(client)).await?;
+        }
+        None => undo_login(cfg, &store, None).await?,
     }
     let client = build_client(cfg, true).await?;
     client
@@ -316,42 +346,78 @@ async fn login(cfg: &Config, user: &str, device_name: &str) -> Result<()> {
         .login_username(user, &password)
         .initial_device_display_name(device_name)
         .await?;
-    client
-        .encryption()
-        .wait_for_e2ee_initialization_tasks()
-        .await;
     let session = client
         .matrix_auth()
         .session()
         .ok_or_else(|| anyhow!("no session after login"))?;
-    let status = client.encryption().cross_signing_status().await;
-    if !status.map(|s| s.is_complete()).unwrap_or(false) {
+    store.set(LOGIN_BEGUN, "1")?;
+    store.set("session", &serde_json::to_string(&session)?)?;
+    client
+        .encryption()
+        .wait_for_e2ee_initialization_tasks()
+        .await;
+    if !signed_up(&client).await {
         // The account has an identity already, as when the agent was made
         // before, and a new device cannot sign itself without the recovery
         // key. The device is signed out again and nothing is kept, so that
         // the command line can recover the identity instead.
         let me = session.meta.user_id.clone();
-        if client
+        let has_identity = client
             .encryption()
             .request_user_identity(&me)
             .await?
-            .is_some()
-        {
-            client.matrix_auth().logout().await.ok();
-            drop(client);
-            std::fs::remove_dir_all(cfg.state_dir.join("sdk")).ok();
+            .is_some();
+        undo_login(cfg, &store, Some(client)).await?;
+        if has_identity {
             println!("{}", json!({"has_identity": true, "user_id": me}));
             bail!("the account already has an identity: recover it with its recovery key");
         }
         bail!("cross-signing was not set up");
     }
-    store.set("session", &serde_json::to_string(&session)?)?;
-    let recovery_key = client.encryption().recovery().enable().await?;
+    show_recovery_key(&store, &client).await
+}
+
+/// Whether this device has set up the account's identity.
+async fn signed_up(client: &Client) -> bool {
+    client
+        .encryption()
+        .cross_signing_status()
+        .await
+        .is_some_and(|s| s.is_complete())
+}
+
+/// The last step of a login: makes the recovery key and shows it. A key
+/// that was made and never shown, because the connection broke, is
+/// replaced.
+async fn show_recovery_key(store: &Store, client: &Client) -> Result<()> {
+    let recovery = client.encryption().recovery();
+    let mut tries = 0;
+    let key = loop {
+        tries += 1;
+        match recovery.enable().await {
+            Ok(key) => break key,
+            Err(e) if tries == 5 => {
+                return Err(e).context(
+                    "making the recovery key; run the command again, and it goes on from here",
+                );
+            }
+            Err(RecoveryError::BackupExistsOnServer) => {
+                recovery.disable().await.context("replacing the backup")?;
+            }
+            Err(e) => {
+                log(format!("making the recovery key: {e}; trying again"));
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    };
+    let meta = client
+        .session_meta()
+        .ok_or_else(|| anyhow!("no session after login"))?;
     println!(
         "{}",
-        json!({"user_id": session.meta.user_id, "device_id": session.meta.device_id, "recovery_key": recovery_key})
+        json!({"user_id": meta.user_id, "device_id": meta.device_id, "recovery_key": key})
     );
-    Ok(())
+    store.remove(LOGIN_BEGUN)
 }
 
 async fn trust(cfg: &Config, owner: &str) -> Result<()> {
@@ -377,15 +443,30 @@ async fn recover(cfg: &Config, user: &str, device_name: &str, owner: &str) -> Re
     let password = read_stdin_line()?;
     let recovery_key = read_stdin_line()?;
     let store = open_store(cfg)?;
-    if store.get("session")?.is_some() {
+    if store.get("session")?.is_some() && store.get(LOGIN_BEGUN)?.is_none() {
         bail!("this store still has a session; recover only replaces a lost store");
     }
+    // Nothing is kept of an attempt that does not succeed, such as one with
+    // a mistyped key, so that the next begins as the first did.
+    undo_login(cfg, &store, None).await?;
     let client = build_client(cfg, false).await?;
     client
         .matrix_auth()
         .login_username(user, &password)
         .initial_device_display_name(device_name)
         .await?;
+    match recovered(&client, &recovery_key).await {
+        Ok(session) => finish_recovery(&store, owner, &session),
+        Err(e) => {
+            undo_login(cfg, &store, Some(client)).await?;
+            Err(e)
+        }
+    }
+}
+
+/// Restores the account's identity to a device just logged in, and returns
+/// its session once the homeserver shows the device as signed.
+async fn recovered(client: &Client, recovery_key: &str) -> Result<MatrixSession> {
     client
         .encryption()
         .wait_for_e2ee_initialization_tasks()
@@ -394,11 +475,10 @@ async fn recover(cfg: &Config, user: &str, device_name: &str, owner: &str) -> Re
         .matrix_auth()
         .session()
         .ok_or_else(|| anyhow!("no session after login"))?;
-    store.set("session", &serde_json::to_string(&session)?)?;
     client
         .encryption()
         .recovery()
-        .recover(&recovery_key)
+        .recover(recovery_key)
         .await
         .context("restoring from the recovery key")?;
     // Restoring imports the self-signing key; sign this device with it if
@@ -435,15 +515,21 @@ async fn recover(cfg: &Config, user: &str, device_name: &str, owner: &str) -> Re
     if !signed {
         bail!("the recovered device is not cross-signed");
     }
+    Ok(session)
+}
+
+/// Records a recovery that has succeeded.
+fn finish_recovery(store: &Store, owner: &str, session: &MatrixSession) -> Result<()> {
     let owner_id = UserId::parse(owner)?;
     store.set("owner", owner_id.as_str())?;
-    // Messages from before this moment whose keys come only from key backup
-    // are refused; later ones wait for the owner's device to send the key.
+    // Messages from before this moment are refused: they may have been
+    // dealt with before the store was lost.
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     store.set("recovered_at_ms", &now_ms.to_string())?;
+    store.set("session", &serde_json::to_string(session)?)?;
     println!(
         "{}",
         json!({"user_id": session.meta.user_id, "device_id": session.meta.device_id, "recovered": true})
@@ -451,8 +537,6 @@ async fn recover(cfg: &Config, user: &str, device_name: &str, owner: &str) -> Re
     Ok(())
 }
 
-/// Reports the account, the device and the recorded owner, if any, without
-/// reaching the homeserver, so that the command line can resume an
 /// Signs the agent's device out of the homeserver, as when the agent is
 /// removed, so that no dead device is left on its account. It needs no
 /// password: the device signs itself out with its own session.
@@ -472,11 +556,14 @@ async fn logout(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-/// interrupted set-up.
+/// Reports the account, the device and the recorded owner, if any, without
+/// reaching the homeserver, so that the command line can resume an
+/// interrupted set-up. A login that was cut short is not reported as one.
 fn whoami(cfg: &Config) -> Result<()> {
     let store = open_store(cfg)?;
     let session: Option<MatrixSession> = store
         .get("session")?
+        .filter(|_| store.get(LOGIN_BEGUN).is_ok_and(|b| b.is_none()))
         .map(|s| serde_json::from_str(&s))
         .transpose()?;
     println!(

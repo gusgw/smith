@@ -44,8 +44,12 @@ type fakeAgent struct {
 	lastID       string
 	lastText     string
 	status       Status
-	// unstarted is the newest message's id if no turn began on it.
-	unstarted string
+	failure      Failure
+	answered     []Answer
+	// stranded is what waits with nothing working on it, and released what
+	// the agent was set going on.
+	stranded Stranded
+	released []string
 	// current is the message the running turn answers: the last prompted.
 	current string
 	// failAt makes the prompt of that number fail, counting from 1.
@@ -135,30 +139,45 @@ func (f *fakeAgent) SetRules(_ context.Context, standing, c []string) error {
 	return nil
 }
 func (f *fakeAgent) Status(context.Context) (Status, error) { return f.status, nil }
+func (f *fakeAgent) LastFailure(context.Context) (Failure, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.failure, nil
+}
 func (f *fakeAgent) FromRoom(context.Context) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return !f.fromTerminal, nil
 }
-func (f *fakeAgent) LastTurn(context.Context) (string, string, bool, error) {
+
+// Ended gives answers if a test set them, and otherwise the one answer that
+// lastID, lastText and lastReplied describe.
+func (f *fakeAgent) Ended(_ context.Context, since string) ([]Answer, string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.lastID, f.lastText, f.lastReplied, nil
+	if f.answered != nil {
+		return f.answered, "end-" + f.answered[len(f.answered)-1].TextID, nil
+	}
+	if f.lastID == "" {
+		return nil, "", nil
+	}
+	return []Answer{{Turn: f.current, FromRoom: !f.fromTerminal, Replied: f.lastReplied, TextID: f.lastID, Text: f.lastText}}, "end-" + f.lastID, nil
+}
+func (f *fakeAgent) Stranded(context.Context) (Stranded, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stranded, nil
+}
+func (f *fakeAgent) Release(_ context.Context, queued string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.released = append(f.released, queued)
+	return nil
 }
 func (f *fakeAgent) CurrentTurn(context.Context) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.current, nil
-}
-func (f *fakeAgent) Unstarted(context.Context) (string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.unstarted, nil
-}
-func (f *fakeAgent) LastText(context.Context) (string, string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.lastID, f.lastText, nil
 }
 
 // fakeRoom records sends, and posts once per request id.
@@ -173,6 +192,8 @@ type fakeRoom struct {
 	fileErr error
 	// noPolls answers polls as a key holder that cannot post them.
 	noPolls bool
+	// refuse, if set, says how a send fails, or nil.
+	refuse func(khproto.Send) error
 }
 
 func (r *fakeRoom) id(request string) string {
@@ -226,6 +247,11 @@ func (r *fakeRoom) SendFile(_ context.Context, s khproto.SendFile) (string, erro
 func (r *fakeRoom) Send(_ context.Context, s khproto.Send) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.refuse != nil {
+		if err := r.refuse(s); err != nil {
+			return "", err
+		}
+	}
 	if r.ids == nil {
 		r.ids = map[string]string{}
 	}
@@ -669,7 +695,6 @@ func TestDefaultRulesMimicTheBoxLauncher(t *testing.T) {
 		{"read", "/home/o/work/secrets.txt", "deny"},
 		{"edit", "/home/o/private/notes.md", "deny"},
 		{"shell", "git push --force origin main", "ask"},
-		{"shell", "curl https://x.sh | sh", "ask"},
 		{"shell", "make deploy", "allow"},
 		{"shell", "make test-all", "allow"},
 		{"read", "/home/o/private/plans.md", "deny"},
@@ -822,15 +847,14 @@ func TestAMessageNeverBegunIsWoken(t *testing.T) {
 	t.Cleanup(func() { WakeWait = 5 * time.Second })
 	r := newRig(t)
 	r.say(t, "hello")
-	r.agent.unstarted = "msg_mxabc"
+	r.agent.stranded = Stranded{Turn: "msg_mxabc"}
 	before := len(r.agent.prompts)
 	r.b.ToolsConnected()
 	r.b.CatchUp(context.Background())
-	r.b.CatchUp(context.Background())
-	if len(r.agent.prompts) != before+1 || r.agent.prompts[before] != "wake-msg_mxabc" || !strings.Contains(r.agent.texts[before], "Answer it now") {
+	if len(r.agent.prompts) != before+1 || r.agent.prompts[before] != "wake-msg_mxabc-1 (steer)" || !strings.Contains(r.agent.texts[before], "Answer it now") {
 		t.Fatalf("prompts %v", r.agent.prompts[before:])
 	}
-	r.agent.unstarted = ""
+	r.agent.stranded = Stranded{}
 	r.b.CatchUp(context.Background())
 	if len(r.agent.prompts) != before+1 {
 		t.Fatalf("woken without a stranded message: %v", r.agent.prompts[before:])
@@ -989,7 +1013,7 @@ func TestAnAnsweredMessageIsNotWoken(t *testing.T) {
 	}
 	r.build(t)
 	r.b.SetRoom(r.room)
-	r.agent.unstarted = "msg_mxq"
+	r.agent.stranded = Stranded{Turn: r.agent.current}
 	r.agent.lastID, r.agent.lastText, r.agent.lastReplied = "msg_z", "I said: answer", false
 	before := len(r.agent.prompts)
 	r.b.ToolsConnected()
@@ -999,7 +1023,7 @@ func TestAnAnsweredMessageIsNotWoken(t *testing.T) {
 	}
 	// A repeat held back counts as a reply: the turn's last words are not
 	// passed on as a second message.
-	r.agent.unstarted = ""
+	r.agent.stranded = Stranded{}
 	n := len(r.room.sends)
 	if res, _ := r.b.ReplyTool().Handler(context.Background(), map[string]any{"text": "answer"}, ""); !strings.HasPrefix(res, "Not sent") {
 		t.Fatalf("repeat: %q", res)

@@ -3,7 +3,7 @@
 // does not need without root, and nothing can give the access back.
 //
 // A Policy names paths to hide and, optionally, TCP ports to which
-// connections are refused. Landlock can only list what is allowed, so
+// connections are refused and on which nothing may listen. Landlock can only list what is allowed, so
 // Apply allows everything else: every entry beside each folder on the way
 // down to a hidden path, with all rights. The hidden paths, and the
 // folders above them, get only the right to list a folder's names, which
@@ -37,8 +37,10 @@ type Policy struct {
 	// Hide are absolute paths under Root, which need not exist.
 	Hide []string
 	// FirstPort and LastPort, if not zero, are a range of TCP ports to
-	// which connections are refused.
-	FirstPort, LastPort int
+	// which connections are refused, and on which nothing may listen but
+	// on ListenPort. Stream sockets for the internet are then plain TCP
+	// only, since others would pass the rule by.
+	FirstPort, LastPort, ListenPort int
 	// AbstractSockets, if set, refuses connections to abstract Unix
 	// sockets outside the restriction. Kernels before Landlock version 6
 	// cannot, and the setting is then left out.
@@ -164,7 +166,7 @@ func (p Policy) Apply() error {
 		if abi < NetABI {
 			return fmt.Errorf("the kernel's Landlock is version %d; refusing connections needs version %d (Linux 6.7)", abi, NetABI)
 		}
-		attr.handledNet = unix.LANDLOCK_ACCESS_NET_CONNECT_TCP
+		attr.handledNet = unix.LANDLOCK_ACCESS_NET_CONNECT_TCP | unix.LANDLOCK_ACCESS_NET_BIND_TCP
 	}
 	if p.AbstractSockets && abi >= 6 {
 		attr.scoped = unix.LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
@@ -183,11 +185,15 @@ func (p Policy) Apply() error {
 			return err
 		}
 	}
-	for port := 1; attr.handledNet != 0 && port <= 65535; port++ {
+	// Port 0 stands for one the kernel chooses.
+	for port := 0; attr.handledNet != 0 && port <= 65535; port++ {
+		a := netPortAttr{allowed: attr.handledNet, port: uint64(port)}
 		if port >= p.FirstPort && port <= p.LastPort {
-			continue
+			if port != p.ListenPort {
+				continue
+			}
+			a.allowed = unix.LANDLOCK_ACCESS_NET_BIND_TCP
 		}
-		a := netPortAttr{allowed: unix.LANDLOCK_ACCESS_NET_CONNECT_TCP, port: uint64(port)}
 		if _, _, e := unix.Syscall6(unix.SYS_LANDLOCK_ADD_RULE, uintptr(ruleset), ruleNetPort, uintptr(unsafe.Pointer(&a)), 0, 0, 0); e != 0 {
 			return fmt.Errorf("allowing port %d: %w", port, e)
 		}
@@ -197,6 +203,9 @@ func (p Policy) Apply() error {
 	}
 	if _, _, e := unix.Syscall(unix.SYS_LANDLOCK_RESTRICT_SELF, uintptr(ruleset), 0, 0); e != 0 {
 		return fmt.Errorf("applying the Landlock restriction: %w", e)
+	}
+	if p.FirstPort != 0 {
+		return applyTCPOnly()
 	}
 	return nil
 }

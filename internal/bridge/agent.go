@@ -30,17 +30,22 @@ type Agent interface {
 	// the commands allowed for now with "run CODE".
 	SetRules(ctx context.Context, standing, commands []string) error
 	Status(ctx context.Context) (Status, error)
-	// LastText returns the newest assistant message with text, and its id.
-	LastText(ctx context.Context) (id, text string, err error)
+	// LastFailure describes the end of the newest turn to have ended, if it
+	// ended by failing; otherwise its ID is empty.
+	LastFailure(ctx context.Context) (Failure, error)
 	// FromRoom reports whether the newest message to the agent came from a
 	// room, through the bridge, rather than from the owner at the terminal.
 	FromRoom(ctx context.Context) (bool, error)
-	// LastTurn describes the last turn, if it has ended: its newest text,
-	// and whether it sent the owner a reply.
-	LastTurn(ctx context.Context) (id, text string, replied bool, err error)
-	// Unstarted returns the id of the newest message to the agent if it
-	// came from a room and no turn has begun on it, or "".
-	Unstarted(ctx context.Context) (string, error)
+	// Ended lists the agent's answers in the runs that ended after the one
+	// whose end was called since, oldest first, and says what the newest
+	// end is called, or "" if none has ended. Without since, or if it is
+	// not found, it lists those of the newest run that ended.
+	Ended(ctx context.Context, since string) (answers []Answer, end string, err error)
+	// Stranded says what waits for the agent while nothing works on it, as
+	// after a restart.
+	Stranded(ctx context.Context) (Stranded, error)
+	// Release sets the agent going on a message that waits in its queue.
+	Release(ctx context.Context, queued string) error
 	// CurrentTurn returns the id of the message the running turn answers:
 	// the newest one the agent has begun on, since messages that wait their
 	// turn are not yet in the session.
@@ -56,6 +61,10 @@ type Request struct {
 	Kind      string // "permission" or "question"
 	Action    string // for a permission: shell, read, edit and so on
 	Resources []string
+	// Command is the whole of a shell command as the agent wrote it, if
+	// known. OpenCode divides it at pipes and the like, asks about the
+	// parts, which are the resources, and leaves some out, such as cd.
+	Command string
 	// Paths names, for each resource in turn, the file or folder it stands
 	// for, as the agent wrote it, or "" if it stands for none, as a
 	// command does. The room is told where each lies.
@@ -84,6 +93,33 @@ type Question struct {
 	Multiple bool     `json:"multiple,omitempty"`
 }
 
+// Answer is what the agent did about one message, or about something it
+// learned by itself, as when a command that it left in the background ended.
+type Answer struct {
+	Turn     string // the message, or for its own the last one before it
+	Own      bool
+	FromRoom bool   // the message came from a room
+	Room     string // which, if the message says so
+	Replied  bool   // the agent used the reply tool, successfully
+	// Text is its answer in plain text, and TextID what that is called.
+	TextID, Text string
+}
+
+// Stranded is what waits for an agent on which nothing works.
+type Stranded struct {
+	Turn   string // a message from a room that was taken up and not finished
+	Begun  bool   // the agent had begun to answer it
+	Queued string // the first message from a room in the queue
+}
+
+// Failure is how a turn failed. The reason is as the model endpoint or
+// OpenCode gave it, and may hold a secret: see failureReason.
+type Failure struct {
+	ID       string // of OpenCode's record of the turn's end
+	Reason   string
+	FromRoom bool // the turn answered a message from a room
+}
+
 // Status is the agent's state, for !status and for the alert when it seems
 // stuck.
 type Status struct {
@@ -91,6 +127,7 @@ type Status struct {
 	Running      string // the tool running now, if any
 	LastActivity time.Time
 	LastOutcome  string // how the last turn ended
+	LastReason   string // why, if it failed; see Failure
 	// Turn is the message the running turn answers. Repeats is how many
 	// times in a row the turn's newest tool call has been made with the
 	// same arguments, and Repeated says what it is.

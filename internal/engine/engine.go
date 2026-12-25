@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"smith/internal/box"
 )
 
@@ -24,7 +26,14 @@ type Engine interface {
 	Stop(ctx context.Context, unit string) error
 	Running(ctx context.Context, machine string) (bool, error)
 	Bind(ctx context.Context, machine, source, target string, readOnly bool) error
+	// BindExact is Bind for a source that has no links in it, and makes
+	// sure that it is what was bound: it returns ErrSwapped if the source
+	// was exchanged for something else meanwhile.
+	BindExact(ctx context.Context, machine, source, target string, readOnly bool) error
 	Unbind(ctx context.Context, machine, target string) error
+	// Mounted reports whether something is mounted at exactly this path in
+	// a running box.
+	Mounted(ctx context.Context, machine, target string) (bool, error)
 }
 
 // Runner runs a command and returns its combined output. Tests use a fake
@@ -46,6 +55,8 @@ type Nspawn struct {
 	// Graceful names the process in a box that stops it cleanly on
 	// SIGTERM: the supervisor. nspawn itself ends a box with SIGKILL.
 	Graceful string
+	// Self is the program that InBox runs in; empty is this one.
+	Self string
 }
 
 // ErrRunning means a box with that name is already running.
@@ -146,19 +157,128 @@ func (n Nspawn) Bind(ctx context.Context, machine, source, target string, readOn
 	if out, err := n.R.Run(ctx, args...); err != nil {
 		return fmt.Errorf("adding %s to %s: %v: %s", source, machine, err, strings.TrimSpace(string(out)))
 	}
+	// What systemd-machined mounts is a twin of the host's own mount: what
+	// is mounted inside it later, such as the cover of a hidden file, would
+	// be mounted over the same path on the host too (found on the
+	// installation machines). It is made to take from the host and give
+	// nothing back, as nspawn makes what it mounts at a start.
+	leader, err := n.leader(ctx, machine)
+	if err != nil {
+		return err
+	}
+	if err := n.inBox(ctx, leader, "part", target); err != nil {
+		// Bound over its own cover, a path can take the cover's place and
+		// leave no mount there.
+		if there, merr := n.mountedIn(leader, target); merr == nil && !there {
+			return nil
+		}
+		n.inBox(ctx, leader, "unmount", target)
+		return fmt.Errorf("parting %s in %s from the host: %v", target, machine, err)
+	}
 	return nil
 }
 
-// Unbind removes a folder from a running box. systemd-machined has no way
-// to do this, so it unmounts inside the box's mount namespace.
-func (n Nspawn) Unbind(ctx context.Context, machine, target string) error {
+// ErrSwapped means that a path led somewhere else by the time it was bound.
+var ErrSwapped = errors.New("the path was exchanged for another while it was being given")
+
+func (n Nspawn) BindExact(ctx context.Context, machine, source, target string, readOnly bool) error {
+	want, err := identityOf(unix.AT_FDCWD, source)
+	if errors.Is(err, unix.ELOOP) {
+		return fmt.Errorf("%s: %w", source, ErrSwapped)
+	} else if err != nil {
+		return fmt.Errorf("%s: %w", source, err)
+	}
+	if err := n.Bind(ctx, machine, source, target, readOnly); err != nil {
+		return err
+	}
+	leader, err := n.leader(ctx, machine)
+	if err != nil {
+		return err
+	}
+	root, err := unix.Open("/proc/"+leader+"/root", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil // the box has ended, or it is a test's
+	}
+	defer unix.Close(root)
+	if got, err := identityOf(root, strings.TrimPrefix(target, "/")); err != nil {
+		return fmt.Errorf("looking at %s in the box: %w", target, err)
+	} else if got != want {
+		n.Unbind(ctx, machine, target)
+		return fmt.Errorf("%s: %w", source, ErrSwapped)
+	}
+	return nil
+}
+
+// identity tells one file or folder from every other on the machine.
+type identity struct{ dev, ino uint64 }
+
+// identityOf is the identity of what a path below a folder leads to,
+// following no link.
+func identityOf(dir int, path string) (identity, error) {
+	fd, err := unix.Openat2(dir, path, &unix.OpenHow{Flags: unix.O_PATH | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})
+	if err != nil {
+		return identity{}, err
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return identity{}, err
+	}
+	return identity{uint64(st.Dev), st.Ino}, nil
+}
+
+// leader is the process id of a box's first process.
+func (n Nspawn) leader(ctx context.Context, machine string) (string, error) {
 	out, err := n.R.Run(ctx, "machinectl", "show", machine, "-p", "Leader", "--value")
 	if err != nil {
-		return fmt.Errorf("finding %s: %v", machine, err)
+		return "", fmt.Errorf("finding %s: %v", machine, err)
 	}
-	leader := strings.TrimSpace(string(out))
-	if out, err := n.R.Run(ctx, "nsenter", "-t", leader, "-m", "--", "umount", target); err != nil {
-		return fmt.Errorf("removing %s from %s: %v: %s", target, machine, err, strings.TrimSpace(string(out)))
+	return strings.TrimSpace(string(out)), nil
+}
+
+func (n Nspawn) Mounted(ctx context.Context, machine, target string) (bool, error) {
+	leader, err := n.leader(ctx, machine)
+	if err != nil {
+		return false, err
+	}
+	return n.mountedIn(leader, target)
+}
+
+func (n Nspawn) mountedIn(leader, target string) (bool, error) {
+	table, err := os.ReadFile("/proc/" + leader + "/mountinfo")
+	if err != nil {
+		return false, err
+	}
+	return mountedAt(string(table), target), nil
+}
+
+// mountedAt looks for a mount point in a process's table of mounts, where
+// it is the fifth word of a line, with its spaces and the like written as
+// \040.
+func mountedAt(table, target string) bool {
+	written := strings.NewReplacer(`\`, `\134`, " ", `\040`, "\t", `\011`, "\n", `\012`).Replace(target)
+	for _, line := range strings.Split(table, "\n") {
+		if f := strings.Fields(line); len(f) > 4 && f[4] == written {
+			return true
+		}
+	}
+	return false
+}
+
+// Unbind removes the topmost of what is mounted at a path in a running box:
+// a folder, or a cover. systemd-machined has no way to do this, so it is
+// unmounted from inside. What was mounted as the box started cannot be: the
+// kernel locks it there.
+func (n Nspawn) Unbind(ctx context.Context, machine, target string) error {
+	leader, err := n.leader(ctx, machine)
+	if err != nil {
+		return err
+	}
+	if err := n.inBox(ctx, leader, "unmount", target); err != nil {
+		return fmt.Errorf("removing %s from %s: %w", target, machine, err)
+	}
+	if under, err := n.mountedIn(leader, target); err == nil && under {
+		return fmt.Errorf("removing %s from %s: another mount is under it", target, machine)
 	}
 	return nil
 }

@@ -36,6 +36,13 @@ func main() {
 	}
 	log.SetFlags(0)
 	log.SetPrefix(name.RootService() + ": ")
+	if len(os.Args) > 1 && os.Args[1] == engine.InBoxCommand {
+		if err := engine.InBox(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	cfgPath := flag.String("config", name.ConfigFile(), "the configuration file")
 	socket := flag.String("socket", units.RootSocket(), "the socket, unless systemd passes one")
 	state := flag.String("state", name.StateDir(), "the state folder")
@@ -82,9 +89,12 @@ func main() {
 		LibDir:     filepath.Dir(self),
 		InBox:      rootd.InBox,
 		Users:      func(uid uint32) (*user.User, error) { return user.LookupId(strconv.FormatUint(uint64(uid), 10)) },
+
+		CoversChanged: make(chan struct{}, 1),
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
+	go s.KeepCovered(ctx)
 	log.Printf("serving on %s", l.Addr())
 	if err := s.Serve(ctx, l); err != nil && !errors.Is(err, context.Canceled) {
 		log.Print(err)

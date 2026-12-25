@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"smith/internal/box"
 	"smith/internal/grants"
@@ -30,7 +31,8 @@ import (
 //	env=VAR=token:NAME  VAR set to that token in the agent's shells
 //	aws=PROFILE         that profile only, from the owner's ~/.aws
 //	gcp=NAME            the service-account key ~/.config/NAME/gcp/NAME.json
-//	gh=true, glab=true  the owner's settings for those tools, bound in
+//	gh=true             the owner's gh settings, bound in read-only
+//	glab=true           a copy of the owner's glab settings
 //
 // Values never go on a command line, in a log or in a list of processes.
 // They go in the file env in the box's secrets folder, which the agent's
@@ -56,22 +58,25 @@ func gcpKeyPath(home, key string) string {
 	return filepath.Join(ownerConfig(home), "gcp", key+".json")
 }
 
-// toolDirs are the tool settings that gh and glab grant, and whether the
-// box may write them: glab rewrites its settings when it refreshes its
-// login.
-var toolDirs = map[string]struct {
-	dir      string
-	writable bool
-}{"gh": {".config/gh", false}, "glab": {".config/glab-cli", true}}
+// toolDirs are the folders of the tool settings that gh and glab grant.
+var toolDirs = map[string]string{"gh": ".config/gh", "glab": ".config/glab-cli"}
+
+// ownerRead is how long reading one of the owner's files may take. A named
+// pipe put in a file's place, or a folder on a network that does not
+// answer, would otherwise hold up every agent's requests for ever.
+var ownerRead = 5 * time.Second
 
 // readAsOwner reads a file with the owner's permissions, never root's, so
 // that a link the owner made cannot show the owner a file only root may
-// read.
+// read. It reads only a plain file, or a link to one.
 func readAsOwner(o box.Owner, path string) ([]byte, error) {
 	if os.Getuid() != 0 {
-		return readLimited(path)
+		return readFlags(path, 0)
 	}
-	cmd := exec.Command("cat", "--", path)
+	ctx, cancel := context.WithTimeout(context.Background(), ownerRead)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", "-c", `[ -f "$1" ] || { echo "it is not a plain file, or not there" >&2; exit 1; }; exec cat -- "$1"`, "sh", path)
+	cmd.WaitDelay = time.Second
 	cmd.Dir = "/"
 	cmd.Env = []string{}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(o.UID), Gid: uint32(o.GID)}}
@@ -82,19 +87,6 @@ func readAsOwner(o box.Owner, path string) ([]byte, error) {
 		return nil, fmt.Errorf("reading %s as %s: %s", path, o.Name, strings.TrimSpace(errb.String()))
 	}
 	return out.Bytes(), nil
-}
-
-func readLimited(path string) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, maxSecret+1))
-	if err == nil && len(b) > maxSecret {
-		err = fmt.Errorf("%s is larger than %d bytes", path, maxSecret)
-	}
-	return b, err
 }
 
 type limitedWriter struct {
@@ -272,16 +264,16 @@ func shellHooks(root string) error {
 
 // grantBinds returns the files and folders that token, gh and glab grants
 // bind into the box, skipping, with a warning, any that does not exist.
-func grantBinds(o box.Owner, all []grants.Grant) ([]box.Bind, []string) {
+func (s *Server) grantBinds(agent string, o box.Owner, all []grants.Grant) ([]box.Bind, []string) {
 	var binds []box.Bind
 	var warnings []string
 	for _, g := range all {
-		b, ok := grantBind(o, g)
+		b, ok, err := s.grantBind(agent, o, g)
 		if !ok {
 			continue
 		}
-		if _, err := os.Stat(b.Source); err != nil {
-			warnings = append(warnings, fmt.Sprintf("%s is not given: %s does not exist", g, b.Source))
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s is not given: %v", g, err))
 			continue
 		}
 		binds = append(binds, b)
@@ -289,17 +281,65 @@ func grantBinds(o box.Owner, all []grants.Grant) ([]box.Bind, []string) {
 	return binds, warnings
 }
 
-func grantBind(o box.Owner, g grants.Grant) (box.Bind, bool) {
+// grantBind is what one such grant binds into an agent's box, or why it
+// cannot; ok is false for a grant of another kind.
+func (s *Server) grantBind(agent string, o box.Owner, g grants.Grant) (b box.Bind, ok bool, err error) {
 	switch g.Kind {
 	case "token":
-		p := tokenPath(o.Home, g.Value)
-		return box.Bind{Source: p, Target: p, ReadOnly: true}, true
+		b.Source, b.ReadOnly = tokenPath(o.Home, g.Value), true
 	case "gh", "glab":
-		t := toolDirs[g.Kind]
-		p := filepath.Join(o.Home, t.dir)
-		return box.Bind{Source: p, Target: p, ReadOnly: !t.writable}, true
+		b.Source, b.ReadOnly = filepath.Join(o.Home, toolDirs[g.Kind]), true
+	default:
+		return b, false, nil
 	}
-	return box.Bind{}, false
+	b.Target = b.Source
+	if _, err := os.Stat(b.Source); err != nil {
+		return b, true, fmt.Errorf("%s does not exist", b.Source)
+	}
+	if g.Kind == "glab" {
+		b.Source, b.ReadOnly = s.glabCopy(agent), false
+		err = s.copyGlab(b.Source, o)
+	}
+	return b, true, err
+}
+
+// glabCopy is the folder of an agent's own copy of glab's settings. glab
+// must be able to write its settings, since it keeps a renewed login there;
+// and those settings can name programs for glab to run, such as a pager. So
+// the box may not write the owner's, which the owner's own glab would obey
+// outside the box.
+func (s *Server) glabCopy(agent string) string {
+	return filepath.Join(s.RunDir, "boxes", agent, "glab")
+}
+
+// copyGlab makes the copy afresh from the owner's settings: the plain files
+// in their folder, read as the owner.
+func (s *Server) copyGlab(dir string, o box.Owner) error {
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return err
+	}
+	from := filepath.Join(o.Home, toolDirs["glab"])
+	entries, err := os.ReadDir(from)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		b, err := readAsOwner(o, filepath.Join(from, e.Name()))
+		if err != nil {
+			return err
+		}
+		if err := replaceFile(filepath.Join(dir, e.Name()), b, o.UID, o.GID, 0o600); err != nil {
+			return err
+		}
+	}
+	// The owner's, and so the box's, only once it is filled.
+	return ownedBy(dir, o.UID, o.GID, 0o700)
 }
 
 // homeFolders makes the folders in the box's home under which grants are
@@ -335,16 +375,20 @@ func (s *Server) applySecretsLive(ctx context.Context, agent string, g grants.Gr
 		log.Printf("applying %s to %s: %v", g, agent, err)
 		return false, nil
 	}
-	if b, ok := grantBind(o, g); ok {
-		if !add {
-			if err := s.Engine.Unbind(ctx, machine, b.Target); err != nil {
-				log.Printf("removing %s from the running box of %s: %v", g, agent, err)
-				return false, nil
-			}
-			return true, nil
+	if !add && slices.Contains([]string{"token", "gh", "glab"}, g.Kind) {
+		target := tokenPath(o.Home, g.Value)
+		if dir, ok := toolDirs[g.Kind]; ok {
+			target = filepath.Join(o.Home, dir)
 		}
-		if _, err := os.Stat(b.Source); err != nil {
-			return false, []string{fmt.Sprintf("%s does not exist yet; create it, then restart the agent", b.Source)}
+		if err := s.Engine.Unbind(ctx, machine, target); err != nil {
+			log.Printf("removing %s from the running box of %s: %v", g, agent, err)
+			return false, nil
+		}
+		return true, nil
+	}
+	if b, ok, err := s.grantBind(agent, o, g); ok {
+		if err != nil {
+			return false, []string{fmt.Sprintf("%v; put that right, then restart the agent", err)}
 		}
 		if err := s.Engine.Bind(ctx, machine, b.Source, b.Target, b.ReadOnly); err != nil {
 			log.Printf("applying %s to the running box of %s: %v", g, agent, err)
@@ -391,6 +435,19 @@ func (s *Server) makeSSHDir(agent string, o box.Owner) error {
 // terminals (units.AttachDir for a real run). It belongs to the owner and
 // is bound into the box, where the supervisor makes its socket.
 func (s *Server) attachDir(agent string) string { return filepath.Join(s.RunDir, "attach", agent) }
+
+// serverDir is the folder where the box's supervisor serves OpenCode to the
+// agent's bridge (units.ServerDir for a real run). It belongs to the owner,
+// so that the supervisor can make its socket, and the bridge's group may
+// enter it; no other account can, and no other box is given it.
+func (s *Server) serverDir(agent string) string { return filepath.Join(s.RunDir, "server", agent) }
+
+func (s *Server) makeServerDir(agent string, o box.Owner, bridgeGroup int) error {
+	if err := makeOwnerDir(filepath.Join(s.RunDir, "server"), agent, o); err != nil {
+		return err
+	}
+	return ownedBy(s.serverDir(agent), o.UID, bridgeGroup, 0o710)
+}
 
 // makeOwnerDir makes parent/agent for the owner, below a parent that can
 // be passed through but not listed.

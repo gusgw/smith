@@ -17,10 +17,11 @@ import (
 // OpenCode matches each rule as a whole-string pattern in which * matches
 // anything, the last matching rule decides, and any matching deny wins.
 
-// askCommands are shell commands that ask the owner first.
+// askCommands are shell commands that ask the owner first. OpenCode divides
+// a command at pipes and the like and matches each part alone, so no rule
+// can name a download piped into a shell; rules that tried never matched.
 var askCommands = []string{
 	"git push --force*", "git push -f*", "git push * --force*", "git push * -f *", "git push * -f",
-	"*curl * | *sh*", "*curl *|*sh*", "*wget * | *sh*", "*wget *|*sh*",
 	"rm -rf /", "rm -rf / *", "rm -rf ~", "rm -rf ~/", "rm -rf $HOME*",
 }
 
@@ -35,7 +36,7 @@ var secretPaths = []string{"secrets.txt", "*/secrets.txt", "private/*", "*/priva
 // rules shut the direct way in but not a way through a link.
 var ownPaths = func() []string {
 	var out []string
-	for _, d := range []string{box.Secrets, box.Config, box.Data, box.Attach, "/proc"} {
+	for _, d := range []string{box.Secrets, box.Config, box.Data, box.Attach, box.Server, box.Terminal, "/proc"} {
 		out = append(out, d, d+"/*")
 	}
 	return out
@@ -55,8 +56,8 @@ func DefaultRules(standing, allowedCommands []string) []opencode.Rule {
 			rules = append(rules, opencode.Rule{Action: action, Resource: pattern, Effect: "allow"})
 		}
 	}
-	// OpenCode's patterns cannot escape * or ?, so an allowed command that
-	// contains them also allows a little more than itself.
+	// OpenCode's patterns cannot escape * or ?, so no command that holds
+	// one is ever allowed this way (Request.exact).
 	for _, c := range allowedCommands {
 		rules = append(rules, opencode.Rule{Action: "shell", Resource: c, Effect: "allow"})
 	}

@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"smith/internal/box"
 )
 
@@ -54,6 +56,9 @@ func TestAllowedLeavesOutHiddenPathsAndTheFoldersAboveThem(t *testing.T) {
 // TestApplyRefusesWhatThePolicyTakesAway.
 type findings struct {
 	Hidden, Above, List, Beside, Write, Environ, Blocked, Open string
+	// Listening on a closed port, on the one that may be listened on, on
+	// any, and by a multipath socket; connecting by one; and io_uring.
+	Listen, ListenOwn, ListenAny, ListenMulti, Multi, Uring string
 }
 
 // A real restriction, applied in a child process: hidden files cannot be
@@ -74,10 +79,7 @@ func TestApplyRefusesWhatThePolicyTakesAway(t *testing.T) {
 	os.MkdirAll(filepath.Join(dir, "b"), 0o755)
 	os.WriteFile(filepath.Join(dir, "a", "secret"), []byte("x"), 0o644)
 	os.WriteFile(filepath.Join(dir, "a", "other"), []byte("x"), 0o644)
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	first, closed := threePorts(t)
 	defer closed.Close()
 	open, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -86,7 +88,7 @@ func TestApplyRefusesWhatThePolicyTakesAway(t *testing.T) {
 	defer open.Close()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestApplyRefusesWhatThePolicyTakesAway$")
 	cmd.Env = append(os.Environ(), "RESTRICT_TEST_CHILD=1", "RESTRICT_TEST_DIR="+dir,
-		"RESTRICT_TEST_CLOSED="+port(closed), "RESTRICT_TEST_OPEN="+port(open),
+		"RESTRICT_TEST_FIRST="+strconv.Itoa(first), "RESTRICT_TEST_OPEN="+port(open),
 		"RESTRICT_TEST_PARENT="+strconv.Itoa(os.Getpid()))
 	out, err := cmd.Output()
 	if err != nil {
@@ -97,17 +99,45 @@ func TestApplyRefusesWhatThePolicyTakesAway(t *testing.T) {
 		t.Fatalf("child output: %v\n%s", err, out)
 	}
 	want := findings{Hidden: "refused", Above: "refused", List: "ok", Beside: "ok", Write: "ok",
-		Environ: "refused", Blocked: "refused", Open: "ok"}
+		Environ: "refused", Blocked: "refused", Open: "ok",
+		Listen: "refused", ListenOwn: "ok", ListenAny: "ok", ListenMulti: "protocol not supported",
+		Multi: "protocol not supported", Uring: "function not implemented"}
 	if f != want {
 		t.Fatalf("restricted child found %+v, want %+v", f, want)
 	}
 }
 
+// threePorts finds three ports in a row that nothing uses, listens on the
+// first, and returns its number.
+func threePorts(t *testing.T) (int, net.Listener) {
+	for p := 42000; p < 60000; p += 3 {
+		var ls []net.Listener
+		for i := range 3 {
+			if l, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(p+i)); err == nil {
+				ls = append(ls, l)
+			}
+		}
+		for i, l := range ls {
+			if len(ls) < 3 || i > 0 {
+				l.Close()
+			}
+		}
+		if len(ls) == 3 {
+			return p, ls[0]
+		}
+	}
+	t.Fatal("no three free ports in a row")
+	return 0, nil
+}
+
+// child closes three ports: the parent listens on the first, nothing on
+// the second, and the third may be listened on.
 func child() {
 	dir := os.Getenv("RESTRICT_TEST_DIR")
-	closed, _ := strconv.Atoi(os.Getenv("RESTRICT_TEST_CLOSED"))
+	first, _ := strconv.Atoi(os.Getenv("RESTRICT_TEST_FIRST"))
 	runtime.LockOSThread()
-	p := Policy{Root: "/", Hide: []string{filepath.Join(dir, "a", "secret")}, FirstPort: closed, LastPort: closed}
+	p := Policy{Root: "/", Hide: []string{filepath.Join(dir, "a", "secret")},
+		FirstPort: first, LastPort: first + 2, ListenPort: first + 2}
 	if err := p.Apply(); err != nil {
 		os.Stderr.WriteString(err.Error())
 		os.Exit(1)
@@ -136,6 +166,16 @@ func child() {
 		}
 		return err
 	}
+	// Plain system calls, since Go falls back from multipath TCP by itself.
+	socket := func(protocol, port int, use func(int, unix.Sockaddr) error) error {
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, protocol)
+		if err != nil {
+			return err
+		}
+		defer unix.Close(fd)
+		return use(fd, &unix.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}})
+	}
+	_, _, uring := unix.Syscall(unix.SYS_IO_URING_SETUP, 1, 0, 0)
 	f := findings{
 		Hidden:  result(read(filepath.Join(dir, "a", "secret"))),
 		Above:   result(os.WriteFile(filepath.Join(dir, "a", "new"), []byte("x"), 0o644)),
@@ -143,8 +183,15 @@ func child() {
 		Beside:  result(read(filepath.Join(dir, "a", "other"))),
 		Write:   result(os.WriteFile(filepath.Join(dir, "b", "new"), []byte("x"), 0o644)),
 		Environ: result(read("/proc/" + os.Getenv("RESTRICT_TEST_PARENT") + "/environ")),
-		Blocked: result(dial(os.Getenv("RESTRICT_TEST_CLOSED"))),
+		Blocked: result(dial(strconv.Itoa(first))),
 		Open:    result(dial(os.Getenv("RESTRICT_TEST_OPEN"))),
+
+		Listen:      result(socket(0, first+1, unix.Bind)),
+		ListenOwn:   result(socket(unix.IPPROTO_TCP, first+2, unix.Bind)),
+		ListenAny:   result(socket(0, 0, unix.Bind)),
+		ListenMulti: result(socket(unix.IPPROTO_MPTCP, first+1, unix.Bind)),
+		Multi:       result(socket(unix.IPPROTO_MPTCP, first, unix.Connect)),
+		Uring:       result(uring),
 	}
 	b, _ := json.Marshal(f)
 	os.Stdout.Write(append([]byte("\n"), b...))
@@ -171,11 +218,13 @@ func TestCommandEnvDropsOpenCodesFolders(t *testing.T) {
 
 // The terminal interface's folder is hidden from the agent's commands and
 // from OpenCode alike: whatever either wrote there, the interface would
-// take as its own settings and plugins.
-func TestBothRestrictionsHideTheTerminalsFolder(t *testing.T) {
-	for what, p := range map[string]Policy{"commands": Commands(), "OpenCode": OpenCode()} {
-		if !slices.Contains(p.Hide, box.Terminal) {
-			t.Errorf("the restriction on %s does not hide %s", what, box.Terminal)
+// take as its own settings and plugins. So are the supervisor's sockets.
+func TestBothRestrictionsHideTheSupervisorsFolders(t *testing.T) {
+	for what, p := range map[string]Policy{"commands": Commands(), "OpenCode": OpenCode(0)} {
+		for _, dir := range []string{box.Terminal, box.Attach, box.Server} {
+			if !slices.Contains(p.Hide, dir) {
+				t.Errorf("the restriction on %s does not hide %s", what, dir)
+			}
 		}
 	}
 }

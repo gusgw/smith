@@ -78,6 +78,10 @@ func (f *fakeEngine) Bind(_ context.Context, m, src, dst string, ro bool) error 
 	f.binds = append(f.binds, "+"+src)
 	return nil
 }
+func (f *fakeEngine) BindExact(ctx context.Context, m, src, dst string, ro bool) error {
+	return f.Bind(ctx, m, src, dst, ro)
+}
+func (f *fakeEngine) Mounted(context.Context, string, string) (bool, error) { return true, nil }
 func (f *fakeEngine) Unbind(_ context.Context, m, dst string) error {
 	f.binds = append(f.binds, "-"+dst)
 	return nil
@@ -431,21 +435,19 @@ func TestHideCoversAPathInsideAGrantedFolder(t *testing.T) {
 	if fi, err := os.Stat(node); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0 || !slices.Equal(r.e.binds, []string{"+" + node}) {
 		t.Fatalf("the cover: %v %v %v", fi, err, r.e.binds)
 	}
-	// Uncovered by binding the path itself back over the cover.
+	// Uncovered by taking the cover off.
 	if resp := r.do(t, Request{Op: "revoke", Agent: "alice", Kind: "hide", Value: keys}); !resp.OK || !resp.Live ||
-		!slices.Equal(r.e.binds, []string{"+" + node, "+" + keys}) {
+		!slices.Equal(r.e.binds, []string{"+" + node, "-" + keys}) {
 		t.Fatalf("the revoke: %+v %v", resp, r.e.binds)
 	}
 	// Where nothing can be bound into the running box, as under Fedora's
-	// SELinux, the grant and the revoke wait for the next start, and say
-	// why and what to do.
+	// SELinux, the grant waits for the next start, and says why and what to
+	// do.
 	r.e.refuseBinds = true
-	for _, op := range []string{"grant", "revoke"} {
-		resp := r.do(t, Request{Op: op, Agent: "alice", Kind: "hide", Value: keys})
-		if !resp.OK || resp.Live || len(resp.Warnings) != 1 || !strings.Contains(resp.Warnings[0], "the running box could not be changed (") ||
-			!strings.Contains(resp.Warnings[0], "Access denied") || !strings.Contains(resp.Warnings[0], "restart alice") {
-			t.Fatalf("%s refused by the machine: %+v", op, resp)
-		}
+	resp := r.do(t, Request{Op: "grant", Agent: "alice", Kind: "hide", Value: keys})
+	if !resp.OK || resp.Live || len(resp.Warnings) != 1 || !strings.Contains(resp.Warnings[0], "the running box could not be changed (") ||
+		!strings.Contains(resp.Warnings[0], "Access denied") || !strings.Contains(resp.Warnings[0], "restart alice") {
+		t.Fatalf("refused by the machine: %+v", resp)
 	}
 }
 
@@ -571,6 +573,25 @@ func TestNewChecksAndRemoveRefusesARunningAgent(t *testing.T) {
 	r.do(t, Request{Op: "start", Agent: "alice"})
 	if resp := r.do(t, Request{Op: "remove", Agent: "alice"}); resp.OK || !strings.Contains(resp.Error, "alice is running; stop it first") {
 		t.Fatalf("removing a running agent: %+v", resp)
+	}
+}
+
+// Removing an agent ends its start at boot, so that it does not fail at
+// every boot, nor a new agent of the same name start unasked (issue #203).
+func TestRemovingAnAgentEndsItsStartAtBoot(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	r := newRig(t)
+	u := &fakeUnits{}
+	r.s.Units = u
+	r.do(t, Request{Op: "new", Agent: "alice", Folder: r.folder})
+	if resp := r.do(t, Request{Op: "remove", Agent: "alice"}); !resp.OK {
+		t.Fatal(resp.Error)
+	}
+	want := "systemctl disable " + name.Unit(name.Name+"-agent", "alice")
+	if !slices.Contains(u.calls, want) {
+		t.Fatalf("no %q among %q", want, u.calls)
 	}
 }
 
@@ -744,6 +765,65 @@ func TestStartPreparesOpenCode(t *testing.T) {
 	}
 	if modelOf["alice"] != opencode.ProviderID+"/m" || modelOf["bob"] != opencode.ProviderID+"/team-a/devstral" {
 		t.Fatalf("models %v", modelOf)
+	}
+}
+
+// The bridge is pointed at the supervisor's socket, in a folder that only
+// the owner and the bridge's group can enter, and a start whose port
+// another program has taken moves the agent to another (issue #210).
+func TestTheBridgeIsGivenTheSupervisorsSocket(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	r := newRig(t)
+	r.s.Accounts = fakeAccounts{}
+	r.s.Command = nil
+	r.s.Supervisor, r.s.Restrict = "/usr/bin/true", "/usr/bin/true"
+	bin := filepath.Join(t.TempDir(), "opencode")
+	os.WriteFile(bin, nil, 0o755)
+	r.s.Config = &config.Config{Owner: "@o:example.org", Model: config.Model{Endpoint: "https://m.example/v1", Name: "m"},
+		OpenCode: config.OpenCode{Binary: bin}}
+	if resp := r.do(t, Request{Op: "new", Agent: "alice", Folder: r.folder}); !resp.OK {
+		t.Fatal(resp.Error)
+	}
+	a, _ := r.s.readAgent("alice")
+	taken, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(a.Port))
+	if err != nil {
+		t.Skip(err)
+	}
+	defer taken.Close()
+	resp := r.do(t, Request{Op: "start", Agent: "alice"})
+	if !resp.OK || len(resp.Warnings) != 1 || !strings.Contains(resp.Warnings[0], fmt.Sprintf("listens on port %d, which was alice's", a.Port)) {
+		t.Fatalf("start %+v", resp)
+	}
+	moved, _ := r.s.readAgent("alice")
+	if moved.Port == a.Port || moved.Port == 0 {
+		t.Fatalf("its port is %d, and was %d", moved.Port, a.Port)
+	}
+	dir := r.s.serverDir("alice")
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o710 {
+		t.Fatalf("the socket's folder: %v %v", fi, err)
+	}
+	spec := r.e.running[name.Machine("alice")]
+	if !slices.Contains(spec.Binds, box.Bind{Source: dir, Target: box.Server}) {
+		t.Errorf("the folder is not in the box: %+v", spec.Binds)
+	}
+	for _, e := range []string{"SUPERVISOR_SERVER_SOCKET=" + box.Server + "/" + units.ServerSocketName,
+		"SUPERVISOR_BRIDGE_UID=" + strconv.Itoa(os.Getuid()), "SUPERVISOR_PORT=" + strconv.Itoa(moved.Port)} {
+		if !slices.Contains(spec.Env, e) {
+			t.Errorf("no %s among %v", e, spec.Env)
+		}
+	}
+	env, _ := os.ReadFile(filepath.Join(r.s.agentDir("alice"), "bridge.env"))
+	for _, e := range []string{"BRIDGE_OPENCODE_SOCKET=" + filepath.Join(dir, units.ServerSocketName), "127.0.0.1:" + strconv.Itoa(moved.Port)} {
+		if !strings.Contains(string(env), e+"\n") {
+			t.Errorf("no %s in the bridge's settings:\n%s", e, env)
+		}
+	}
+	r.do(t, Request{Op: "stop", Agent: "alice"})
+	r.do(t, Request{Op: "remove", Agent: "alice"})
+	if _, err := os.Stat(dir); err == nil {
+		t.Error("the folder outlives the agent")
 	}
 }
 
@@ -998,11 +1078,11 @@ func TestTheServicesCanReachTheirFolders(t *testing.T) {
 	if err := r.s.setUpServices(context.Background(), *a); err != nil {
 		t.Fatal(err)
 	}
-	copied := filepath.Join(dir, "bridge", "speech-token")
+	copied := filepath.Join(dir, "speech-token")
 	br, _ = os.ReadFile(filepath.Join(dir, "bridge.env"))
 	got, _ := os.ReadFile(copied)
 	fi, _ := os.Stat(copied)
-	if string(got) != "speech-key\n" || fi.Mode().Perm() != 0o400 ||
+	if string(got) != "speech-key\n" || fi.Mode().Perm() != 0o440 ||
 		!strings.Contains(string(br), "BRIDGE_SPEECH_ENDPOINT=https://speech.example/v1\nBRIDGE_SPEECH_MODEL=whisper\nBRIDGE_SPEECH_TOKEN_FILE="+copied+"\n") {
 		t.Errorf("speech settings: key %q %v\n%s", got, fi.Mode(), br)
 	}
@@ -1373,8 +1453,16 @@ func TestTheBridgeIsToldTheAgentsModel(t *testing.T) {
 	if err := r.s.setUpServices(context.Background(), *a); err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := os.ReadFile(env); !strings.Contains(string(b), "BRIDGE_MODEL=team-a/second\n") {
+	if b, _ := os.ReadFile(env); !strings.Contains(string(b), "BRIDGE_MODEL=team-a/second\n") || !strings.Contains(string(b), "BRIDGE_PIN=\n") {
 		t.Fatalf("after the model changed:\n%s", b)
+	}
+	// Its pin too, to name when a turn fails (issue #204).
+	a.Pin = &Pin{Service: OpenRouter, Hosts: []string{"coreweave"}, Precision: "int4"}
+	if err := r.s.setUpServices(context.Background(), *a); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(env); !strings.Contains(string(b), "BRIDGE_PIN=coreweave at int4, through OpenRouter\n") {
+		t.Fatalf("after the pin:\n%s", b)
 	}
 }
 

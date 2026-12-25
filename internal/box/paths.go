@@ -15,6 +15,9 @@ var (
 	SSH = name.RuntimeDir() + "/ssh"
 	// Attach holds the supervisor's socket for attached terminals.
 	Attach = name.RuntimeDir() + "/attach"
+	// Server holds the supervisor's socket through which the bridge
+	// reaches OpenCode.
+	Server = name.RuntimeDir() + "/server"
 	// Terminal is the folder of OpenCode's terminal interface, which an
 	// attached terminal runs: it keeps its preferences there, out of the
 	// agent's reach.

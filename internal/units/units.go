@@ -41,6 +41,12 @@ func SigningDir(agent string) string { return filepath.Join(AgentDir(agent), "si
 // terminals, made by the root service for the owner and bound into the box.
 func AttachDir(agent string) string { return filepath.Join(name.RuntimeDir(), "attach", agent) }
 
+// ServerDir is the folder where an agent's supervisor serves OpenCode to the
+// agent's bridge, and ServerSocketName its socket there.
+func ServerDir(agent string) string { return filepath.Join(name.RuntimeDir(), "server", agent) }
+
+const ServerSocketName = "opencode.sock"
+
 // AttachSocketName is the supervisor's socket in that folder.
 const AttachSocketName = "attach.sock"
 

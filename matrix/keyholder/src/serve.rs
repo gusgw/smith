@@ -452,7 +452,13 @@ pub(crate) async fn run(cfg: Config) -> Result<()> {
                 {
                     Ok(Ok(mut session)) => {
                         log("the bridge connected");
-                        match catch_up_all(&mut holder, &mut session).await {
+                        let caught_up = async {
+                            // What can be delivered now needs no notice.
+                            let untold = holder.store.notices()?;
+                            catch_up_all(&mut holder, &mut session).await?;
+                            holder.tell_again(untold, &mut session).await
+                        };
+                        match caught_up.await {
                             Ok(()) => bridge = Some(session),
                             Err(e) if is_closed(&e) => log("the bridge disconnected"),
                             Err(e) => {

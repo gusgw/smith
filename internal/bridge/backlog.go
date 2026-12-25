@@ -212,9 +212,9 @@ func (b *Bridge) postBacklog(ctx context.Context, p *Pending) {
 		text += fmt.Sprintf(" %d more were too many to keep and are dropped; send them again.", over)
 	}
 	text += fmt.Sprintf("\n\nAnswer \"yes %s\" to pass them on to the agent in order, or \"no %s\" to drop them. Until you answer, new messages wait with them.", p.Code, p.Code)
-	send := khproto.Send{Request: "ask-" + p.Code, Room: p.Room, Body: text}
+	send := khproto.Send{Request: requestID("ask", p), Room: p.Room, Body: text}
 	if posted != "" {
-		send.Request, send.Replaces = fmt.Sprintf("ask-%s-%d-%d", p.Code, n, over), posted
+		send.Request, send.Replaces = requestID(fmt.Sprintf("ask-%d-%d", n, over), p), posted
 	}
 	id, err := b.send(ctx, send)
 	if err != nil {

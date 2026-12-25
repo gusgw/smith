@@ -28,7 +28,8 @@ var (
 // grantedSecrets reads the secrets among an agent's grants: tokens, the
 // secret parts of cloud logins, and the tokens in gh's and glab's settings.
 // One that cannot be read is left out; it could not be given either.
-func grantedSecrets(o box.Owner, all []grants.Grant) []Secret {
+// glab's are read in its copy too, which the box may have refreshed.
+func grantedSecrets(o box.Owner, all []grants.Grant, glabCopy string) []Secret {
 	var out []Secret
 	add := func(name, value string) {
 		if value = strings.TrimSpace(value); value != "" {
@@ -65,11 +66,16 @@ func grantedSecrets(o box.Owner, all []grants.Grant) []Secret {
 				}
 			}
 		case "gh", "glab":
-			dir := filepath.Join(o.Home, toolDirs[g.Kind].dir)
-			for _, f := range []string{"hosts.yml", "config.yml"} {
-				if b, err := readAsOwner(o, filepath.Join(dir, f)); err == nil {
-					for _, m := range toolSecret.FindAllStringSubmatch(string(b), -1) {
-						add("the "+g.Kind+" login", m[2])
+			dirs := []string{filepath.Join(o.Home, toolDirs[g.Kind])}
+			if g.Kind == "glab" {
+				dirs = append(dirs, glabCopy)
+			}
+			for _, dir := range dirs {
+				for _, f := range []string{"hosts.yml", "config.yml"} {
+					if b, err := readAsOwner(o, filepath.Join(dir, f)); err == nil {
+						for _, m := range toolSecret.FindAllStringSubmatch(string(b), -1) {
+							add("the "+g.Kind+" login", m[2])
+						}
 					}
 				}
 			}
@@ -94,7 +100,7 @@ func (s *Server) writeLeakCheck(agent string, o box.Owner, all []grants.Grant) e
 	if err != nil {
 		return err
 	}
-	secrets := grantedSecrets(o, all)
+	secrets := grantedSecrets(o, all, s.glabCopy(agent))
 	if b, err := os.ReadFile(filepath.Join(s.RunDir, "boxes", agent, "secrets", filepath.Base(box.ModelTokenFile))); err == nil {
 		if v := strings.TrimSpace(string(b)); v != "" {
 			secrets = append(secrets, Secret{"the model key", v})
@@ -104,15 +110,5 @@ func (s *Server) writeLeakCheck(agent string, o box.Owner, all []grants.Grant) e
 	if err != nil {
 		return err
 	}
-	path := s.leakCheckFile(agent)
-	tmp := path + ".new"
-	os.Remove(tmp)
-	if err := os.WriteFile(tmp, b, 0o640); err != nil {
-		return err
-	}
-	if err := ownedBy(tmp, 0, bgid, 0o640); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, path)
+	return replaceFile(s.leakCheckFile(agent), b, 0, bgid, 0o640)
 }

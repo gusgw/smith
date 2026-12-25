@@ -8,7 +8,7 @@ use keyholder::protocol::{
     Backend, Closed, FileRef, FromKeyholder, Identity, Message, SendFileRequest, SendOutcome,
     SendRequest, Session, StatusInfo,
 };
-use keyholder::store::{Held, Mark, Replay, Store};
+use keyholder::store::{Held, Mark, Notice as StoredNotice, Replay, Store};
 use matrix_sdk::{
     Client, Room, RoomState,
     attachment::AttachmentConfig,
@@ -135,14 +135,19 @@ impl Backend for Holder {
 }
 
 impl Holder {
-    /// The granted rooms, from the list only the root service writes.
+    /// The granted rooms, from the list only the root service writes; none
+    /// if it cannot be read.
     pub fn granted(&self) -> Vec<OwnedRoomId> {
-        let text = std::fs::read_to_string(&self.cfg.rooms_file).unwrap_or_default();
-        text.lines()
+        self.granted_list().unwrap_or_default()
+    }
+
+    fn granted_list(&self) -> std::io::Result<Vec<OwnedRoomId>> {
+        Ok(std::fs::read_to_string(&self.cfg.rooms_file)?
+            .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .filter_map(|l| RoomId::parse(l).ok())
-            .collect()
+            .collect())
     }
 
     /// Joins granted rooms the owner has invited the agent to, and no other
@@ -187,6 +192,7 @@ impl Holder {
         if self.store.get(&format!("baseline {room_id}"))?.is_none() {
             self.room_changed(&room).await?;
         }
+        let mut old: Vec<String> = Vec::new();
         loop {
             let mark = match self.store.mark(room_id.as_str())? {
                 Some(m) => m,
@@ -234,6 +240,23 @@ impl Holder {
                     }
                     continue;
                 }
+                // The homeserver may show an event again under its own id,
+                // at any time and with any date. What has been dealt with
+                // stays so: an old answer must not answer something new.
+                if matches!(
+                    self.store.outcome(id.as_str())?.as_deref(),
+                    Some("delivered" | "refused" | "lost")
+                ) {
+                    log(format!("passed over {id}, which was dealt with before"));
+                    self.store.set_mark(
+                        room_id.as_str(),
+                        &Mark {
+                            token: mark.token.clone(),
+                            last: Some(id.to_string()),
+                        },
+                    )?;
+                    continue;
+                }
                 let outcome = match self.examine(&room, &raw, &id).await? {
                     Verdict::Deliver {
                         device,
@@ -259,8 +282,15 @@ impl Holder {
                             .hold(room_id.as_str(), id.as_str(), &reason, now())?;
                         "held"
                     }
+                    Verdict::Refuse(reason) if reason == BEFORE_RECOVERY => {
+                        // Often many at once: one notice for all, below.
+                        log(format!("refused {id} in {room_id}: {reason}"));
+                        self.remember(&raw, &id)?;
+                        old.push(id.to_string());
+                        "refused"
+                    }
                     Verdict::Refuse(reason) => {
-                        self.refuse(room_id, &id, &reason, session).await?;
+                        self.refuse(room_id, &raw, &id, &reason, session).await?;
                         "refused"
                     }
                     Verdict::Skip(reason) => {
@@ -297,9 +327,18 @@ impl Holder {
                         last: None,
                     },
                 )?,
-                _ => return Ok(()),
+                _ => break,
             }
         }
+        if let Some(newest) = old.last() {
+            let reason = match old.len() {
+                1 => BEFORE_RECOVERY.to_string(),
+                n => format!("{BEFORE_RECOVERY}, as were the {} before it", n - 1),
+            };
+            self.tell("refused", room_id.as_str(), newest, &reason, session)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Where delivery starts in a newly granted room: just after the agent's
@@ -484,6 +523,25 @@ impl Holder {
         Ok(Some(changes))
     }
 
+    /// Leaves a file for the root service while the owner's identity is not
+    /// the one confirmed: nothing can be said of it in the room, since what
+    /// is said there could be read by whoever made the new one.
+    fn mark_identity(&self, changed: bool) {
+        let path = self.cfg.state_dir.join("identity-changed");
+        if changed == path.exists() {
+            return;
+        }
+        let r = if changed {
+            log("the owner's identity is not the one confirmed by emoji; sending nothing");
+            std::fs::write(&path, "")
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(e) = r {
+            log(format!("{}: {e}", path.display()));
+        }
+    }
+
     /// Records, in a file the root service reads, the rooms the key holder
     /// has stopped acting on, with how each changed and the digest the
     /// owner may accept.
@@ -561,6 +619,17 @@ impl Holder {
         if msgtype.as_deref() == Some("m.key.verification.request") {
             return Verdict::Skip("a verification request, handled by the verify command".into());
         }
+        let ts: i64 = raw
+            .get_field("origin_server_ts")
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        // What was sent before a recovery may have been carried out before
+        // the store was lost, and nothing here remembers. So it is refused
+        // whichever way its key has come.
+        if ts < self.recovered_at_ms {
+            return Verdict::Refuse(BEFORE_RECOVERY.into());
+        }
         let deliver = || Verdict::Deliver {
             device: info
                 .sender_device
@@ -572,11 +641,7 @@ impl Holder {
                 .ok()
                 .flatten()
                 .unwrap_or(Value::Null),
-            ts: raw
-                .get_field("origin_server_ts")
-                .ok()
-                .flatten()
-                .unwrap_or(0),
+            ts,
             file: None,
             vote: vote.clone(),
         };
@@ -596,29 +661,13 @@ impl Holder {
                 // A room key that came from key backup, or was forwarded,
                 // cannot show who sent the message: anyone holding the
                 // backup's public key can add keys to it. Such a message is
-                // never obeyed. One sent before a
-                // recovery is refused; a later one waits, because the owner's
+                // never obeyed. It waits, because the owner's
                 // device sends the key itself once it notices the new device.
-                VerificationLevel::None(DeviceLinkProblem::InsecureSource) => {
-                    let ts: i64 = raw
-                        .get_field("origin_server_ts")
-                        .ok()
-                        .flatten()
-                        .unwrap_or(0);
-                    if ts < self.recovered_at_ms {
-                        Verdict::Refuse(
-                            "its room key came from key backup, which cannot show who sent \
-                             it; the owner can send it again"
-                                .into(),
-                        )
-                    } else {
-                        Verdict::Hold(
-                            "its room key has come only from key backup so far; waiting for \
-                             the owner's device to send it"
-                                .into(),
-                        )
-                    }
-                }
+                VerificationLevel::None(DeviceLinkProblem::InsecureSource) => Verdict::Hold(
+                    "its room key has come only from key backup so far; waiting for \
+                     the owner's device to send it"
+                        .into(),
+                ),
                 VerificationLevel::None(problem) => {
                     Verdict::Hold(format!("the sending device is not known yet: {problem:?}"))
                 }
@@ -676,12 +725,7 @@ impl Holder {
         // The replay table: a room message is identified by its
         // encryption session and its index in that session, which a hostile
         // server cannot change without breaking decryption.
-        let enc: Value = raw.get_field("content")?.unwrap_or(Value::Null);
-        let megolm = enc["session_id"].as_str().unwrap_or_default().to_string();
-        let index = enc["ciphertext"]
-            .as_str()
-            .and_then(|c| vodozemac::megolm::MegolmMessage::from_base64(c).ok())
-            .map(|m| m.message_index());
+        let place = place_in_session(raw);
         // A message refused here leaves no file behind: a homeserver that
         // replays a file's message many times must not fill the disk.
         let discard = |file: &Option<FileRef>| {
@@ -689,11 +733,12 @@ impl Holder {
                 let _ = std::fs::remove_file(&f.path);
             }
         };
-        let Some(index) = index.filter(|_| !megolm.is_empty()) else {
+        let Some((megolm, index)) = place else {
             discard(&what.file);
             return self
                 .refuse(
                     room.room_id(),
+                    raw,
                     id,
                     "the message has no readable session",
                     session,
@@ -707,6 +752,7 @@ impl Holder {
             return self
                 .refuse(
                     room.room_id(),
+                    raw,
                     id,
                     &format!("replay of {first_event}"),
                     session,
@@ -732,27 +778,69 @@ impl Holder {
     async fn refuse<W: AsyncWrite + Unpin>(
         &mut self,
         room: &RoomId,
+        raw: &Raw<AnyTimelineEvent>,
         id: &OwnedEventId,
         reason: &str,
         session: &mut Session<W>,
     ) -> Result<()> {
         log(format!("refused {id} in {room}: {reason}"));
-        session
-            .notify(&FromKeyholder::Refused {
-                room: room.to_string(),
-                event_id: id.to_string(),
-                reason: reason.to_string(),
-            })
-            .await?;
+        self.remember(raw, id)?;
+        self.tell("refused", room.as_str(), id.as_str(), reason, session)
+            .await
+    }
+
+    /// Records a message that will not be delivered in the replay table, as
+    /// a delivered one is, so that it is not delivered either when the
+    /// homeserver shows it again as another event: the owner has been told
+    /// that it was not passed on, and may have sent it again.
+    fn remember(&self, raw: &Raw<AnyTimelineEvent>, id: &OwnedEventId) -> Result<()> {
+        if let Some((megolm, index)) = place_in_session(raw) {
+            self.store.check_replay(&megolm, index, id.as_str())?;
+        }
         Ok(())
     }
 
-    /// Sends a reply. The request id becomes the transaction id, so a retried
-    /// send posts once; a request older than the homeserver keeps
-    /// transaction ids is never resent.
+    /// Tells the owner something of a message, through the bridge. The
+    /// notice is kept until the bridge has posted it, and given again at
+    /// each connection until then (tell_again).
+    async fn tell<W: AsyncWrite + Unpin>(
+        &mut self,
+        kind: &str,
+        room: &str,
+        event_id: &str,
+        reason: &str,
+        session: &mut Session<W>,
+    ) -> Result<()> {
+        let n = StoredNotice {
+            kind: kind.into(),
+            room: room.into(),
+            event_id: event_id.into(),
+            reason: reason.into(),
+        };
+        self.store.add_notice(&n)?;
+        session.notify(&report(n)).await?;
+        Ok(())
+    }
+
+    /// Gives the bridge again those of these notices that still hold and
+    /// that it has not posted.
+    pub async fn tell_again<W: AsyncWrite + Unpin>(
+        &mut self,
+        untold: Vec<StoredNotice>,
+        session: &mut Session<W>,
+    ) -> Result<()> {
+        let still = self.store.notices()?;
+        for n in untold.into_iter().filter(|n| still.contains(n)) {
+            session.notify(&report(n)).await?;
+        }
+        Ok(())
+    }
+
     /// What every send checks first: the request id, that the room is
-    /// granted and has not changed, and whether this request was already
-    /// sent or is too old to send again safely.
+    /// granted, whether this request was already sent or is too old to send
+    /// again safely, and who could read it. That last must be known to be
+    /// right, not only not known to be wrong: a check that cannot be made
+    /// stops the send, to be tried again.
     async fn ready(&mut self, request: &str, room: &str) -> Result<Ready, (String, bool)> {
         let fail = |reason: &str, retry: bool| Err((reason.to_string(), retry));
         if request.is_empty() || request.len() > 200 {
@@ -769,25 +857,71 @@ impl Holder {
             .send_record(request, room, now())
             .map_err(|e| (format!("the key holder's records: {e}"), true))?;
         if let Some(event_id) = done {
+            self.store
+                .notice_posted(request)
+                .map_err(|e| (format!("the key holder's records: {e}"), true))?;
             return Ok(Ready::Done(event_id));
-        }
-        if let Some(room) = self.client.get_room(&room_id)
-            && let Ok(Some(changes)) = self.room_changed(&room).await
-        {
-            return fail(
-                &format!(
-                    "the room has changed ({changes}); the owner must accept the change at the terminal"
-                ),
-                false,
-            );
         }
         if !resend_allowed(first_tried, now(), self.cfg.send_window) {
             return fail("too old to resend safely", false);
         }
-        match self.client.get_room(&room_id) {
-            Some(room) => Ok(Ready::Room(room)),
-            None => fail("the agent is not in the room", false),
+        let Some(room) = self.client.get_room(&room_id) else {
+            return fail("the agent is not in the room", false);
+        };
+        match self.room_changed(&room).await {
+            Ok(None) => {}
+            Ok(Some(changes)) => {
+                return fail(
+                    &format!(
+                        "the room has changed ({changes}); the owner must accept the change at the terminal"
+                    ),
+                    false,
+                );
+            }
+            Err(e) => return fail(&format!("the room could not be checked: {e}"), true),
         }
+        // The library sends in the clear to a room that is not encrypted,
+        // and believes the homeserver about that.
+        match room.latest_encryption_state().await {
+            Ok(state) if state.is_encrypted() => {}
+            Ok(_) => {
+                return fail(
+                    "the room is not encrypted, and nothing is sent in the clear",
+                    false,
+                );
+            }
+            Err(e) => {
+                return fail(
+                    &format!("whether the room is encrypted could not be checked: {e}"),
+                    true,
+                );
+            }
+        }
+        // The owner's identity as the owner confirmed it by emoji. After a
+        // comparison that failed, or was broken off, the library would
+        // encrypt to an identity that nobody has confirmed.
+        match self
+            .client
+            .encryption()
+            .get_user_identity(&self.owner)
+            .await
+        {
+            Ok(Some(identity)) if identity.is_verified() => self.mark_identity(false),
+            Ok(_) => {
+                self.mark_identity(true);
+                return fail(
+                    "the owner's identity is not the one confirmed by emoji; the owner must compare emoji with the agent again",
+                    false,
+                );
+            }
+            Err(e) => {
+                return fail(
+                    &format!("the owner's identity could not be checked: {e}"),
+                    true,
+                );
+            }
+        }
+        Ok(Ready::Room(room))
     }
 
     /// Posts a file the bridge has left in the key holder's folder for
@@ -842,6 +976,9 @@ impl Holder {
         }
     }
 
+    /// Sends a message, a poll or a poll's end. The request id becomes the
+    /// transaction id, so a retried send posts once; a request older than
+    /// the homeserver keeps transaction ids is never resent.
     async fn try_send(&mut self, r: &SendRequest) -> Result<String, (String, bool)> {
         let fail = |reason: &str, retry: bool| Err((reason.to_string(), retry));
         let room = match self.ready(&r.request, &r.room).await? {
@@ -899,6 +1036,7 @@ impl Holder {
                 let event_id = resp.response.event_id.to_string();
                 self.store
                     .send_done(&r.request, &event_id)
+                    .and_then(|()| self.store.notice_posted(&r.request))
                     .map_err(|e| (format!("the key holder's records: {e}"), true))?;
                 Ok(event_id)
             }
@@ -928,6 +1066,14 @@ impl Holder {
         ) else {
             return self.store.release(&h.event_id);
         };
+        // A room that the owner has revoked gives the agent nothing more.
+        // Not when the list cannot be read, which is not a revoke.
+        if self.granted_list().is_ok_and(|g| !g.contains(&room_id)) {
+            log(format!("let go of {id}: {room_id} is no longer granted"));
+            self.store
+                .set_examined(&h.room, &h.event_id, "skipped", now())?;
+            return self.store.release(&h.event_id);
+        }
         let Some(room) = self.client.get_room(&room_id) else {
             return Ok(());
         };
@@ -967,7 +1113,7 @@ impl Holder {
                 self.store.release(&h.event_id)
             }
             Verdict::Refuse(reason) => {
-                self.refuse(&room_id, &id, &reason, session).await?;
+                self.refuse(&room_id, &raw, &id, &reason, session).await?;
                 self.store
                     .set_examined(&h.room, &h.event_id, "refused", now())?;
                 self.store.release(&h.event_id)
@@ -982,16 +1128,13 @@ impl Holder {
                 let age = now() - h.first_seen;
                 if age > self.cfg.give_up {
                     log(format!("lost {id}: {reason}"));
+                    self.remember(&raw, &id)?;
                     self.store
                         .set_examined(&h.room, &h.event_id, "lost", now())?;
-                    session
-                        .notify(&FromKeyholder::Lost {
-                            room: room_id.to_string(),
-                            event_id: id.to_string(),
-                            reason,
-                        })
-                        .await?;
-                    return self.store.release(&h.event_id);
+                    self.store.release(&h.event_id)?;
+                    return self
+                        .tell("lost", &h.room, &h.event_id, &reason, session)
+                        .await;
                 }
                 if reason != h.reason {
                     log(format!("{id} still held: {reason}"));
@@ -999,18 +1142,52 @@ impl Holder {
                 self.store
                     .hold(&h.room, &h.event_id, &reason, h.first_seen)?;
                 if age >= self.cfg.hold_alert && !h.told {
-                    session
-                        .notify(&FromKeyholder::Held {
-                            room: room_id.to_string(),
-                            event_id: id.to_string(),
-                            reason,
-                        })
-                        .await?;
                     self.store.set_told(&h.event_id)?;
+                    return self
+                        .tell("held", &h.room, &h.event_id, &reason, session)
+                        .await;
                 }
                 Ok(())
             }
         }
+    }
+}
+
+/// Why a message from before a recovery is not obeyed.
+const BEFORE_RECOVERY: &str = "it was sent before the agent was recovered or made again, and may \
+                               have been dealt with already; the owner can send it again";
+
+/// Where a room message stands in its encryption session: the session and
+/// the index, which a hostile server cannot change without breaking the
+/// decryption, and which can be read without the key.
+fn place_in_session(raw: &Raw<AnyTimelineEvent>) -> Option<(String, u32)> {
+    let enc: Value = raw.get_field("content").ok().flatten()?;
+    let session = enc["session_id"].as_str().filter(|s| !s.is_empty())?;
+    let index = vodozemac::megolm::MegolmMessage::from_base64(enc["ciphertext"].as_str()?)
+        .ok()?
+        .message_index();
+    Some((session.to_string(), index))
+}
+
+/// A notice as the bridge is given it.
+fn report(n: StoredNotice) -> FromKeyholder {
+    let (room, event_id, reason) = (n.room, n.event_id, n.reason);
+    match n.kind.as_str() {
+        "held" => FromKeyholder::Held {
+            room,
+            event_id,
+            reason,
+        },
+        "lost" => FromKeyholder::Lost {
+            room,
+            event_id,
+            reason,
+        },
+        _ => FromKeyholder::Refused {
+            room,
+            event_id,
+            reason,
+        },
     }
 }
 

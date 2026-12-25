@@ -10,7 +10,7 @@ import (
 	"smith/internal/box"
 )
 
-// fakeSystemd stands in for systemd-run, systemctl, machinectl and nsenter.
+// fakeSystemd stands in for systemd-run, systemctl, machinectl and the engine's own runs in a box.
 type fakeSystemd struct {
 	calls   [][]string
 	running map[string]bool
@@ -68,7 +68,7 @@ func TestStartRefusesABoxThatRuns(t *testing.T) {
 
 func TestBindAndUnbind(t *testing.T) {
 	f := &fakeSystemd{running: map[string]bool{"m.alice": true}}
-	n := Nspawn{R: f}
+	n := Nspawn{R: f, Self: "/lib/x"}
 	ctx := context.Background()
 	if err := n.Bind(ctx, "m.alice", "/srv/data", "/home/a/data", true); err != nil {
 		t.Fatal(err)
@@ -78,8 +78,11 @@ func TestBindAndUnbind(t *testing.T) {
 	}
 	want := [][]string{
 		{"machinectl", "bind", "--mkdir", "--read-only", "m.alice", "/srv/data", "/home/a/data"},
+		// Parted from the host's own mount.
 		{"machinectl", "show", "m.alice", "-p", "Leader", "--value"},
-		{"nsenter", "-t", "4242", "-m", "--", "umount", "/home/a/data"},
+		{"/lib/x", InBoxCommand, "4242", "part", "/home/a/data"},
+		{"machinectl", "show", "m.alice", "-p", "Leader", "--value"},
+		{"/lib/x", InBoxCommand, "4242", "unmount", "/home/a/data"},
 	}
 	for i, w := range want {
 		if !slices.Equal(f.calls[i], w) {

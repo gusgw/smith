@@ -44,6 +44,9 @@ func (b *Bridge) Serve(ctx context.Context, kh *KeyHolder, events <-chan Event) 
 				go b.CatchUp(ctx)
 			case "turn_ended":
 				b.TurnEnded(ctx)
+				if e.Outcome == "failed" {
+					b.TurnFailed(ctx)
+				}
 				cause := requestsChanged
 				if e.Outcome == "interrupted" {
 					cause = turnStopped
