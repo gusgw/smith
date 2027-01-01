@@ -33,7 +33,7 @@ type Hub struct {
 	calls   map[string]Up    // tools that wait for their result
 	asking  map[string]*peer // hooks that wait for a decision
 	open    int64            // the report that Claude Code listens; 0 if it does not
-	bridge  *peer
+	bridge  *outside
 	inside  *peer
 }
 
@@ -216,11 +216,8 @@ func (h *Hub) report(u Up) int64 {
 	if len(h.waiting) > most {
 		h.waiting = h.waiting[len(h.waiting)-most:]
 	}
-	b := h.bridge
+	h.bridge.tell(u) // told again at the next connection if it fails
 	h.mu.Unlock()
-	if b != nil {
-		b.send(u) // told again at the next connection if it fails
-	}
 	return u.N
 }
 
@@ -231,49 +228,83 @@ func (h *Hub) call(c Call) {
 	h.n++
 	u := Up{Run: h.run, N: h.n, Kind: Called, Call: &c}
 	h.calls[c.ID] = u
-	b := h.bridge
+	h.bridge.tell(u)
 	h.mu.Unlock()
-	if b != nil {
-		b.send(u)
+}
+
+// outside is a connection of the bridge's. What it is told is put in a queue
+// while the hub's lock is held, and sent by one writer, so that it arrives in
+// the order of its numbers: the bridge takes a number that is not above the
+// last for one that it has seen. So nothing in the box waits for the bridge.
+type outside struct {
+	peer
+	queue []Up          // guarded by Hub.mu
+	more  chan struct{} // holds one sign that the queue has grown
+	done  chan struct{} // closed when the connection has ended
+}
+
+// tell queues a report for the bridge, if there is one. The caller holds the
+// hub's lock.
+func (o *outside) tell(u ...Up) {
+	if o == nil {
+		return
+	}
+	o.queue = append(o.queue, u...)
+	select {
+	case o.more <- struct{}{}:
+	default:
+	}
+}
+
+// write sends what is queued for the bridge, until the connection ends.
+func (h *Hub) write(o *outside) {
+	for {
+		h.mu.Lock()
+		queue := o.queue
+		o.queue = nil
+		h.mu.Unlock()
+		for _, u := range queue {
+			if o.send(u) != nil {
+				o.c.Close()
+				return
+			}
+		}
+		if len(queue) > 0 {
+			continue
+		}
+		select {
+		case <-o.more:
+		case <-o.done:
+			return
+		}
 	}
 }
 
 func (h *Hub) serveBridge(c net.Conn) {
-	p := &peer{c: c}
+	o := &outside{peer: peer{c: c}, more: make(chan struct{}, 1), done: make(chan struct{})}
 	h.mu.Lock()
 	if h.bridge != nil {
 		h.bridge.c.Close()
 	}
-	h.bridge = p
-	// A hello, and then in order all that it has not seen. Nothing new is
-	// told in between, since a report takes h.mu.
-	first := []Up{{Kind: Hello, Run: h.run, N: h.n, Open: h.open}}
-	first = append(first, h.waiting...)
+	h.bridge = o
+	// A hello, and then in order all that it has not seen.
+	o.tell(Up{Kind: Hello, Run: h.run, N: h.n, Open: h.open})
+	o.tell(h.waiting...)
 	for _, u := range h.calls {
-		first = append(first, u)
+		o.tell(u)
 	}
-	p.mu.Lock()
 	h.mu.Unlock()
-	c.SetWriteDeadline(time.Now().Add(writeWait))
-	var err error
-	for _, u := range first {
-		b, _ := line(u)
-		if _, err = c.Write(b); err != nil {
-			break
+	go h.write(o)
+	sc := lines(c)
+	for sc.Scan() {
+		var d Down
+		if json.Unmarshal(sc.Bytes(), &d) == nil {
+			h.obey(d)
 		}
 	}
-	p.mu.Unlock()
-	if err == nil {
-		sc := lines(c)
-		for sc.Scan() {
-			var d Down
-			if json.Unmarshal(sc.Bytes(), &d) == nil {
-				h.obey(d)
-			}
-		}
-	}
+	close(o.done)
 	h.mu.Lock()
-	if h.bridge == p {
+	if h.bridge == o {
 		h.bridge = nil
 	}
 	h.mu.Unlock()

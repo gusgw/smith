@@ -179,7 +179,10 @@ func TestTwoTerminalsShareOneProgram(t *testing.T) {
 // as the terminal that was attached or resized last.
 func TestAnArrivingTerminalMakesTheProgramDrawAgain(t *testing.T) {
 	term, sock := served(t, "")
-	start(t, term, `trap 'echo "drawn for $(stty size)"' WINCH; echo ready; while :; do sleep 0.05; done`)
+	// The signal is only noted where it arrives: the shell can miss one that
+	// comes while it still deals with the last.
+	start(t, term, `trap 'changed=1' WINCH; echo ready
+while :; do [ -n "$changed" ] && { changed=; echo "drawn for $(stty size)"; }; sleep 0.05; done`)
 	time.Sleep(300 * time.Millisecond)
 	same := join(t, sock, 24, 80)
 	same.until("drawn for 24 80")

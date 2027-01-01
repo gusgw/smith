@@ -635,8 +635,24 @@ func (c *Claude) Prompt(_ context.Context, eventID, text string, steer bool) err
 	return nil
 }
 
+// reachWait is how long an answer, or a stop, waits for the way to Claude Code
+// to open: the bridge may just have been started.
+const reachWait = 10 * time.Second
+
+func (c *Claude) reach(ctx context.Context) {
+	for end := time.Now().Add(reachWait); time.Now().Before(end) && ctx.Err() == nil; time.Sleep(20 * time.Millisecond) {
+		c.mu.Lock()
+		there := c.conn != nil
+		c.mu.Unlock()
+		if there {
+			return
+		}
+	}
+}
+
 // Interrupt stops the turn that runs, as Esc at the terminal does.
-func (c *Claude) Interrupt(context.Context) error {
+func (c *Claude) Interrupt(ctx context.Context) error {
+	c.reach(ctx)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.running() == nil {
@@ -656,7 +672,8 @@ func (c *Claude) Pending(context.Context) ([]Request, error) {
 }
 
 // answer gives a decision on something that waits.
-func (c *Claude) answer(id string, decide func(claudeAsked) (*channel.Decision, error)) error {
+func (c *Claude) answer(ctx context.Context, id string, decide func(claudeAsked) (*channel.Decision, error)) error {
+	c.reach(ctx)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	i := slices.IndexFunc(c.r.Asked, func(a claudeAsked) bool { return a.ID == id })
@@ -680,8 +697,8 @@ func (c *Claude) answer(id string, decide func(claudeAsked) (*channel.Decision, 
 	return nil
 }
 
-func (c *Claude) Allow(_ context.Context, id string) error {
-	return c.answer(id, func(a claudeAsked) (*channel.Decision, error) {
+func (c *Claude) Allow(ctx context.Context, id string) error {
+	return c.answer(ctx, id, func(a claudeAsked) (*channel.Decision, error) {
 		d := &channel.Decision{Behavior: "allow"}
 		if a.Tool == "ExitPlanMode" {
 			d.Input = a.Input // without it, the terminal still waits
@@ -690,8 +707,8 @@ func (c *Claude) Allow(_ context.Context, id string) error {
 	})
 }
 
-func (c *Claude) Refuse(_ context.Context, id, reason string) error {
-	return c.answer(id, func(claudeAsked) (*channel.Decision, error) {
+func (c *Claude) Refuse(ctx context.Context, id, reason string) error {
+	return c.answer(ctx, id, func(claudeAsked) (*channel.Decision, error) {
 		return &channel.Decision{Behavior: "deny", Message: "Refused from the Matrix room: " + reason}, nil
 	})
 }
@@ -701,8 +718,8 @@ func (c *Claude) Cancel(ctx context.Context, id, message string) error {
 }
 
 // Answer answers a question: its input goes back with the answers in it.
-func (c *Claude) Answer(_ context.Context, id string, answers map[string]any) error {
-	return c.answer(id, func(a claudeAsked) (*channel.Decision, error) {
+func (c *Claude) Answer(ctx context.Context, id string, answers map[string]any) error {
+	return c.answer(ctx, id, func(a claudeAsked) (*channel.Decision, error) {
 		var in map[string]json.RawMessage
 		if err := json.Unmarshal(a.Input, &in); err != nil {
 			return nil, err

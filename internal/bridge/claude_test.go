@@ -573,6 +573,9 @@ func TestABridgeThatRestartsMissesNothing(t *testing.T) {
 	r.stop()
 	r.begin(t)
 	r.say(t, "yes "+code)
+	if r.said("Answering " + code + " failed") {
+		t.Errorf("the room is told: %q", r.bodies()[len(r.bodies())-1])
+	}
 	if got, _, _ := h.decided(); got != "allow" {
 		t.Errorf("after a second restart: %q", got)
 	}
