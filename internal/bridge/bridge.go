@@ -41,6 +41,7 @@ type Config struct {
 	Owner     string // the owner's Matrix id
 	Directory string // the agent's working folder in the box
 	Pin       string // the hosts its model is pinned to, in words, if any
+	Program   string // what the agent runs, such as OpenCode
 	// AllowsFile holds the owner's standing permissions, one ACTION:PATTERN
 	// per line, written by the root service when an allow grant changes.
 	AllowsFile string
@@ -153,6 +154,9 @@ type Bridge struct {
 func New(cfg Config, agent Agent, state *State, records *Records) *Bridge {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
+	}
+	if cfg.Program == "" {
+		cfg.Program = "OpenCode"
 	}
 	return &Bridge{cfg: cfg, agent: agent, state: state, judge: AskOwner, records: records, toolsUp: make(chan struct{}),
 		active: cfg.Now()}
@@ -364,8 +368,21 @@ func (b *Bridge) waitAdmitted(ctx context.Context) {
 
 // Parked explains what OpenCode does after a stop: messages queued behind
 // the stopped turn wait for the owner's next message, as OpenCode's
-// session/execution.ts does.
-const Parked = "Any messages you sent while it was busy wait until you write again."
+// session/execution.ts does. NotParked is what Claude Code does.
+const (
+	Parked    = "Any messages you sent while it was busy wait until you write again."
+	NotParked = "It now takes up any messages you sent while it was busy."
+)
+
+func (b *Bridge) parked() string {
+	if b.claude() {
+		return NotParked
+	}
+	return Parked
+}
+
+// claude reports whether the agent runs Claude Code.
+func (b *Bridge) claude() bool { _, ok := b.agent.(*Claude); return ok }
 
 // MaxRepeats is how many identical replies are held back before the
 // agent's turn is stopped.
@@ -424,7 +441,7 @@ func (b *Bridge) command(ctx context.Context, m *khproto.Message, body string) (
 			b.mu.Lock()
 			b.stopped = b.cfg.Now()
 			b.mu.Unlock()
-			reply("Stopped the agent's current turn. " + Parked)
+			reply("Stopped the agent's current turn. " + b.parked())
 		}
 		return true, nil
 	case len(text) > 5 && strings.EqualFold(text[:5], "!now "):
@@ -643,7 +660,8 @@ func (b *Bridge) reconcile(ctx context.Context, cause string) error {
 	for _, p := range gone {
 		outcome := "no longer waiting: answered at the terminal, or cancelled"
 		switch {
-		case refusal.code != "" && b.cfg.Now().Sub(refusal.at) < time.Minute:
+		// OpenCode refuses with one request all that wait; Claude Code does not.
+		case refusal.code != "" && !b.claude() && b.cfg.Now().Sub(refusal.at) < time.Minute:
 			outcome = "refused together with " + refusal.code
 		case cause == turnStopped:
 			outcome = "withdrawn: the agent's turn was stopped"
@@ -783,7 +801,7 @@ func (b *Bridge) requestText(p *Pending, r Request) (string, string) {
 		return t.String(), h.String()
 	}
 	what := map[string]string{"shell": "run a command", "read": "read a file", "edit": "change a file",
-		"external_directory": "work outside its folder", "webfetch": "fetch a web page"}[r.Action]
+		"external_directory": "work outside its folder", "webfetch": "fetch a web page", "plan": "carry out its plan"}[r.Action]
 	if what == "" {
 		what = "use " + r.Action
 	}
@@ -1090,7 +1108,7 @@ func (b *Bridge) ReplyTool() opencode.Tool {
 						defer cancel()
 						b.agent.Interrupt(ctx)
 						b.say(ctx, "", randomID("repeat-"), fmt.Sprintf(
-							"(The agent kept sending the same reply, so its turn was stopped after %d repeats were held back. %s)", MaxRepeats, Parked))
+							"(The agent kept sending the same reply, so its turn was stopped after %d repeats were held back. %s)", MaxRepeats, b.parked()))
 					}()
 				}
 				return "Not sent: you already sent exactly this message to this room in answer to the same message of the owner's. Do not send it again.", nil

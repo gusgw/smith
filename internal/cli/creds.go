@@ -47,6 +47,7 @@ func agentGrants(e *Env, agent string) ([]creds.State, error) {
 		return nil, err
 	}
 	env.SigningPublic = func() (string, error) { return signing.PublicLine(e.signingDir(agent)) }
+	env.ClaudeDir = e.claudeDir(agent)
 	var out []creds.State
 	for _, g := range resp.Grants {
 		kind, value, _ := strings.Cut(g, "=")

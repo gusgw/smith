@@ -10,9 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
+
+	"smith/internal/restrict"
 )
 
 // Config is the installation's settings.
@@ -129,6 +132,9 @@ func (c *Config) Check() Problems {
 		p = append(p, fmt.Sprintf("model.endpoint %q is not an http or https address", c.Model.Endpoint))
 	} else if !strings.HasSuffix(strings.TrimRight(c.Model.Endpoint, "/"), "/v1") {
 		p = append(p, fmt.Sprintf("model.endpoint %q should end in /v1, the OpenAI-compatible base", c.Model.Endpoint))
+	} else if port := agentsPort(c.Model.Endpoint); port != 0 {
+		p = append(p, fmt.Sprintf("model.endpoint %q is on port %d, which no agent can reach: ports %d to %d are kept for the agents themselves; "+
+			"have the endpoint listen on another port", c.Model.Endpoint, port, restrict.FirstPort, restrict.LastPort))
 	}
 	p = append(p, tokenFile("model.token_file", c.Model.TokenFile)...)
 	if c.OpenCode.Version == "" {
@@ -207,6 +213,20 @@ func (c *Config) Optional() string {
 		fmt.Fprintf(&t, "\n[speech]\nendpoint = %q\nmodel = %q\ntoken_file = %q\n", c.Speech.Endpoint, c.Speech.Model, c.Speech.TokenFile)
 	}
 	return t.String()
+}
+
+// agentsPort returns the address's port if it is one of those kept for the
+// agents' own servers, to which nothing in a box may connect, on this
+// machine or any other, and 0 if it is not.
+func agentsPort(s string) int {
+	u, err := url.Parse(s)
+	if err != nil {
+		return 0
+	}
+	if port, err := strconv.Atoi(u.Port()); err == nil && port >= restrict.FirstPort && port <= restrict.LastPort {
+		return port
+	}
+	return 0
 }
 
 func httpURL(s string) bool {

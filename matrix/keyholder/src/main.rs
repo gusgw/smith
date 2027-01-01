@@ -17,6 +17,16 @@
 //!                                (password, then the recovery key, on
 //!                                standard input) and restore the keys
 //!   devices                      list the account's devices as JSON lines
+//!   others                       sign out every other device of the account
+//!                                (password on standard input), as when the
+//!                                agent has moved to this machine
+//!   seal SHA256                  seal the archive of that digest with the
+//!                                agent's identity, offline
+//!   rooms                        the granted rooms' states as the owner
+//!                                accepted them, offline
+//!   adopt                        take those states over, from standard
+//!                                input, for rooms not yet seen
+//!   logout                       sign this device out
 //!   whoami                       the account, device and owner, offline
 //!   invites OWNER                list the agent's invitations as JSON lines
 //!   verify OWNER                 join the granted room and compare emoji
@@ -26,17 +36,19 @@
 //! Settings come from the environment, which the service unit sets:
 //! KEYHOLDER_STATE_DIR, KEYHOLDER_HOMESERVER, KEYHOLDER_SOCKET (unless
 //! systemd passes the socket), KEYHOLDER_BRIDGE_UID, KEYHOLDER_ROOMS_FILE,
+//! KEYHOLDER_ACCEPTED_FILE, KEYHOLDER_IDENTITY_FILE,
 //! KEYHOLDER_PASSPHRASE_FILE (or the systemd credential "passphrase"), and the
 //! tuning values read in `Config::from_env`.
 
 // matrix-sdk's futures are deep; its documentation asks for this. Rust
 // 1.97 cannot prove that they may move between threads without it, though
-// later releases can (issue #201).
+// later releases can.
 #![recursion_limit = "256"]
 
 mod audit;
 mod files;
 mod holder;
+mod moving;
 mod serve;
 mod setup;
 mod watch;
@@ -47,7 +59,10 @@ use matrix_sdk::{
     Client,
     authentication::matrix::MatrixSession,
     encryption::{BackupDownloadStrategy, EncryptionSettings, recovery::RecoveryError},
-    ruma::UserId,
+    ruma::{
+        DeviceId, OwnedDeviceId, UserId,
+        api::{client::uiaa, error::ErrorKind},
+    },
 };
 use matrix_sdk_base::crypto::{CollectStrategy, DecryptionSettings, TrustRequirement};
 use serde_json::json;
@@ -127,6 +142,9 @@ pub(crate) struct Config {
     pub rooms_file: PathBuf,
     /// Room changes the owner has accepted, written by the root service.
     pub accepted_file: PathBuf,
+    /// The owner's identity as another agent on this machine confirmed it by
+    /// emoji, written by the root service (Holder::settle_identity).
+    pub identity_file: PathBuf,
     pub socket: Option<PathBuf>,
     pub bridge_uid: Option<u32>,
     pub trust: TrustMode,
@@ -207,6 +225,9 @@ impl Config {
             accepted_file: env::var("KEYHOLDER_ACCEPTED_FILE")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| state_dir.join("accepted")),
+            identity_file: env::var("KEYHOLDER_IDENTITY_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| state_dir.join("identity")),
             socket: env::var("KEYHOLDER_SOCKET").ok().map(PathBuf::from),
             bridge_uid: match env::var("KEYHOLDER_BRIDGE_UID") {
                 Ok(v) => Some(v.parse().map_err(|_| {
@@ -298,7 +319,7 @@ pub(crate) async fn restore(cfg: &Config, store: &Store) -> Result<Client> {
     Ok(client)
 }
 
-fn read_stdin_line() -> Result<String> {
+pub(crate) fn read_stdin_line() -> Result<String> {
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
@@ -539,7 +560,10 @@ fn finish_recovery(store: &Store, owner: &str, session: &MatrixSession) -> Resul
 
 /// Signs the agent's device out of the homeserver, as when the agent is
 /// removed, so that no dead device is left on its account. It needs no
-/// password: the device signs itself out with its own session.
+/// password: the device signs itself out with its own session. A device
+/// that the homeserver no longer knows is signed out already, as when the
+/// agent has moved to another machine, whose new device signed this one
+/// out.
 async fn logout(cfg: &Config) -> Result<()> {
     let store = open_store(cfg)?;
     if store.get("session")?.is_none() {
@@ -547,18 +571,93 @@ async fn logout(cfg: &Config) -> Result<()> {
         return Ok(());
     }
     let client = restore(cfg, &store).await?;
-    client
-        .matrix_auth()
-        .logout()
-        .await
-        .context("signing the device out")?;
-    println!("{}", json!({"logged_out": true}));
+    match client.matrix_auth().logout().await {
+        Ok(_) => println!("{}", json!({"logged_out": true})),
+        Err(e)
+            if matches!(
+                e.client_api_error_kind(),
+                Some(ErrorKind::UnknownToken { .. })
+            ) =>
+        {
+            println!("{}", json!({"logged_out": true, "already": true}))
+        }
+        Err(e) => return Err(e).context("signing the device out"),
+    }
     Ok(())
+}
+
+/// The account's devices but this one, as the homeserver lists them.
+async fn other_devices(client: &Client, own: &DeviceId) -> Result<Vec<OwnedDeviceId>> {
+    let all = client.devices().await?.devices;
+    Ok(all
+        .into_iter()
+        .map(|d| d.device_id)
+        .filter(|d| d != own)
+        .collect())
+}
+
+/// Signs out every other device of the agent's account, with the account's
+/// password from standard input, which the homeserver asks for again
+/// before it deletes a device. An agent's account is used for nothing but
+/// the agent, so any other device is an older copy of it: one left on the
+/// machine it moved from, or brought back from a backup of that machine, or
+/// made by importing the same archive twice. Once signed out, no such copy
+/// can read a message or send one, and its key holder stops for good.
+async fn sign_out_others(cfg: &Config) -> Result<()> {
+    let password = read_stdin_line()?;
+    let store = open_store(cfg)?;
+    let client = restore(cfg, &store).await?;
+    let (Some(own), Some(user)) = (client.device_id(), client.user_id()) else {
+        bail!("not logged in");
+    };
+    let (own, user) = (own.to_owned(), user.to_owned());
+    let found = other_devices(&client, &own).await?;
+    let mut failed = None;
+    if !found.is_empty() {
+        // The first request is always refused, with the session to answer
+        // in; the second carries the password. A homeserver that asks
+        // again after that has not taken the password.
+        if let Err(e) = client.delete_devices(&found, None).await {
+            let auth = e.as_uiaa_response().map(|info| {
+                let mut auth = uiaa::Password::new(
+                    uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(user.to_string())),
+                    password,
+                );
+                auth.session = info.session.clone();
+                uiaa::AuthData::Password(auth)
+            });
+            failed = match auth {
+                None => Some(anyhow!(e)),
+                Some(auth) => match client.delete_devices(&found, Some(auth)).await {
+                    Ok(_) => None,
+                    Err(e) if e.as_uiaa_response().is_some() => Some(anyhow!(
+                        "the homeserver did not accept the account's password for this"
+                    )),
+                    Err(e) => Some(anyhow!(e)),
+                },
+            };
+        }
+    }
+    // The homeserver's own list says whether they are gone.
+    let left = other_devices(&client, &own).await?;
+    println!(
+        "{}",
+        json!({"others": found, "left": left, "signed_out": left.is_empty()})
+    );
+    match (left.is_empty(), failed) {
+        (true, _) => Ok(()),
+        (false, Some(e)) => Err(e.context("signing out the account's other devices")),
+        (false, None) => bail!("the homeserver still lists the account's other devices"),
+    }
 }
 
 /// Reports the account, the device and the recorded owner, if any, without
 /// reaching the homeserver, so that the command line can resume an
 /// interrupted set-up. A login that was cut short is not reported as one.
+/// Where the store keeps the public master key of the owner's identity that
+/// this agent has confirmed.
+pub(crate) const CONFIRMED: &str = "owner identity";
+
 fn whoami(cfg: &Config) -> Result<()> {
     let store = open_store(cfg)?;
     let session: Option<MatrixSession> = store
@@ -573,6 +672,9 @@ fn whoami(cfg: &Config) -> Result<()> {
             "user_id": session.as_ref().map(|s| s.meta.user_id.to_string()),
             "device_id": session.as_ref().map(|s| s.meta.device_id.to_string()),
             "owner": store.get("owner")?,
+            // The public key of the owner's identity that this agent has
+            // confirmed, for the root service to hand to other agents.
+            "identity": store.get(CONFIRMED)?,
         })
     );
     Ok(())
@@ -621,6 +723,10 @@ async fn main() -> ExitCode {
                 recover(&cfg, user, device_name, owner).await
             }
             ["devices"] => devices(&cfg).await,
+            ["others"] => sign_out_others(&cfg).await,
+            ["seal", digest] => moving::seal(&cfg, digest).await,
+            ["rooms"] => moving::rooms(&cfg),
+            ["adopt"] => moving::adopt(&cfg),
             ["logout"] => logout(&cfg).await,
             ["whoami"] => whoami(&cfg),
             ["invites", owner] => setup::invites(&cfg, owner).await,
@@ -634,7 +740,7 @@ async fn main() -> ExitCode {
             }
             _ => Err(Exit::error(
                 Exit::CONFIG,
-                "usage: login USER DEVICE-NAME | trust OWNER | recover USER DEVICE-NAME OWNER | devices | logout | whoami | invites OWNER | verify OWNER | run",
+                "usage: login USER DEVICE-NAME | trust OWNER | recover USER DEVICE-NAME OWNER | devices | others | seal SHA256 | rooms | adopt | logout | whoami | invites OWNER | verify OWNER | run",
             )),
         }
     }

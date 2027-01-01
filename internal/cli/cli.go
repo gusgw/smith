@@ -55,6 +55,13 @@ type Env struct {
 	AttachSocket func(agent string) string
 	PeerCheck    func(c *net.UnixConn, agent string) error
 	Stdin        io.Reader
+	// ClaudeDir is the folder of an agent's Claude Code; nil is its place
+	// in the agent's record.
+	ClaudeDir func(agent string) string
+	// AgentDir is an agent's record, of which the owner's parts are read
+	// by an export and written by an import; nil is its place on this
+	// machine.
+	AgentDir func(agent string) string
 }
 
 func (e *Env) attachSocket(agent string) string {
@@ -168,6 +175,10 @@ func Run(args []string, e *Env) int {
 		err = newAgent(args[1:], e)
 	case "start", "stop", "enable", "disable", "remove":
 		err = simple(args[0], args[1:], e)
+	case "export":
+		err = exportAgent(args[1:], e)
+	case "import":
+		err = importAgent(args[1:], e)
 	case "restart":
 		if err = simple("stop", args[1:], e); err == nil {
 			err = simple("start", args[1:], e)
@@ -225,26 +236,42 @@ func usage(w io.Writer) {
   sudo %[1]s setup --homeserver URL --owner @you:server --endpoint URL [--model NAME] [--token-file PATH]
   %[1]s new AGENT --folder PATH --account @agent:server --model NAME [--owner @you:server] [--model-token NAME]
                                           [--registration-secret FILE], to make the account as well
+  %[1]s new AGENT --folder PATH --claude [--account @agent:server] [-- ARGS...]
+                                          an agent that runs Claude Code in its box in place of OpenCode,
+                                          in a Matrix room only with --account; ARGS are Claude Code's own
+  %[1]s new AGENT --folder PATH --program PATH [-- ARGS...]
+                                          an agent that runs a program of yours there instead; run again,
+                                          either changes what the agent runs, from its next start
   %[1]s model AGENT [NAME]                the agent's model, or change it from its next start
   %[1]s pin AGENT [off | SERVICE HOST[,HOST...] [PRECISION]]
                                           keep the agent's model to these hosts behind openrouter or
                                           vercel (alpha), from its next start; or show or end the pin
   %[1]s start AGENT | stop AGENT | restart AGENT | status | logs AGENT
-  %[1]s attach AGENT                      OpenCode's own interface on the agent's session
+  %[1]s attach AGENT                      OpenCode's own interface on the agent's session, or the terminal
+                                          of an agent's own program, left with Ctrl-] pressed three times
   %[1]s shell AGENT [-- COMMAND [ARGS]]   a shell in the agent's box, restricted as its commands are,
                                           or one command run there without a terminal
-  %[1]s verify AGENT                      compare emoji with the agent again, as after resetting your identity
+  %[1]s verify AGENT                      compare emoji with the agent again, as after resetting your identity;
+                                          your other agents here then trust it too
+  %[1]s verify --from AGENT               your other agents here take your identity from AGENT, without emoji
   %[1]s accept AGENT                      accept a change to the agent's room, which stops it acting there
   %[1]s enable AGENT | disable AGENT     start an agent at boot, or stop doing so
   %[1]s grant AGENT KIND VALUE | revoke AGENT KIND VALUE | grants AGENT
   %[1]s grant AGENT bundle WORD | revoke AGENT bundle WORD | bundles
                                           a named group of grants, ~/.config/%[1]s/bundles/WORD
   %[1]s profile AGENT [FILE] [--replace]  every grant in ~/.config/%[1]s/profiles/AGENT, or FILE;
-                                          --replace also revokes the rest but the agent's folder and rooms
+                                          --replace also revokes the rest but the agent's folder and rooms,
+                                          and the grant of Claude Code's login
   %[1]s creds [AGENT]                     what an agent may use, and whether each grant is in order
   %[1]s keys                              each agent's own signing key, to register on a forge
   %[1]s doctor                            check the machine, the installation and every agent
   %[1]s remove AGENT
+  %[1]s export AGENT FILE [--max-file SIZE]
+                                          stop an agent and write it and its project into one file, to
+                                          move it to another machine; it is then marked as moved, and
+                                          not started here. --undo instead of FILE keeps it here after all
+  %[1]s import FILE [--folder PATH] [--owner @you:server] [--model NAME] [--model-token NAME]
+                                          make the agent of such a file on this machine, asking first
 
 grants (KIND VALUE):
   bind PATH[:ro]            a folder, at the same place in the box
@@ -253,7 +280,8 @@ grants (KIND VALUE):
   ssh-key NAME              a key in your ssh agent, named by ~/.ssh/id_ed25519-NAME.pub
                             (or id_rsa-NAME, id_NAME, NAME); the private half never enters the box
   token NAME                ~/.config/%[1]s/tokens/NAME, read-only in the box
-  env VAR=token:NAME        VAR set to that token in the agent's shells
+  env VAR=token:NAME        VAR set to that token in the agent's shells, and for a program of yours
+                            that the agent runs in place of OpenCode
   aws PROFILE               that profile from ~/.aws, and AWS_PROFILE
   gcp NAME                  the service-account key ~/.config/%[1]s/gcp/NAME.json
   gh true | glab true       the GitHub or GitLab command line's settings;
@@ -267,6 +295,8 @@ grants (KIND VALUE):
   gpu true                  the host's NVIDIA card, at once
   wayland true              your Wayland display and clipboard, from a start in your session
   perf true                 the system call perf needs, from the next start
+  claude-login true         lets an agent that runs Claude Code keep the login you make in its box;
+                            revoking it deletes the login
 `, c)
 }
 
@@ -307,11 +337,22 @@ func simple(op string, args []string, e *Env) error {
 	if err := need(args, 1, "the agent's name"); err != nil {
 		return err
 	}
-	signedOut := false
+	signedOut, moved, own := false, false, false
 	if op == "remove" {
+		// An agent that runs a program of its own has no device in Matrix
+		// to sign out.
+		var running bool
 		var err error
-		if signedOut, err = removeDevice(e, args[0]); err != nil {
+		if own, running, err = runsAlone(e, args[0]); err != nil {
 			return err
+		}
+		if own && running {
+			return fail(args[0]+" is running", "stop it first: "+name.Command()+" stop "+args[0])
+		}
+		if !own {
+			if signedOut, moved, err = removeDevice(e, args[0]); err != nil {
+				return err
+			}
 		}
 		sshFilter(e, args[0], "disable", "--now")
 	}
@@ -344,12 +385,17 @@ func simple(op string, args []string, e *Env) error {
 		fmt.Fprintf(e.Out, "%s will start at boot.\n", args[0])
 	case op == "disable":
 		fmt.Fprintf(e.Out, "%s will no longer start at boot.\n", args[0])
+	case op == "remove" && own:
+		fmt.Fprintf(e.Out, "%s is removed, with everything %s kept for it. Its working folder is as it was.\n", args[0], name.Command())
 	case op == "remove":
 		device := "Its device could not be signed out of Matrix; sign it out in Element, under Settings, Sessions."
 		if signedOut {
 			device = "Its device is signed out of Matrix."
 		}
 		fmt.Fprintf(e.Out, "%s is removed. %s Its account remains on the homeserver; to make the agent again with it, keep its password and recovery key.\n", args[0], device)
+		if moved {
+			fmt.Fprintf(e.Out, "It had moved to another machine, where it goes on. Its folder here is kept, as any agent's is: remove it yourself once you no longer want it.\n")
+		}
 	}
 	return nil
 }
@@ -368,12 +414,33 @@ func status(e *Env) error {
 		if a.Running {
 			state = "running"
 		}
+		if !inMatrix(a) {
+			// It has no key holder, bridge or model to show: what it runs
+			// stands in their place.
+			parts := a.Program
+			if a.Running && !e.Root() {
+				if why := sshProblem(e, a.Name); why != "" {
+					parts += ", " + why
+				}
+			}
+			if old := olderParts(a); a.Running && old != "" {
+				parts += ", runs " + old + ": restart it"
+			}
+			if a.Enabled {
+				parts += ", starts at boot"
+			}
+			fmt.Fprintf(e.Out, "%-20s %-9s %s (%s)\n", a.Name, state, a.Folder, parts)
+			continue
+		}
 		parts := fmt.Sprintf("key holder %s, bridge %s", orDash(a.KeyHolder), orDash(a.Bridge))
+		if note := movingText(a); note != "" {
+			state, parts = movingState(a), note
+		}
 		if a.Running && a.KeyHolder != "" && (a.KeyHolder != "active" || a.Bridge != "active") {
 			state = "not ready"
 		}
 		boot := ""
-		if a.Enabled {
+		if a.Enabled && a.Moved == nil {
 			boot = ", starts at boot"
 		}
 		if a.Running && !e.Root() {
@@ -394,6 +461,9 @@ func status(e *Env) error {
 			}
 		}
 		model := a.Model
+		if a.Program != "" {
+			model = a.Program
+		}
 		if a.Pin != "" {
 			model += " pinned to " + a.Pin
 		}
@@ -703,10 +773,12 @@ func pinCmd(args []string, e *Env) error {
 }
 
 // olderParts names the parts of a running agent whose version is not this
-// command's, as after an upgrade before the agent was restarted, or "".
+// command's, as after an upgrade before the agent was restarted, or "". An
+// agent that runs a program of its own has a supervisor to name, and no
+// key holder or bridge.
 func olderParts(a rootd.AgentStatus) string {
 	var old []string
-	for _, part := range []string{"key holder", "bridge"} {
+	for _, part := range []string{"key holder", "bridge", "supervisor"} {
 		if v, ok := a.Versions[part]; ok && v != version.Version {
 			old = append(old, part+" "+v)
 		}
@@ -716,17 +788,19 @@ func olderParts(a rootd.AgentStatus) string {
 
 // removeDevice signs a stopped agent's device out of Matrix before the
 // agent is removed, so that no dead device is left on its account, and
-// reports whether it did. If the homeserver cannot be reached, the removal
-// goes on, and says what to do.
-func removeDevice(e *Env, agent string) (bool, error) {
+// reports whether it did, and whether the agent had moved to another
+// machine. If the homeserver cannot be reached, the removal goes on, and
+// says what to do.
+func removeDevice(e *Env, agent string) (signedOut, moved bool, err error) {
 	st, err := call(e, rootd.Request{Op: "status"})
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	for _, a := range st.Agents {
 		if a.Name == agent && a.Running {
-			return false, fail(agent+" is running", "stop it first: "+name.Command()+" stop "+agent)
+			return false, false, fail(agent+" is running", "stop it first: "+name.Command()+" stop "+agent)
 		}
+		moved = moved || a.Name == agent && a.Moved != nil
 	}
 	var logged []string
 	out := false
@@ -742,7 +816,30 @@ func removeDevice(e *Env, agent string) (bool, error) {
 		if len(logged) > 0 {
 			fmt.Fprintf(e.Err, "warning: signing the agent's device out: %s\n", strings.Join(logged, "; "))
 		}
-		return false, nil
+		return false, moved, nil
 	}
-	return true, nil
+	return true, moved, nil
+}
+
+// movingState is the one word that status gives an agent that has moved to
+// another machine, or has not finished arriving from one.
+func movingState(a rootd.AgentStatus) string {
+	if a.Moved != nil {
+		return "moved"
+	}
+	return "importing"
+}
+
+// movingText says, for the status line, that an agent has moved away or
+// has not finished arriving, and what to do; it is "" for any other agent.
+func movingText(a rootd.AgentStatus) string {
+	c := name.Command()
+	switch {
+	case a.Moved != nil:
+		return fmt.Sprintf("exported on %s to %s; once it answers on the other machine: %s remove %s",
+			a.Moved.At.Local().Format("2 Jan 2006 at 15:04"), strconv.QuoteToGraphic(a.Moved.File), c, a.Name)
+	case a.Importing != "":
+		return fmt.Sprintf("its import was not finished: run the same %s import again, or %s remove %s", c, c, a.Name)
+	}
+	return ""
 }

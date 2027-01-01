@@ -65,7 +65,7 @@ func (r Request) exact() bool {
 // grantable reports whether the request can be put as one standing
 // permission that means only this.
 func (r Request) grantable() bool {
-	return len(r.Resources) == 1 && !strings.ContainsAny(r.Resources[0], "*?\n\t") &&
+	return r.Action != "plan" && len(r.Resources) == 1 && !strings.ContainsAny(r.Resources[0], "*?\n\t") &&
 		shown(r.Resources[0], maxShown) == r.Resources[0]
 }
 

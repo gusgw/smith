@@ -1,8 +1,9 @@
 // Command supervisor runs first inside an agent's box (after nspawn's stub
-// init) and starts OpenCode's server. OpenCode in its --stdio mode stops
-// when its standard input closes, and inside a service the box's input is
-// empty, so the supervisor holds that input open, and closes it to stop
-// OpenCode cleanly when it is asked to stop.
+// init) and starts OpenCode's server, or, in a box that runs a program of
+// the owner's in its place, that program (program.go). OpenCode in its
+// --stdio mode stops when its standard input closes, and inside a service
+// the box's input is empty, so the supervisor holds that input open, and
+// closes it to stop OpenCode cleanly when it is asked to stop.
 //
 // Its settings come from the environment the root service sets; none of
 // them is secret. The server's password is read from a file.
@@ -61,10 +62,29 @@ func main() {
 	}
 	log.SetFlags(0)
 	log.SetPrefix(name.Supervisor() + ": ")
+	if len(os.Args) == 2 && os.Args[1] == "channel" {
+		os.Exit(runChannel(os.Stdin, os.Stdout))
+	}
+	if len(os.Args) == 2 && os.Args[1] == "hook" {
+		os.Exit(runHook(os.Stdin, os.Stdout))
+	}
 	os.Exit(run())
 }
 
+// bridgeUID is the account of the agent's bridge.
+func bridgeUID() (uint32, error) {
+	uid, err := strconv.ParseUint(os.Getenv("SUPERVISOR_BRIDGE_UID"), 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("SUPERVISOR_BRIDGE_UID is not an account's number: %v", err)
+	}
+	return uint32(uid), nil
+}
+
 func run() int {
+	// A box that runs a program of the owner's has no OpenCode (program.go).
+	if file := os.Getenv("SUPERVISOR_PROGRAM"); file != "" {
+		return runProgram(file)
+	}
 	get := func(k string) string {
 		v := os.Getenv(k)
 		if v == "" {
@@ -101,12 +121,12 @@ func run() int {
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	srv := &server{}
 	if sock := os.Getenv("SUPERVISOR_SERVER_SOCKET"); sock != "" {
-		uid, err := strconv.ParseUint(os.Getenv("SUPERVISOR_BRIDGE_UID"), 10, 32)
+		uid, err := bridgeUID()
 		if err != nil {
-			log.Printf("SUPERVISOR_BRIDGE_UID is not an account's number: %v", err)
+			log.Print(err)
 			return 78
 		}
-		if err := srv.forBridge(sock, uint32(uid)); err != nil {
+		if err := srv.forBridge(sock, uid); err != nil {
 			log.Printf("serving OpenCode to the bridge: %v", err)
 			return 1
 		}

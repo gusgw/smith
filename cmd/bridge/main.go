@@ -1,5 +1,6 @@
-// Command bridge connects an agent's granted rooms to the agent. It talks to the agent's key holder over its socket and to OpenCode
-// in the agent's box over HTTP.
+// Command bridge connects an agent's granted rooms to the agent. It talks
+// to the agent's key holder over its socket, and in the agent's box to
+// OpenCode over HTTP, or to Claude Code through the box's first program.
 //
 // Settings come from the environment, which the service unit sets:
 //
@@ -11,6 +12,9 @@
 //	                          and nothing else that may listen at its address;
 //	                          unset only for a box started by an older release
 //	BRIDGE_OPENCODE_PASSWORD_FILE, or the systemd credential opencode-password
+//	BRIDGE_CLAUDE_SOCKET      for an agent that runs Claude Code, in place of
+//	                          the three above: the socket of the box's first
+//	                          program, through which Claude Code is reached
 //	BRIDGE_DIRECTORY          the agent's working folder in the box
 //	BRIDGE_MODEL              the agent's model, which its conversation is
 //	                          switched to at every start (optional)
@@ -75,44 +79,50 @@ func env(key string) (string, error) {
 	return v, nil
 }
 
+// watched is an agent that tells the bridge what happens.
+type watched interface {
+	bridge.Agent
+	Watch(ctx context.Context, out chan<- bridge.Event)
+}
+
 func run(ctx context.Context) error {
-	var cfg struct{ agent, state, socket, url, pwFile, dir string }
+	var cfg struct{ agent, state, socket, dir string }
 	var err error
 	for _, s := range []struct {
 		key string
 		v   *string
 	}{
 		{"BRIDGE_AGENT", &cfg.agent}, {"BRIDGE_STATE_DIR", &cfg.state},
-		{"BRIDGE_KEYHOLDER_SOCKET", &cfg.socket}, {"BRIDGE_OPENCODE_URL", &cfg.url},
-		{"BRIDGE_DIRECTORY", &cfg.dir},
+		{"BRIDGE_KEYHOLDER_SOCKET", &cfg.socket}, {"BRIDGE_DIRECTORY", &cfg.dir},
 	} {
 		if *s.v, err = env(s.key); err != nil {
 			return err
 		}
 	}
-	cfg.pwFile = os.Getenv("BRIDGE_OPENCODE_PASSWORD_FILE")
-	if cfg.pwFile == "" {
-		cfg.pwFile = filepath.Join(os.Getenv("CREDENTIALS_DIRECTORY"), "opencode-password")
-	}
-	pw, err := os.ReadFile(cfg.pwFile)
-	if err != nil {
-		return fmt.Errorf("reading OpenCode's password: %w", err)
-	}
-
 	// The version this bridge runs, for status and the doctor to compare.
 	os.WriteFile(filepath.Join(cfg.state, "version"), []byte(version.Version+"\n"), 0o644)
 	state, err := bridge.LoadState(cfg.state)
 	if err != nil {
 		return fmt.Errorf("reading the bridge's record: %w", err)
 	}
-	oc := opencode.New(cfg.url, strings.TrimSpace(string(pw)))
-	if sock := os.Getenv("BRIDGE_OPENCODE_SOCKET"); sock != "" {
-		oc = opencode.NewOnSocket(cfg.url, strings.TrimSpace(string(pw)), sock)
-	}
-	agent := &bridge.OpenCode{C: oc, SessionID: name.Session(cfg.agent), Directory: cfg.dir, Model: os.Getenv("BRIDGE_MODEL")}
-	log.Printf("waiting for OpenCode at %s", cfg.url)
-	if err := agent.Start(ctx, nil); err != nil {
-		return fmt.Errorf("starting the agent's session: %w", err)
+	// Exactly one of these is the agent's.
+	var oc *bridge.OpenCode
+	var claude *bridge.Claude
+	var agent watched
+	program := "OpenCode"
+	durable := func() error { return syncfs(cfg.state) }
+	if sock := os.Getenv("BRIDGE_CLAUDE_SOCKET"); sock != "" {
+		claude = &bridge.Claude{Socket: sock}
+		if err := claude.Load(cfg.state); err != nil {
+			return fmt.Errorf("reading the record of Claude Code's conversation: %w", err)
+		}
+		// Its record is the bridge's own, and is on disk once it is written.
+		agent, program, durable = claude, "Claude Code", nil
+	} else {
+		if oc, err = openCode(ctx, cfg.agent, cfg.dir); err != nil {
+			return err
+		}
+		agent = oc
 	}
 	// A setting that is not a number is as if unset.
 	messages, _ := strconv.Atoi(os.Getenv("BRIDGE_BACKLOG_MESSAGES"))
@@ -124,13 +134,13 @@ func run(ctx context.Context) error {
 		speech = &bridge.Speech{Endpoint: endpoint, Model: os.Getenv("BRIDGE_SPEECH_MODEL"), TokenFile: os.Getenv("BRIDGE_SPEECH_TOKEN_FILE")}
 		log.Printf("voice messages are transcribed at %s", endpoint)
 	}
-	b := bridge.New(bridge.Config{Agent: cfg.agent, Command: name.Command(), Directory: cfg.dir, Pin: os.Getenv("BRIDGE_PIN"),
+	b := bridge.New(bridge.Config{Agent: cfg.agent, Command: name.Command(), Directory: cfg.dir, Pin: os.Getenv("BRIDGE_PIN"), Program: program,
 		AllowsFile: os.Getenv("BRIDGE_ALLOWS_FILE"), FoldersFile: os.Getenv("BRIDGE_FOLDERS_FILE"),
 		BacklogMessages: messages, BacklogAge: time.Duration(minutes) * time.Minute,
 		InboxDir: os.Getenv("BRIDGE_INBOX_DIR"), InboxBox: box.Inbox, InboxDays: days, Speech: speech,
 		OutboxDir: os.Getenv("BRIDGE_OUTBOX_DIR"), OutboxBox: box.Outbox, SendDir: os.Getenv("BRIDGE_SEND_DIR"),
 		MaxFileBytes: maxFile, SecretsFile: os.Getenv("BRIDGE_SECRETS_FILE"),
-		Durable: func() error { return syncfs(cfg.state) }}, agent, state,
+		Durable: durable}, agent, state,
 		bridge.OpenRecords(cfg.state, time.Now))
 	b.Tick(ctx) // gives the session its standing permissions and current "run" allowances
 
@@ -138,8 +148,14 @@ func run(ctx context.Context) error {
 	if os.Getenv("BRIDGE_OUTBOX_DIR") != "" && os.Getenv("BRIDGE_SEND_DIR") != "" {
 		tools = append(tools, b.FileTool())
 	}
-	go oc.ServeTools(ctx, opencode.ToolServer{Name: "matrix", Directory: cfg.dir, Tools: tools,
-		OnConnect: func() { log.Print("the reply tool is available to the agent"); b.ToolsConnected() }})
+	if claude != nil {
+		// The channel offers them for as long as Claude Code runs.
+		claude.Tools = tools
+		b.ToolsConnected()
+	} else {
+		go oc.C.ServeTools(ctx, opencode.ToolServer{Name: "matrix", Directory: cfg.dir, Tools: tools,
+			OnConnect: func() { log.Print("the reply tool is available to the agent"); b.ToolsConnected() }})
+	}
 	events := make(chan bridge.Event, 64)
 	go agent.Watch(ctx, events)
 
@@ -160,6 +176,33 @@ func run(ctx context.Context) error {
 		}
 	}
 	return ctx.Err()
+}
+
+// openCode waits for the agent's OpenCode, and begins or takes up the
+// agent's conversation there.
+func openCode(ctx context.Context, agent, dir string) (*bridge.OpenCode, error) {
+	url, err := env("BRIDGE_OPENCODE_URL")
+	if err != nil {
+		return nil, err
+	}
+	file := os.Getenv("BRIDGE_OPENCODE_PASSWORD_FILE")
+	if file == "" {
+		file = filepath.Join(os.Getenv("CREDENTIALS_DIRECTORY"), "opencode-password")
+	}
+	pw, err := os.ReadFile(file)
+	if err != nil {
+		return nil, fmt.Errorf("reading OpenCode's password: %w", err)
+	}
+	c := opencode.New(url, strings.TrimSpace(string(pw)))
+	if sock := os.Getenv("BRIDGE_OPENCODE_SOCKET"); sock != "" {
+		c = opencode.NewOnSocket(url, strings.TrimSpace(string(pw)), sock)
+	}
+	oc := &bridge.OpenCode{C: c, SessionID: name.Session(agent), Directory: dir, Model: os.Getenv("BRIDGE_MODEL")}
+	log.Printf("waiting for OpenCode at %s", url)
+	if err := oc.Start(ctx, nil); err != nil {
+		return nil, fmt.Errorf("starting the agent's session: %w", err)
+	}
+	return oc, nil
 }
 
 // syncfs writes to disk everything waiting on the filesystem that holds

@@ -29,7 +29,7 @@ func openCodeBin(t *testing.T) string {
 	return strings.TrimSpace(string(out))
 }
 
-// A changed model reaches the conversation (issue #174). A session follows
+// A changed model reaches the conversation. A session follows
 // the settings' model until a model is chosen for it, as the terminal's
 // picker does; it then keeps that one whatever the settings say. So the
 // bridge switches its session to the agent's model each time it starts.
@@ -110,8 +110,7 @@ func TestAChangedModelReachesTheConversation(t *testing.T) {
 	}
 	// The agent's model is changed and the agent restarted, so the settings
 	// name only model-b. Without the switch the conversation keeps model-a,
-	// which the settings no longer offer, and no turn can run: the fault
-	// Angus met.
+	// which the settings no longer offer, and no turn can run.
 	if got := ask("model-b", "", "", "second"); len(got.models) != 0 {
 		t.Fatalf("OpenCode no longer keeps a chosen model, so this test no longer shows the fault: %+v", got)
 	} else {
@@ -123,8 +122,7 @@ func TestAChangedModelReachesTheConversation(t *testing.T) {
 }
 
 // A pin reaches every request for the model, in each service's own form,
-// when real OpenCode runs with the settings the root service writes
-// (issue #197).
+// when real OpenCode runs with the settings the root service writes.
 func TestAPinReachesEveryRequest(t *testing.T) {
 	bin := openCodeBin(t)
 	for _, pin := range []rootd.Pin{

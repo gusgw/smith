@@ -1,6 +1,7 @@
 // Package standin is a stand-in model endpoint for tests. It speaks the
 // OpenAI-compatible chat interface (GET /v1/models and POST
-// /v1/chat/completions, streamed or not) and plays back a script of replies,
+// /v1/chat/completions, streamed or not) and Anthropic's Messages interface
+// (POST /v1/messages, in messages.go), and plays back a script of replies,
 // so that tests repeat exactly and need no model and no token.
 package standin
 
@@ -82,6 +83,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"id": s.model, "object": "model", "owned_by": "standin"}}})
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chat/completions"):
 		s.chat(w, r)
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages"):
+		s.messages(w, r)
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages/count_tokens"):
+		writeJSON(w, map[string]int{"input_tokens": 1})
 	case r.Method == http.MethodPost && r.URL.Path == "/_standin/script":
 		var scr Script
 		if err := json.NewDecoder(r.Body).Decode(&scr); err != nil {

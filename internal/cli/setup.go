@@ -101,6 +101,12 @@ binary = %[8]q
 	if err := installUnits(e); err != nil {
 		return err
 	}
+	// Last, since it needs another network than the rest: if it fails, the
+	// configuration and the services are up to date all the same, for the
+	// agents that need no Claude Code.
+	if err := keepClaudeCode(e, name.StateDir(), pin.ClaudeCode); err != nil {
+		return err
+	}
 	who := os.Getenv("SUDO_USER")
 	fmt.Fprintf(e.Out, "All checks passed. The configuration is in %s.\n", e.Config)
 	if *keep {

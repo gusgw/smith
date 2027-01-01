@@ -32,7 +32,7 @@ enum Notice {
 
 /// Takes the lock that lets only one copy hold this identity. The
 /// lock lasts as long as the returned file is open.
-fn lock(cfg: &Config) -> Result<File> {
+pub(crate) fn lock(cfg: &Config) -> Result<File> {
     std::fs::create_dir_all(&cfg.state_dir)?;
     let file = File::create(cfg.state_dir.join("lock"))?;
     match file.try_lock() {
@@ -177,7 +177,10 @@ async fn on_notice(holder: &mut Holder, bridge: &mut Option<Bridge>, notice: Not
             }
             r
         }
-        Notice::Keys => holder.retry_held(session).await,
+        Notice::Keys => {
+            settle(holder).await;
+            holder.retry_held(session).await
+        }
         Notice::Tick => catch_up_all(holder, session).await,
         Notice::Audit(report) => tell_audit(holder, session, &report).await,
         Notice::Synced(_) | Notice::Revoked => Ok(()),
@@ -199,35 +202,26 @@ async fn tell_audit(
     session: &mut Bridge,
     report: &audit::Report,
 ) -> Result<()> {
-    let found = report
-        .missing
-        .iter()
-        .map(|f| ("missing", f, audit::MISSING.to_string()))
-        .chain(report.stuck.iter().map(|f| {
-            (
-                "stuck",
-                f,
-                format!(
-                    "it has waited {} minutes to reach the agent",
-                    f.waited_secs / 60
-                ),
-            )
-        }));
-    for (kind, f, reason) in found {
-        let key = format!("audit told {kind} {}", f.event_id);
-        if holder.store.get(&key)?.is_some() {
-            continue;
-        }
-        // A stuck message may have been delivered since the check, while
-        // this loop was waiting for the bridge.
-        if kind == "stuck" && holder.store.outcome(&f.event_id)?.is_some() {
+    // A missing message is told of here or as it is tried again, whichever
+    // comes first (Holder::retry_held).
+    for f in &report.missing {
+        holder.tell_missing(&f.room, &f.event_id, session).await?;
+    }
+    for f in &report.stuck {
+        let key = format!("audit told stuck {}", f.event_id);
+        // It may have been delivered since the check, while this loop was
+        // waiting for the bridge.
+        if holder.store.get(&key)?.is_some() || holder.store.outcome(&f.event_id)?.is_some() {
             continue;
         }
         session
             .notify(&FromKeyholder::Held {
                 room: f.room.clone(),
                 event_id: f.event_id.clone(),
-                reason,
+                reason: format!(
+                    "it has waited {} minutes to reach the agent",
+                    f.waited_secs / 60
+                ),
             })
             .await?;
         holder.store.set(&key, "1")?;
@@ -235,9 +229,17 @@ async fn tell_audit(
     Ok(())
 }
 
+/// Looks at the owner's identity. A failure is tried again within a minute.
+async fn settle(holder: &Holder) {
+    if let Err(e) = holder.settle_identity().await {
+        log(format!("looking at the owner's identity: {e}"));
+    }
+}
+
 /// Held messages first, as they are older than anything still to come; then
 /// every granted room from its mark.
 async fn catch_up_all(holder: &mut Holder, session: &mut Bridge) -> Result<()> {
+    settle(holder).await;
     holder.join_granted().await;
     holder.retry_held(session).await?;
     for room in holder.granted() {
@@ -304,7 +306,9 @@ pub(crate) async fn run(cfg: Config) -> Result<()> {
         me,
         synced,
         recovered_at_ms: holder_recovered_at(&cfg)?,
+        held_in: Default::default(),
     };
+    settle(&holder).await;
     holder.join_granted().await;
     // The self-check considers only messages since delivery began recording
     // what it examined, or since the store was recovered (audit.rs).

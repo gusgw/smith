@@ -4,13 +4,17 @@ package creds
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 
+	"smith/internal/box"
 	"smith/internal/name"
 	"smith/internal/sshfilter"
 )
@@ -72,6 +76,51 @@ type Env struct {
 	// Session says whether the asker is in the owner's session, so that
 	// the Wayland socket can be judged.
 	Session bool
+	// ClaudeDir is the folder of the agent's Claude Code, in its record,
+	// as the asker reaches it; "" when the asker cannot look.
+	ClaudeDir string
+}
+
+// ClaudeLoginFiles are the names, in the folder of an agent's Claude
+// Code, of what holds nothing but its login: the file Claude Code keeps it
+// in, the folder of a sign-in to a Console account that made no key, and
+// the folder with copies of its notes, which hold the key of one that did.
+var ClaudeLoginFiles = []string{filepath.Base(box.ClaudeLogin), filepath.Base(box.ClaudeProfiles), filepath.Base(box.ClaudeBackups)}
+
+// ClaudeKeyName is what Claude Code calls the key of a Console sign-in in
+// its notes, box.ClaudeState.
+const ClaudeKeyName = "primaryApiKey"
+
+// claudeLoggedIn reports whether the folder of an agent's Claude Code
+// holds a login: the file, with something in it; the folder in which a
+// sign-in without a key keeps its tokens; or a key among Claude Code's
+// notes. Of the first two it looks only at whether they are there. The
+// folder is written from inside the agent's box, so nothing that is not a
+// plain file is opened.
+func claudeLoggedIn(dir string) bool {
+	plain := func(name string) (string, bool) {
+		path := filepath.Join(dir, name)
+		fi, err := os.Lstat(path)
+		return path, err == nil && fi.Mode().IsRegular() && fi.Size() > 0
+	}
+	if _, ok := plain(filepath.Base(box.ClaudeLogin)); ok {
+		return true
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, filepath.Base(box.ClaudeProfiles), "credentials")); err == nil && fi.IsDir() {
+		return true
+	}
+	path, ok := plain(filepath.Base(box.ClaudeState))
+	if !ok {
+		return false
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var notes map[string]json.RawMessage
+	var key string
+	return json.NewDecoder(io.LimitReader(f, 32<<20)).Decode(&notes) == nil && json.Unmarshal(notes[ClaudeKeyName], &key) == nil && key != ""
 }
 
 // Where the host's devices and its setting for perf are; tests change them.
@@ -117,11 +166,13 @@ func Check(kind, value string, e Env) State {
 		}
 		return p
 	}
-	present := func(p, ok string) {
+	// A grant whose thing is not there says what would make it, since the
+	// grant may have come from another machine with its agent.
+	present := func(p, ok, fix string) {
 		if e.Exists(p) {
 			s.Detail = ok
 		} else {
-			s.State, s.Detail = Missing, tilde(p)+" does not exist on the host"
+			s.State, s.Detail = Missing, tilde(p)+" does not exist on the host; "+fix
 		}
 	}
 	switch kind {
@@ -131,7 +182,7 @@ func Check(kind, value string, e Env) State {
 		if mode == "ro" {
 			access = "read-only"
 		}
-		present(path, path+", "+access)
+		present(path, path+", "+access, "make the folder, or revoke the grant")
 	case "room":
 		s.Detail = "a Matrix room; the key holder joins it when the owner invites the agent"
 	case "allow":
@@ -164,7 +215,16 @@ func Check(kind, value string, e Env) State {
 			s.Detail = fmt.Sprintf("the system call perf needs, from the agent's next start; kernel.perf_event_paranoid is %d", level)
 		}
 	case "hide":
-		present(value, value+", covered in the box so that the agent cannot open it")
+		present(value, value+", covered in the box so that the agent cannot open it", "put it back, or revoke the grant")
+	case "claude-login":
+		switch {
+		case e.ClaudeDir == "":
+			s.Detail = "a login of its own, made in its box and kept in its record"
+		case claudeLoggedIn(e.ClaudeDir):
+			s.Detail = "logged in, with a login of its own, kept in its record (never shown)"
+		default:
+			s.State, s.Detail = Missing, "no login yet: attach a terminal to the agent and log in to Claude Code there, or revoke the grant if the agent uses a key instead"
+		}
 	case "sign":
 		how := "git signs when asked (git commit -S)"
 		if value == "always" {
@@ -186,18 +246,18 @@ func Check(kind, value string, e Env) State {
 		s.Detail = "its box may use at most " + value + " processor(s)' time"
 	case "token":
 		p := filepath.Join(Config(e.Home), "tokens", value)
-		present(p, tilde(p)+", read-only")
+		present(p, tilde(p)+", read-only", "put the token in that file, readable only by you")
 	case "env":
 		v, token, _ := strings.Cut(value, "=token:")
 		p := filepath.Join(Config(e.Home), "tokens", token)
-		present(p, fmt.Sprintf("%s set from token %s (value not shown)", v, token))
+		present(p, fmt.Sprintf("%s set from token %s (value not shown)", v, token), "put the token in that file, readable only by you")
 	case "gcp":
 		p := filepath.Join(Config(e.Home), "gcp", value+".json")
-		present(p, "service account key "+tilde(p)+", read-only")
+		present(p, "service account key "+tilde(p)+", read-only", "put the service account's key in that file")
 	case "gh":
-		present(filepath.Join(e.Home, ".config", "gh"), "~/.config/gh, read-only")
+		present(filepath.Join(e.Home, ".config", "gh"), "~/.config/gh, read-only", "log in on the host with gh auth login")
 	case "glab":
-		present(filepath.Join(e.Home, ".config", "glab-cli"), "~/.config/glab-cli")
+		present(filepath.Join(e.Home, ".config", "glab-cli"), "~/.config/glab-cli", "log in on the host with glab auth login")
 	case "aws":
 		section := "profile " + value
 		if value == "default" {
@@ -208,12 +268,13 @@ func Check(kind, value string, e Env) State {
 		if hasSection(string(cfg), section) || hasSection(string(cr), value) {
 			s.Detail = "profile " + value + " only, read-only"
 		} else {
-			s.State, s.Detail = Missing, "no profile "+value+" in ~/.aws"
+			s.State, s.Detail = Missing, "no profile "+value+" in ~/.aws; make it on the host with aws configure --profile "+value
 		}
 	case "ssh-key":
 		p := sshfilter.PublicKeyFile(filepath.Join(e.Home, ".ssh"), value)
 		if p == "" {
-			s.State, s.Detail = Missing, fmt.Sprintf("no ~/.ssh/id_ed25519-%s (or id_rsa-, id_, plain) .pub on the host", value)
+			s.State, s.Detail = Missing, fmt.Sprintf("no ~/.ssh/id_ed25519-%s (or id_rsa-, id_, plain) .pub on the host; "+
+				"copy the key's public half there, or make a key with ssh-keygen, and load the key with ssh-add", value)
 			break
 		}
 		file := strings.TrimSuffix(filepath.Base(p), ".pub")

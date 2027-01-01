@@ -4,7 +4,8 @@ smith runs a coding agent in a container on your machine and lets you talk
 to it through end-to-end encrypted Matrix. This page says plainly what that
 protects you from today and what it does not, so that you can decide what to
 trust an agent with. It describes smith as it is now, which is alpha
-software.
+software. An agent that runs Claude Code, or a program of your own, in place
+of OpenCode has a section of its own below.
 
 ## The agent's box
 
@@ -70,6 +71,70 @@ own user id inside a user namespace.
   command cannot trace or debug a process that an earlier command started,
   for example with `strace -p` or `gdb -p`, and cannot read its environment.
 
+## A box that runs Claude Code, or a program of your own
+
+An agent's box can run Claude Code, or a program of yours, in place of
+OpenCode; section 8 of [GUIDE.md](GUIDE.md) describes it. The box does for
+such a program what it does for OpenCode. What smith puts around OpenCode is
+absent.
+
+- **What is the same.** The box, its files, its privileges, its limits and its
+  grants are those of any agent, with the ssh filter, hidden files and
+  signing. The program and everything it starts run with no new privileges,
+  under the same system-call filter. A terminal can be attached and a shell
+  opened only from the host, by your account: the program and its commands
+  cannot reach the socket for either. They cannot connect to any agent's
+  OpenCode server or listen on a port kept for one, and on Linux 6.12 or later
+  they cannot reach the host's abstract sockets. When the box starts, a test
+  command checks this from inside, and the program does not start if any check
+  fails.
+- **What is absent.** Unless Claude Code is joined to Matrix, as the next
+  point describes, smith runs no OpenCode, no key holder and no bridge for
+  such an agent, and gives it no Matrix account. Nothing under "Matrix" below
+  applies to it. Whom the program listens to, what it sends and where, and
+  what it asks you before it acts are the program's own affair, and smith puts
+  no permission requests to you on its behalf. The box is the only boundary.
+- **Claude Code in a Matrix room.** Made with `--account`, a Claude Code agent
+  has a key holder and a bridge outside its box, and everything under "Matrix"
+  below applies to it. Inside the box, Claude Code starts a small program of
+  smith's that carries messages and replies, and runs another that tells the
+  bridge what happens, such as that a message was taken up or a turn ended,
+  and waits for your answer when Claude Code asks for leave. Both speak to the box's first program over a
+  socket, and show it a token that is new at each start. The commands that
+  Claude Code runs cannot read the token or put another socket in that one's
+  place, and Claude Code's own file tools are refused the token. So a command
+  cannot answer its own request, write to you as the agent, or speak to Claude
+  Code as you. The bridge's own way in is a second socket, which accepts the
+  bridge's account and nothing from inside the box.
+- **Claude Code's login.** Claude Code logs in inside its box, and the login
+  is kept in the agent's record, in a folder that only your account can read.
+  smith never copies your own login into a box. Without the grant
+  `claude-login`, a login is deleted each time the agent starts, and revoking
+  the grant deletes it at once, whichever way it was made: with a
+  subscription, or with an account of the Anthropic Console, whose key Claude
+  Code keeps among its own notes. smith's root service opens those notes for
+  this alone, to take the key out of them. The commands that Claude Code runs
+  through its shell are kept from the login by the kernel's Landlock: by its
+  path, through a link, and in whatever they start. The box proves this before
+  Claude Code starts. Claude Code's own file tools run inside Claude Code,
+  which must read its login, so the restriction cannot bind them; smith
+  refuses them the login in the settings described next.
+- **Claude Code's settings.** In the box,
+  `/etc/claude-code/managed-settings.json` belongs to root, and Claude Code
+  reads it above its other settings. It refuses Claude Code's file tools a
+  file called `secrets.txt` and anything in a folder called `private`, as an
+  OpenCode agent's rules do, and the agent's login, whether asked for by its
+  path or through a link. It also fixes the shell that Claude Code runs
+  commands with, and the folder its login lies in, whatever its other settings
+  say. The rules that refuse are given to Claude Code on its command line as
+  well, since it does not apply those of this file if your organisation sends
+  it settings of its own. They bind Claude Code's tools, not the commands it
+  runs: a command can still read `secrets.txt`.
+- **The terminal.** The program's terminal lasts while the agent runs. To show
+  a terminal that arrives where the program stands, the box keeps the last 256
+  KiB of what the program wrote, in memory. It is never written to disk or to
+  a log. Only your account can attach, read it and type to the program.
+
 ## Keys and secrets
 
 - **ssh keys.** The private half of a key never enters the box. The agent
@@ -106,6 +171,10 @@ own user id inside a user namespace.
   you confirmed by emoji. If any of these cannot be checked, it does not
   send. A hostile homeserver that adds a member in the instant between the
   check and the sending could read that one message; the next is stopped.
+  Once you have compared emoji with one agent, your other agents on that
+  machine take your identity from it: the root service carries its public key
+  from the one key holder to the others, where nothing in a box can write, and
+  each accepts it only if the homeserver shows the same key.
 - **Answers by poll.** A vote in a request's poll counts only if it comes from
   one of your verified sessions, encrypted, as a message must. Matrix leaves
   outside the encryption the link from a vote to its poll, so smith never
@@ -137,6 +206,72 @@ own user id inside a user namespace.
   or an answer: a request cannot be approved by voice.
 - **Logs.** smith's logs never contain the text of your messages or the
   agent's replies.
+
+## Moving an agent to another machine
+
+`smith export` writes an agent and its project into one file, and
+`smith import` makes the agent from that file on another machine.
+
+- **What the file holds.** The agent's working folder, its conversation as
+  OpenCode keeps it, its model and its grants by name, the files you sent it
+  in the last seven days, and what it had asked you. Only your account can
+  read the file. smith puts none of the agent's secrets in it: not its Matrix
+  keys or their store, not a token, an ssh key, a cloud login, its signing
+  key, the model's key or any password. What you have hidden from the agent is
+  left out as well.
+- **What the file may hold all the same.** The folder and the conversation
+  travel as they are, so a secret written in either travels with it, as when
+  an agent has printed a token. The export looks in what it writes for every
+  token and login you granted the agent, and names each file that holds one.
+  It finds a secret as it is written, not one that is disguised, and it cannot
+  look for the model's key, which only root can read. OpenCode's database is
+  copied whole: a login you gave OpenCode itself at the terminal, such as to
+  another model provider, would be in it.
+- **The file is sealed.** The agent's key holder seals the file with the
+  private half of the agent's own identity in Matrix. Only it has that, and
+  the key holder on the new machine once you have given the agent's recovery
+  key: not the agent, not your homeserver, and nobody who finds the file. The
+  import tries the seal before it unpacks anything. If a single byte of the
+  file was changed, it refuses the file and takes back what it had made. An
+  older file of the same agent is genuine too, so the import says when the one
+  you gave it was made.
+- **Until the seal is tried, the file is a stranger's.** The import reads it
+  through first, writing nothing, and refuses whatever `smith export` would
+  not have written. It shows you the agent's owner, account, model and grants,
+  and asks, before anything is made or granted. The agent obeys the Matrix id
+  that your installation or your command line names, never one that only the
+  file names; and it trusts that id only because its own identity, recovered
+  with your recovery key, had verified it. The root service is given a few
+  values, each checked as one that you type would be, and writes nothing at a
+  path that the file names. The folder that the import offers for the project
+  is named after the agent, and owes nothing else to the file. Whatever the
+  import prints of the file has its control characters spelt out, and a grant
+  with a character that does not show is left out, so that the file cannot
+  change what your terminal shows you of it.
+- **Unpacking is careful all the same.** The project is unpacked as you, only
+  into the folder you chose, which must be empty. The import makes nothing
+  there but plain files, folders and links, follows no link while it does so,
+  and keeps no mode that lets a file run as another account or gives others
+  more than you have. What the file would write is counted, shown and checked
+  against the room there is, before any of it is written. Of OpenCode's
+  interface settings it takes only how the interface looks, never a plugin,
+  and never the setting that allows requests without asking.
+- **Nobody joins a room unseen.** The agent takes with it who was in each room
+  as you last accepted that. Somebody who joined before the move without your
+  accepting them, or while the agent was on its way, is new to it, and it does
+  not act in that room until you have accepted the change.
+- **One agent, in one place.** The export marks the old copy as moved, and it
+  is not started again: not by you, not at boot, not by making an agent of the
+  same name. But a mark can be lost, as when the old machine is restored from
+  a backup, and a file can be imported twice. So the import signs out every
+  other device of the agent's Matrix account, which is used for nothing but
+  the agent. Any other copy then cannot read your messages or answer them, and
+  its key holder stops. If your homeserver will not delete a device for the
+  account's password, the import warns you, and until you remove the old copy
+  only its mark keeps it out of the room.
+- **Between the two machines.** A message you send after the export and before
+  the import is not acted on. The agent's new device refuses whatever was sent
+  before it was made, and the room tells you so.
 
 ## What is not protected yet
 
@@ -178,9 +313,48 @@ own user id inside a user namespace.
   was away, and that smith asks you about before passing them on, are kept
   there too, readable only by the bridge's account, for a day at most. Files
   you send are kept there decrypted, for the agent to read, for seven days.
+- **A program of your own is not overseen.** For an agent that runs a program
+  of yours, or a Claude Code that is not joined to Matrix, smith asks you
+  nothing and checks nothing: no permission request reaches you through smith,
+  and no message passes through it. What the program may do without asking is
+  set in the program. Claude Code's own permission rules are, like OpenCode's,
+  protection against mistakes. The box is the boundary that holds.
+- **Claude Code's login can be reached by an agent set on it.** The commands'
+  restriction and the settings above stop the plain ways: a command that reads
+  the file, and Claude Code's own file tools. But Claude Code is extended by
+  its own settings, and a command can write those. A hook written there is
+  started by Claude Code itself, without a shell and so outside the commands'
+  restriction, and can read the login; the same may hold for whatever else
+  Claude Code starts without a shell, such as a plugin's server. An address
+  written there takes Claude Code's requests, and the key or login that goes
+  with them. A key that you type at Claude Code's question about a third-party
+  platform is kept in those settings, open to every command. Treat the
+  protection as one against accidents, not against an agent set on having the
+  login. The same holds for the token by which Claude Code in a Matrix room
+  speaks to the bridge, and for its permission requests: a command that you
+  have allowed can write settings that stop Claude Code from asking you again.
+  Log each agent in separately, as smith makes
+  you do, and where you can, give an agent a key with a spending limit
+  instead.
+- **Claude Code's conversations are stored on disk.** Claude Code keeps its
+  conversations in the agent's record under `/var/lib/smith`, readable only by
+  your account, until the agent is removed. They are not encrypted there, and
+  smith sets no limit on their size or age. For one in a Matrix room, the
+  bridge also keeps the messages that Claude Code has not taken up, the
+  requests that wait, and its last answers, readable only by the bridge's
+  account. What you type at the terminal is not among them.
+- **A program's options are not secret.** What you give a program after `--`
+  with `smith new` can be read by every account on the machine, in the list of
+  processes, and by everything in the box. Never put a key there: grant it as
+  a variable.
+- **An exported agent is not encrypted.** The file that `smith export`
+  writes holds the agent's conversation and its project in the clear,
+  readable only by your account. Guard it as you would them, wherever you
+  carry or keep it.
 - **smith's group is powerful.** Anyone in it can make agents and grant
   them folders, keys and tokens. Add only yourself. smith's root service,
-  which starts the boxes, runs as root.
+  which starts the boxes, runs as root. It takes requests only on its own
+  socket on this machine, and makes no connection to any network.
 
 ## Reporting a security fault
 

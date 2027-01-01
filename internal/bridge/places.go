@@ -90,7 +90,7 @@ func changeText(changes []Change) string {
 		if i > 0 {
 			t.WriteString("\n")
 		}
-		what := map[string]string{"added": "A new file", "deleted": "Deletes the file"}[c.Status]
+		what := map[string]string{"added": "A new file", "deleted": "Deletes the file", "written": "The whole file as it will be"}[c.Status]
 		if what == "" {
 			what = "The change"
 		}

@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
@@ -19,7 +20,9 @@ import (
 
 // attachTo attaches the terminal to an agent: OpenCode's terminal
 // interface, started in the box by its supervisor, on the agent's own
-// session. Quitting the interface detaches; the agent goes on.
+// session. Quitting the interface detaches; the agent goes on. For an agent
+// that runs a program of its owner's, it joins the program's own terminal,
+// which is left with a key of its own (terminal.go).
 func attachTo(args []string, e *Env) error { return terminalIn(args, "attach", "", e) }
 
 // shellIn opens a shell in an agent's box for the owner, started by its
@@ -166,10 +169,18 @@ func terminalIn(args []string, verb, program string, e *Env) error {
 			}
 		}
 	}()
+	joined := &lasting{agent: agent}
 	go func() {
 		buf := make([]byte, 4096)
 		for {
 			n, err := os.Stdin.Read(buf)
+			if n > 0 && joined.greeted.Load() && joined.leaves(buf[:n], time.Now()) {
+				// Closing the connection is all that leaving takes: the
+				// program is told nothing.
+				joined.left.Store(true)
+				c.Close()
+				return
+			}
 			if n > 0 && attach.WriteFrame(c, attach.Data, buf[:n]) != nil {
 				return
 			}
@@ -181,6 +192,11 @@ func terminalIn(args []string, verb, program string, e *Env) error {
 	heard := false
 	for {
 		kind, p, err := attach.ReadFrame(c)
+		if err != nil && joined.greeted.Load() {
+			os.Stdout.Write(joined.restore())
+			term.Restore(in, saved)
+			return joined.ended(e.Out)
+		}
 		if err != nil {
 			// A supervisor of a release before named programs closes the
 			// connection without a word when it is asked for one.
@@ -191,7 +207,12 @@ func terminalIn(args []string, verb, program string, e *Env) error {
 		}
 		heard = true
 		switch kind {
+		case attach.Hello:
+			joined.hello(string(p), os.Stdout)
 		case attach.Data:
+			if joined.greeted.Load() {
+				joined.shown(p)
+			}
 			os.Stdout.Write(p)
 		case attach.Exit:
 			// A shell ends with its last command's status, which says

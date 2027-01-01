@@ -118,6 +118,10 @@ type Server struct {
 	// Runs are the programs that can also run one command without a
 	// terminal, by name.
 	Runs map[string]func(args []string) *exec.Cmd
+	// Terminal, if set, is the box's lasting terminal, which a client that
+	// names no program joins, in place of being given Command on a
+	// terminal of its own.
+	Terminal *Terminal
 	// Log reports each attachment.
 	Log func(format string, args ...any)
 	// RefuseInside refuses connections from inside the server's own box,
@@ -158,9 +162,10 @@ func (s *Server) serve(c net.Conn) {
 	// gives its window's size.
 	command := s.Command
 	termType := "xterm-256color"
+	named := ""
 	kind, p, err := ReadFrame(c)
 	if err == nil && kind == Program {
-		named := string(p)
+		named = string(p)
 		program, ok := s.Programs[named]
 		if !ok {
 			s.Log("attach: refused a terminal for %q, which this box does not offer", named)
@@ -189,6 +194,10 @@ func (s *Server) serve(c net.Conn) {
 		kind, p, err = ReadFrame(c)
 	}
 	if err != nil || kind != Resize || len(p) != 4 {
+		return
+	}
+	if named == "" && s.Terminal != nil {
+		s.Terminal.join(c, binary.BigEndian.Uint16(p), binary.BigEndian.Uint16(p[2:]))
 		return
 	}
 	master, slave, err := openPTY()

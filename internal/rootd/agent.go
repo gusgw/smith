@@ -5,11 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -163,6 +165,7 @@ func (s *Server) setUpServices(ctx context.Context, a Agent) error {
 		"KEYHOLDER_HOMESERVER=" + s.Config.Homeserver,
 		"KEYHOLDER_ROOMS_FILE=" + rooms,
 		"KEYHOLDER_ACCEPTED_FILE=" + filepath.Join(dir, "accepted"),
+		"KEYHOLDER_IDENTITY_FILE=" + filepath.Join(dir, "identity"),
 		"KEYHOLDER_BRIDGE_UID=" + strconv.Itoa(buid),
 		"KEYHOLDER_FILES_DIR=" + s.filesInDir(a.Name),
 		"KEYHOLDER_MAX_FILE_BYTES=" + strconv.Itoa(s.Config.Files.MaxBytes()),
@@ -190,14 +193,18 @@ func (s *Server) setUpServices(ctx context.Context, a Agent) error {
 	if a.Pin != nil {
 		pin = a.Pin.String()
 	}
-	bridgeEnv := strings.Join(append([]string{
+	// The bridge's way to what the agent runs.
+	way := []string{"BRIDGE_OPENCODE_URL=http://127.0.0.1:" + strconv.Itoa(a.Port),
+		"BRIDGE_OPENCODE_SOCKET=" + filepath.Join(s.serverDir(a.Name), units.ServerSocketName),
+		"BRIDGE_MODEL=" + s.ModelOf(a)}
+	if a.Program != nil {
+		way = []string{"BRIDGE_CLAUDE_SOCKET=" + filepath.Join(s.serverDir(a.Name), units.ServerSocketName)}
+	}
+	bridgeEnv := strings.Join(append(append([]string{
 		"BRIDGE_AGENT=" + a.Name,
 		"BRIDGE_STATE_DIR=" + filepath.Join(dir, "bridge"),
 		"BRIDGE_KEYHOLDER_SOCKET=" + units.KeyHolderSocket(a.Name),
-		"BRIDGE_OPENCODE_URL=http://127.0.0.1:" + strconv.Itoa(a.Port),
-		"BRIDGE_OPENCODE_SOCKET=" + filepath.Join(s.serverDir(a.Name), units.ServerSocketName),
 		"BRIDGE_DIRECTORY=" + a.Folder,
-		"BRIDGE_MODEL=" + s.ModelOf(a),
 		"BRIDGE_PIN=" + pin,
 		"BRIDGE_ALLOWS_FILE=" + rec.AllowsFile(),
 		"BRIDGE_FOLDERS_FILE=" + rec.FoldersFile(),
@@ -209,7 +216,7 @@ func (s *Server) setUpServices(ctx context.Context, a Agent) error {
 		"BRIDGE_SEND_DIR=" + s.filesOutDir(a.Name),
 		"BRIDGE_MAX_FILE_BYTES=" + strconv.Itoa(s.Config.Files.MaxBytes()),
 		"BRIDGE_SECRETS_FILE=" + s.leakCheckFile(a.Name),
-	}, speech...), "\n") + "\n"
+	}, way...), speech...), "\n") + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "keyholder.env"), []byte(keyEnv), 0o644); err != nil {
 		return err
 	}
@@ -268,7 +275,16 @@ func (s *Server) roomChanges(agent string) []RoomChange {
 func (s *Server) accept(agent string, c RoomChange) error {
 	path := filepath.Join(s.agentDir(agent), "accepted")
 	old, _ := os.ReadFile(path)
-	text := string(old) + c.Room + " " + c.Digest + "\n"
+	if err := s.forKeyHolder(agent, path, string(old)+c.Room+" "+c.Digest+"\n"); err != nil {
+		return err
+	}
+	log.Printf("%s: accepted the change to %s: %s", agent, c.Room, c.Changes)
+	return nil
+}
+
+// forKeyHolder puts a file in an agent's record, whole or not at all, that
+// its key holder can read and only root can write.
+func (s *Server) forKeyHolder(agent, path, text string) error {
 	gid := 0
 	if s.Accounts != nil {
 		if _, g, err := s.Accounts.Lookup(units.KeyHolderUser(agent)); err == nil {
@@ -282,6 +298,51 @@ func (s *Server) accept(agent string, c RoomChange) error {
 	if err := ownedBy(tmp, 0, gid, 0o640); err != nil {
 		return err
 	}
-	log.Printf("%s: accepted the change to %s: %s", agent, c.Room, c.Changes)
 	return os.Rename(tmp, path)
+}
+
+// masterKey is an identity's public key: 32 bytes in base64, unpadded.
+var masterKey = regexp.MustCompile(`^[A-Za-z0-9+/]{43}$`)
+
+// passOn hands the owner's identity, as one agent has confirmed it by emoji,
+// to another agent of the same owner. The key goes from one key holder's
+// record to the other's by way of this service, so that no caller can name
+// one; and the agent that takes it accepts it only if the homeserver shows
+// the same (the key holder's settle_identity).
+func (s *Server) passOn(ctx context.Context, from, to string) (bool, error) {
+	if from == to {
+		return false, errors.New("an agent cannot hand your identity to itself")
+	}
+	if _, err := s.readAgent(to); err != nil {
+		return false, err
+	}
+	if _, err := s.readAgent(from); err != nil {
+		return false, err
+	}
+	src, err := s.whoami(ctx, from)
+	if err != nil {
+		return false, fmt.Errorf("asking %s: %w", from, err)
+	}
+	if !masterKey.MatchString(src.Identity) {
+		return false, fmt.Errorf("%s has not recorded that it confirmed your identity; restart it with %s restart %s, or compare emoji with %s verify %s",
+			from, name.Command(), from, name.Command(), from)
+	}
+	dst, err := s.whoami(ctx, to)
+	if err != nil {
+		return false, fmt.Errorf("asking %s: %w", to, err)
+	}
+	if !dst.LoggedIn || dst.Owner == "" {
+		return false, fmt.Errorf("%s has not compared emoji with anyone yet; finish making it with %s new %s", to, name.Command(), to)
+	}
+	if dst.Owner != src.Owner {
+		return false, fmt.Errorf("%s belongs to %s, and %s to %s", to, dst.Owner, from, src.Owner)
+	}
+	if dst.Identity == src.Identity {
+		return false, nil
+	}
+	if err := s.forKeyHolder(to, filepath.Join(s.agentDir(to), "identity"), src.Identity+"\n"); err != nil {
+		return false, err
+	}
+	log.Printf("%s: given the identity of %s that %s confirmed", to, src.Owner, from)
+	return true, nil
 }

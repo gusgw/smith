@@ -110,8 +110,9 @@ before the acknowledgement, the same message comes again, with the same event
 id, when the connection is made again; the bridge recognises it by its event
 id, so the agent receives it once. Messages come in the order of the
 room's history, except that a held message comes when it can be delivered,
-after newer ones. `sent`, `send_failed`, `status` and `error` need no
-acknowledgement.
+after newer ones. Messages that one key opens keep their order among
+themselves; only a message that waits for its file may come after them.
+`sent`, `send_failed`, `status` and `error` need no acknowledgement.
 
 `held`, `lost` and `refused` are for the owner. The bridge posts each as a
 notice in the room, with a `send` whose `request` is the kind, a hyphen and

@@ -8,13 +8,21 @@
 // Every command OpenCode runs for the agent therefore runs restricted, and
 // so does OpenCode's own use of git.
 //
-// Started by its own name, it does one of two jobs for the supervisor:
+// Started by its own name, it does one of these jobs for the supervisor:
 //
 //	restrict opencode [PORT] -- PROGRAM ARGS...
 //	                                       run OpenCode under its restriction,
 //	                                       free to listen on its own port
 //	restrict check PORT PID                prove, from inside a command,
 //	                                       that the restriction is in force
+//	restrict program -- PROGRAM ARGS...    run a program of the owner's, in a
+//	                                       box that has no OpenCode, under
+//	                                       its restriction
+//	restrict check-program PID [PATH...]   the proof for such a box; each PATH
+//	                                       is a secret of the program's own
+//
+// In a box that runs a program of the owner's (program.go), the wrapped
+// programs keep the program's own secrets from the commands it runs.
 package main
 
 import (
@@ -72,19 +80,26 @@ func main() {
 		run(path, args[1:], os.Environ())
 	case len(os.Args) == 4 && os.Args[1] == "check":
 		os.Exit(check(os.Args[2], os.Args[3]))
+	case len(os.Args) > 3 && os.Args[1] == "program" && os.Args[2] == "--":
+		program(os.Args[3:])
+	case len(os.Args) > 2 && os.Args[1] == "check-program":
+		os.Exit(checkProgram(os.Args[2], os.Args[3:]))
 	default:
 		usage()
 	}
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, "usage: %s opencode [PORT] -- PROGRAM ARGS... | check PORT PID\n", name.Restrict())
+	fmt.Fprintf(os.Stderr, "usage: %s opencode [PORT] -- PROGRAM ARGS... | check PORT PID | program -- PROGRAM ARGS... | check-program PID [PATH...]\n", name.Restrict())
 	os.Exit(2)
 }
 
 // wrapped runs the real program mounted under box.Real, restricted.
 func wrapped(exe string) {
 	env := os.Environ()
+	if ownProgram(exe) {
+		run(box.Real+exe, os.Args, env)
+	}
 	if !restrict.CommandsRestricted() {
 		env = restrict.CommandEnv(env)
 		runtime.LockOSThread()

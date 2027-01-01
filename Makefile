@@ -20,7 +20,10 @@ KH_OUT   := matrix/target/$(KH_TARGET)/release/keyholder
 KH_CHECK := file bin/$(NAME)-matrix | grep -q 'statically linked' || { echo 'key holder is not static'; exit 1; }
 endif
 
-.PHONY: build test test-homeserver test-matrix lint check pr-check oldest-rust names clean install uninstall release packages
+.PHONY: build test test-homeserver test-matrix lint check oldest-rust clean install uninstall release packages
+
+# Targets of your own, if you have any.
+-include dev.mk
 
 build:
 	mkdir -p bin
@@ -35,10 +38,12 @@ build:
 	$(KH_CHECK)
 
 # The OpenCode contract tests run against the pinned release, downloaded and
-# checked once by scripts/fetch-opencode.sh.
+# checked once by scripts/fetch-opencode.sh, and the tests that run Claude
+# Code against its pinned release, which scripts/fetch-claude.sh fetches.
 test:
 	scripts/fetch-opencode.sh >/dev/null
-	OPENCODE_BIN="$$(scripts/fetch-opencode.sh)" go test -race ./...
+	scripts/fetch-claude.sh >/dev/null
+	OPENCODE_BIN="$$(scripts/fetch-opencode.sh)" CLAUDE_BIN="$$(scripts/fetch-claude.sh)" go test -race ./...
 	cd matrix && cargo test
 
 test-homeserver:
@@ -64,17 +69,12 @@ lint:
 	cd matrix && cargo fmt --check && cargo clippy --all-targets -- -D warnings
 	cd matrix && cargo audit
 
-names:
-	scripts/check-names.sh
-
 check: lint test build
-
-pr-check: check names test-matrix oldest-rust
 
 # The key holder built natively with the oldest Rust its Matrix library
 # supports, as a distribution's package may build it: newer compilers prove
-# more on their own, so a build that passes on them can fail on this one
-# (issue #201). rustup toolchain install $(OLDEST_RUST) --profile minimal
+# more on their own, so a build that passes on them can fail on this one.
+# rustup toolchain install $(OLDEST_RUST) --profile minimal
 OLDEST_RUST ?= 1.96.0
 oldest-rust:
 	cd matrix && KEYHOLDER_VERSION=$(VERSION) cargo +$(OLDEST_RUST) build --release --locked

@@ -6,6 +6,11 @@ own systemd-nspawn container and can use only what its owner has granted at
 the terminal. The owner gives the agent work in Matrix and answers its
 permission requests there, and the two can send each other files.
 
+A box can also run Claude Code, or a program of your own, in place of the
+agent that smith brings. smith then provides the box, the grants and a
+terminal that lasts while you are away, and the program brings its own way of
+talking to you.
+
 It needs a Linux machine with systemd 254 or later, Linux 6.7 or later and
 root, a Matrix homeserver, and a model endpoint that speaks the
 OpenAI-compatible interface.
@@ -24,5 +29,11 @@ with anything that matters.
   [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 - To contribute, see [CONTRIBUTING.md](CONTRIBUTING.md); to report a security
   fault, see [SECURITY.md](SECURITY.md).
+
+## Use of AI
+
+Most of smith's code, tests and documentation were written by an AI model,
+Claude, made by Anthropic, under the direction of smith's maintainer, who is
+responsible for them.
 
 Licence: MIT.

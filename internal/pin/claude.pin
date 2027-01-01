@@ -1,0 +1,10 @@
+# The Claude Code release that an agent made with --claude runs: the
+# program for Linux on x86-64, as its maker publishes it. The checksum is
+# the one that the release's manifest gives for linux-x64; the manifest's
+# signature was checked when this pin was made.
+# Change only after the tests in cmd/supervisor pass with CLAUDE_BIN set to
+# the new program.
+VERSION=2.1.352
+URL=https://downloads.claude.ai/claude-code-releases/2.1.352/linux-x64/claude
+SHA256=8bc94a846d365351c589c3e249b3c15de0f4fa7b17e32b903ad137d9cfdfa2fa
+SIZE=319918768

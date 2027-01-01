@@ -54,24 +54,26 @@ func TestEachGrantIsCheckedWithoutItsValue(t *testing.T) {
 	})
 	for _, c := range []struct{ kind, value, state, detail string }{
 		{"bind", filepath.Join(home, "project") + ":ro", OK, "read-only"},
-		{"bind", filepath.Join(home, "gone"), Missing, "does not exist"},
+		// What is missing says what would make it, as when an agent has
+		// come from another machine with grants that this one cannot give.
+		{"bind", filepath.Join(home, "gone"), Missing, "does not exist on the host; make the folder, or revoke the grant"},
 		{"token", "search", OK, "tokens/search, read-only"},
-		{"token", "other", Missing, "does not exist"},
+		{"token", "other", Missing, "tokens/other does not exist on the host; put the token in that file, readable only by you"},
 		{"env", "API_KEY=token:search", OK, "API_KEY set from token search (value not shown)"},
-		{"env", "API_KEY=token:other", Missing, "does not exist"},
+		{"env", "API_KEY=token:other", Missing, "tokens/other does not exist on the host; put the token in that file"},
 		{"gcp", "build", OK, "service account key"},
-		{"gcp", "other", Missing, "does not exist"},
+		{"gcp", "other", Missing, "gcp/other.json does not exist on the host; put the service account's key in that file"},
 		{"aws", "work", OK, "profile work only"},
-		{"aws", "play", Missing, "no profile play"},
+		{"aws", "play", Missing, "no profile play in ~/.aws; make it on the host with aws configure --profile play"},
 		{"gh", "true", OK, "~/.config/gh"},
-		{"glab", "true", Missing, "does not exist"},
+		{"glab", "true", Missing, "~/.config/glab-cli does not exist on the host; log in on the host with glab auth login"},
 		{"ssh-key", "forge", OK, "in your ssh agent"},
 		{"ssh-key", "locked", Locked, "locked"},
 		{"ssh-key", "absent", Missing, "add it on the host with ssh-add"},
-		{"ssh-key", "nokey", Missing, "no ~/.ssh/id_ed25519-nokey"},
+		{"ssh-key", "nokey", Missing, "no ~/.ssh/id_ed25519-nokey (or id_rsa-, id_, plain) .pub on the host; copy the key's public half there, or make a key with ssh-keygen, and load the key with ssh-add"},
 		{"room", "!r:x", OK, "Matrix room"},
 		{"hide", filepath.Join(home, "project"), OK, "covered in the box"},
-		{"hide", filepath.Join(home, "gone"), Missing, "does not exist"},
+		{"hide", filepath.Join(home, "gone"), Missing, "does not exist on the host; put it back, or revoke the grant"},
 		{"allow", "shell:make *", OK, "standing permission"},
 	} {
 		s := Check(c.kind, c.value, e)

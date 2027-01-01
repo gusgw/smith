@@ -30,6 +30,7 @@ import (
 	"smith/internal/engine"
 	"smith/internal/grants"
 	"smith/internal/name"
+	"smith/internal/pin"
 	"smith/internal/units"
 	"smith/internal/version"
 )
@@ -57,6 +58,13 @@ type Request struct {
 	// for the op "start": the owner's, given to an agent with the wayland
 	// grant.
 	Display string `json:"display,omitempty"`
+	// Program, for the op "new", makes an agent that runs a program of
+	// its owner's in place of OpenCode, and for the op "program" changes
+	// what such an agent runs.
+	Program *Program `json:"program,omitempty"`
+	// Move is what the ops "export" and "import" carry, whose Kind is
+	// "begin", "finish" or, for an export, "undo".
+	Move *Move `json:"move,omitempty"`
 }
 
 // Response answers it.
@@ -79,6 +87,15 @@ type Response struct {
 	// to another agent too, or a granted token file that does not exist.
 	Warnings []string      `json:"warnings,omitempty"`
 	Agents   []AgentStatus `json:"agents,omitempty"`
+	// Program is what an agent runs in place of OpenCode, in words, for
+	// the op "program", and what was asked after for the op "install",
+	// which also says whether it is Installed.
+	Program   string `json:"program,omitempty"`
+	Installed bool   `json:"installed,omitempty"`
+	// Release is the pinned release of it, for the command to fetch.
+	Release *pin.Release `json:"release,omitempty"`
+	// Export is what the beginning of the op "export" gives.
+	Export *Export `json:"export,omitempty"`
 }
 
 // AgentStatus is one agent in a status answer.
@@ -107,6 +124,17 @@ type AgentStatus struct {
 	// SelfCheck is what the key holder's last self-check found; nil if it
 	// has not run.
 	SelfCheck *SelfCheck `json:"self_check,omitempty"`
+	// Matrix is set for one that runs Claude Code and is joined to Matrix.
+	Matrix bool `json:"matrix,omitempty"`
+	// Program is what it runs in place of OpenCode, in words; empty for an
+	// agent that runs OpenCode. Such an agent has no key holder, bridge,
+	// owner in Matrix or model.
+	Program string `json:"program,omitempty"`
+	// Moved is set for an agent that was exported to move to another
+	// machine, and Importing, the archive's SHA-256, for one whose import
+	// here was not finished. Neither can be started.
+	Moved     *Moved `json:"moved,omitempty"`
+	Importing string `json:"importing,omitempty"`
 }
 
 // SelfCheck is the key holder's last self-check, from audit.json beside its
@@ -151,6 +179,13 @@ type Agent struct {
 	Owner string `json:"owner,omitempty"`
 	// Pin keeps the agent's model to particular hosts behind a router.
 	Pin *Pin `json:"pin,omitempty"`
+	// Program is what the agent runs in place of OpenCode, if it does.
+	Program *Program `json:"program,omitempty"`
+	// Moved marks an agent that was exported to move to another machine,
+	// and Importing, the SHA-256 of its archive, one whose import here is
+	// not finished (move.go). Neither is started.
+	Moved     *Moved `json:"moved,omitempty"`
+	Importing string `json:"importing,omitempty"`
 }
 
 // OwnerOf is the agent's owner: its own, or the installation's.
@@ -219,6 +254,9 @@ type Server struct {
 	Command func(a Agent) []string
 	// InBox reports whether a process is inside a box; tests replace it.
 	InBox func(pid int32) bool
+	// atKeys holds the agents whose keys a key holder command is using,
+	// with the command.
+	atKeys sync.Map
 	// Users looks up an account; tests replace it.
 	Users func(uid uint32) (*user.User, error)
 	// OwnerAccount looks up the account an agent runs as; nil means
@@ -228,6 +266,9 @@ type Server struct {
 	// CoversChanged tells KeepCovered to look again; nil if it does not
 	// run. It must hold one sign.
 	CoversChanged chan struct{}
+	// ClaudeCode is the release of Claude Code to install and run; nil
+	// means the pinned one. Tests give another.
+	ClaudeCode *pin.Release
 
 	mu sync.Mutex // one change at a time
 }
@@ -336,6 +377,11 @@ func (s *Server) readAgent(a string) (*Agent, error) {
 
 // Handle answers one request from a caller already checked.
 func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
+	// What is passed with this request is read from its connection
+	// (serve), and holds up no other request.
+	if r.Op == "install" {
+		return s.install(r, nil)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fail := func(f string, a ...any) Response { return Response{Error: fmt.Sprintf(f, a...)} }
@@ -356,6 +402,14 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		if p := nameProblem(r.Agent); p != "" {
 			return fail("%s", p)
 		}
+		if err := s.dropUnfinished(r.Agent); err != nil {
+			return fail("%v", err)
+		}
+		// An agent that has moved away, or has not finished arriving, is
+		// not taken up as one half made.
+		if a, err := s.readAgent(r.Agent); err == nil && held(a) != "" {
+			return fail("%s", held(a))
+		}
 		if _, err := os.Stat(s.agentDir(r.Agent)); err == nil {
 			return fail("there is already an agent called %s", r.Agent)
 		}
@@ -369,6 +423,44 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		folder := filepath.Clean(r.Folder)
 		if fi, err := os.Stat(folder); err != nil || !fi.IsDir() || !filepath.IsAbs(folder) {
 			return fail("the folder %q is not an absolute path to a folder", r.Folder)
+		}
+		if r.Program != nil {
+			// A program of the owner's in place of OpenCode: no model, and
+			// unless it is joined to Matrix no owner there and no accounts.
+			if r.Owner != "" && !r.Program.Matrix || r.Model != "" || r.Token != "" {
+				return fail("an agent that runs a program of its own has no owner in Matrix and no model of %s's; leave them out", name.Name)
+			}
+			if r.Owner != "" && !matrixID.MatchString(r.Owner) {
+				return fail("%q is not a Matrix id such as @you:example.org", r.Owner)
+			}
+			if err := r.Program.check(); err != nil {
+				return fail("%v", err)
+			}
+			if err := s.passable(r.Agent); err != nil {
+				return fail("%v", err)
+			}
+			made := Agent{Name: r.Agent, User: u.Username, Folder: folder, Owner: r.Owner, Program: r.Program}
+			if err := s.writeAgent(made); err != nil {
+				return fail("%v", err)
+			}
+			g, _ := grants.Parse("bind", folder)
+			given := []grants.Grant{g}
+			if r.Program.Kind == ClaudeCode {
+				// As the folder is granted: Claude Code may keep the login
+				// that the owner makes in the box.
+				given = append(given, grants.Grant{Kind: "claude-login", Value: "true"})
+			}
+			for _, x := range given {
+				if _, err := s.record(r.Agent).Change(true, x, fmt.Sprintf("new by uid %d", c.UID)); err != nil {
+					return fail("%v", err)
+				}
+			}
+			if made.inMatrix() {
+				if err := s.setUpServices(ctx, made); err != nil {
+					return fail("%v", err)
+				}
+			}
+			return Response{OK: true, Changed: true, Warnings: s.sharedFolders(r.Agent, g)}
 		}
 		if r.Owner != "" && !matrixID.MatchString(r.Owner) {
 			return fail("%q is not a Matrix id such as @you:example.org", r.Owner)
@@ -419,14 +511,35 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		if running, _ := s.Engine.Running(ctx, name.Machine(a.Name)); running {
 			return fail("%s is already running", r.Agent)
 		}
-		moved, err := s.movePort(a)
-		if err != nil {
-			return fail("%v", err)
+		// An agent that has moved to another machine is not started here,
+		// by its owner or at boot; nor is one that has not finished
+		// arriving. A start ends an export that is under way.
+		if why := held(a); why != "" {
+			return fail("%s", why)
 		}
-		if err := s.setUpServices(ctx, *a); err != nil {
-			return fail("%v", err)
+		// Two programs on the same keys spoil what each is doing.
+		if at, busy := s.atKeys.Load(a.Name); busy {
+			if at == "verify" {
+				return fail("%s is comparing emoji with you; finish that first, or press Ctrl-C where %s verify runs", a.Name, name.Command())
+			}
+			return fail("another command is at work on the keys of %s; let it finish first", a.Name)
 		}
-		if s.Units != nil {
+		os.Remove(s.passFile(a.Name))
+		// The port is an OpenCode agent's, and the accounts and the two
+		// services beside the box those of one that is in Matrix.
+		moved := ""
+		matrix := s.Units != nil && a.inMatrix()
+		if a.Program == nil {
+			if moved, err = s.movePort(a); err != nil {
+				return fail("%v", err)
+			}
+		}
+		if a.inMatrix() {
+			if err := s.setUpServices(ctx, *a); err != nil {
+				return fail("%v", err)
+			}
+		}
+		if matrix {
 			if why := s.notReady(ctx, a.Name); why != "" {
 				return fail("%s is not ready: %s; run %s new %s to finish setting it up", a.Name, why, name.Command(), a.Name)
 			}
@@ -451,7 +564,7 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 			}
 			return fail("%v", err)
 		}
-		if s.Units != nil {
+		if matrix {
 			if out, err := s.Units.Run(ctx, "systemctl", "start", name.KeyHolder()+"@"+r.Agent+".socket",
 				name.KeyHolder()+"@"+r.Agent+".service", name.Bridge()+"@"+r.Agent+".service"); err != nil {
 				return fail("the box started, but its key holder or bridge did not: %v: %s", err, strings.TrimSpace(string(out)))
@@ -462,7 +575,7 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		// That is said here, with the box's own reason, and its key holder
 		// and bridge are not left running without it.
 		if stopped, why := s.stoppedAtOnce(ctx, r.Agent, began); stopped {
-			if s.Units != nil {
+			if matrix {
 				s.Units.Run(ctx, "systemctl", "stop", name.Bridge()+"@"+r.Agent+".service",
 					name.KeyHolder()+"@"+r.Agent+".service", name.KeyHolder()+"@"+r.Agent+".socket")
 			}
@@ -472,10 +585,11 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		return Response{OK: true, Changed: true, Warnings: warnings}
 
 	case "stop":
-		if _, err := s.readAgent(r.Agent); err != nil {
+		a, err := s.readAgent(r.Agent)
+		if err != nil {
 			return fail("%v", err)
 		}
-		if s.Units != nil {
+		if s.Units != nil && a.inMatrix() {
 			s.Units.Run(ctx, "systemctl", "stop", name.Bridge()+"@"+r.Agent+".service",
 				name.KeyHolder()+"@"+r.Agent+".service", name.KeyHolder()+"@"+r.Agent+".socket")
 		}
@@ -495,6 +609,9 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		if err != nil {
 			return fail("%v", err)
 		}
+		if a.Program != nil {
+			return fail("%s", noMatrix(a, "it has no model here to show or change"))
+		}
 		if r.Value == "" || r.Value == a.Model {
 			return Response{OK: true, Model: s.ModelOf(*a)}
 		}
@@ -512,6 +629,9 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		a, err := s.readAgent(r.Agent)
 		if err != nil {
 			return fail("%v", err)
+		}
+		if a.Program != nil {
+			return fail("%s", noMatrix(a, "it has no model here to pin"))
 		}
 		var p *Pin
 		switch r.Kind {
@@ -531,6 +651,15 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 			return fail("%v", err)
 		}
 		return Response{OK: true, Changed: true, Pin: a.Pin}
+
+	case "program":
+		// What an agent runs in place of OpenCode, from its next start; no
+		// Program asks only.
+		a, err := s.readAgent(r.Agent)
+		if err != nil {
+			return fail("%v", err)
+		}
+		return s.setProgram(a, r.Program)
 
 	case "enable", "disable":
 		if _, err := s.readAgent(r.Agent); err != nil {
@@ -575,6 +704,12 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		os.RemoveAll(s.serverDir(r.Agent))
 		return Response{OK: true, Changed: true}
 
+	case "export":
+		return s.export(ctx, r)
+
+	case "import":
+		return s.importAgent(ctx, c, r)
+
 	case "status":
 		entries, _ := os.ReadDir(filepath.Join(s.StateDir, "agents"))
 		var out []AgentStatus
@@ -585,9 +720,13 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 			}
 			running, _ := s.Engine.Running(ctx, name.Machine(a.Name))
 			st := AgentStatus{Name: a.Name, Running: running, Folder: a.Folder, Owner: s.OwnerOf(*a),
-				Model: s.ModelOf(*a), Stopped: len(s.roomChanges(a.Name)), Versions: map[string]string{}}
+				Model: s.ModelOf(*a), Stopped: len(s.roomChanges(a.Name)), Versions: map[string]string{},
+				Moved: a.Moved, Importing: a.Importing}
 			if a.Pin != nil {
 				st.Pin = a.Pin.String()
+			}
+			if a.Program != nil {
+				s.programStatus(*a, &st)
 			}
 			for part, dir := range map[string]string{"key holder": "keyholder", "bridge": "bridge"} {
 				if b, err := readPlain(filepath.Join(s.agentDir(a.Name), dir, "version")); err == nil {
@@ -599,12 +738,16 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 					o, _ := s.Units.Run(ctx, "systemctl", "is-active", unit)
 					return strings.TrimSpace(string(o))
 				}
-				st.KeyHolder = state(name.KeyHolder() + "@" + a.Name + ".service")
-				st.Bridge = state(name.Bridge() + "@" + a.Name + ".service")
+				if a.inMatrix() {
+					st.KeyHolder = state(name.KeyHolder() + "@" + a.Name + ".service")
+					st.Bridge = state(name.Bridge() + "@" + a.Name + ".service")
+				}
 				o, _ := s.Units.Run(ctx, "systemctl", "is-enabled", units.AgentUnit(a.Name))
 				st.Enabled = strings.TrimSpace(string(o)) == "enabled"
 			}
-			st.SelfCheck = s.selfCheck(a.Name, st.KeyHolder)
+			if a.inMatrix() {
+				st.SelfCheck = s.selfCheck(a.Name, st.KeyHolder)
+			}
 			if _, err := os.Lstat(filepath.Join(s.agentDir(a.Name), "keyholder", "identity-changed")); err == nil {
 				st.IdentityChanged = true
 			}
@@ -622,6 +765,9 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		a, err := s.readAgent(r.Agent)
 		if err != nil {
 			return fail("%v", err)
+		}
+		if !a.inMatrix() {
+			return fail("%s", noMatrix(a, "no account is recorded for it"))
 		}
 		if other := s.accountUser(r.Agent, r.Value); other != "" {
 			return fail("the account %s is already used by the agent %s; each agent needs an account of its own", r.Value, other)
@@ -660,6 +806,14 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		}
 		return fail("that change is no longer the one waiting; run %s accept %s again to see the room as it is now", name.Command(), r.Agent)
 
+	case "pass-on":
+		// Value is the agent that confirmed the owner's identity.
+		changed, err := s.passOn(ctx, r.Value, r.Agent)
+		if err != nil {
+			return fail("%v", err)
+		}
+		return Response{OK: true, Changed: changed}
+
 	case "grants":
 		if _, err := s.readAgent(r.Agent); err != nil {
 			return fail("%v", err)
@@ -682,6 +836,14 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		g, err := grants.Parse(r.Kind, r.Value)
 		if err != nil {
 			return fail("%v", err)
+		}
+		if why := programGrant(a, g); why != "" && r.Op == "grant" {
+			return fail("%s", why)
+		}
+		if o, err := s.owner(*a); err == nil && r.Op == "grant" && a.Program != nil && a.Program.Kind == ClaudeCode &&
+			g.Kind == "bind" && g.Folder() == filepath.Join(o.Home, ".claude") {
+			return fail("in the box, %s has a folder of its own for Claude Code in the place of %s; grant the folders in it that the agent needs, such as %s/skills",
+				a.Name, g.Folder(), g.Folder())
 		}
 		if g.Kind == "bind" {
 			path, _, _ := strings.Cut(g.Value, ":")
@@ -753,7 +915,15 @@ func (s *Server) applyLive(ctx context.Context, agent string, g grants.Grant, ad
 		}
 		return s.applySSHLive(agent)
 	case "token", "env", "aws", "gcp", "gh", "glab":
-		return s.applySecretsLive(ctx, agent, g, add)
+		live, warnings := s.applySecretsLive(ctx, agent, g, add)
+		if a, err := s.readAgent(agent); err == nil && a.Program != nil && live && slices.Contains([]string{"env", "aws", "gcp"}, g.Kind) {
+			// These are given as variables. OpenCode's commands load them
+			// afresh, each as it starts; a program of the owner's got them
+			// when it started, and what it runs has them from it.
+			return false, append(warnings, fmt.Sprintf("the program that is running keeps the variables it was started with, and so does what it runs, until you restart the agent: %s restart %s",
+				name.Command(), agent))
+		}
+		return live, warnings
 	case "memory", "cpus":
 		// systemd changes a running service's limits at once.
 		if !running || s.Units == nil {
@@ -788,6 +958,14 @@ func (s *Server) applyLive(ctx context.Context, agent string, g grants.Grant, ad
 			return false, nil
 		}
 		return s.applyGPULive(ctx, agent, add)
+	case "claude-login":
+		// Granted, there is nothing to change in a running box: a login
+		// made there from now on is kept. Revoked, the login kept is
+		// deleted at once.
+		if add {
+			return running, nil
+		}
+		return s.revokeClaudeLogin(ctx, agent)
 	}
 	return false, nil
 }
@@ -1042,7 +1220,7 @@ func (s *Server) spec(a Agent, display string) (box.Spec, []string, error) {
 			warnings = append(warnings, fmt.Sprintf("%s is not given: %v", path, err))
 			continue
 		}
-		binds = append(binds, box.Bind{Source: real, Target: path, ReadOnly: mode == "ro"})
+		binds = append(binds, box.Bind{Source: real, Target: claudePlace(a, owner, all, path), ReadOnly: mode == "ro"})
 	}
 	extra, missing := s.grantBinds(a.Name, owner, all)
 	binds = append(binds, extra...)
@@ -1067,14 +1245,14 @@ func (s *Server) spec(a Agent, display string) (box.Spec, []string, error) {
 			return box.Spec{}, nil, fmt.Errorf("%s does not start: %s is hidden from it, and may have been moved to where it can be read (%s). Hide it where it is now, or, if it is gone, run %s revoke %s hide %s",
 				a.Name, g.Value, why, name.Command(), a.Name, g.Value)
 		}
-		hidden = append(hidden, g.Value)
+		hidden = append(hidden, claudePlace(a, owner, all, g.Value))
 	}
 	for _, d := range anchors(a, all, all) {
 		real, err := s.realPath(d)
 		if err != nil {
 			return box.Spec{}, nil, err
 		}
-		binds = append(binds, box.Bind{Source: real, Target: d})
+		binds = append(binds, box.Bind{Source: real, Target: claudePlace(a, owner, all, d)})
 	}
 	var props []string
 	for _, g := range all {
@@ -1147,7 +1325,13 @@ func (s *Server) spec(a Agent, display string) (box.Spec, []string, error) {
 		spec.Command = s.Command(a)
 		return spec, warnings, nil
 	}
-	ocBinds, env, err := s.prepareOpenCode(a, owner, runDir)
+	var ocBinds []box.Bind
+	var env []string
+	if a.Program != nil {
+		ocBinds, env, err = s.prepareProgram(a, owner, runDir, root, all)
+	} else {
+		ocBinds, env, err = s.prepareOpenCode(a, owner, runDir)
+	}
 	if err != nil {
 		return box.Spec{}, nil, err
 	}
@@ -1331,7 +1515,12 @@ func (s *Server) serveConn(ctx context.Context, conn *net.UnixConn) {
 		s.streamKeyholder(ctx, conn, rd, r)
 		return
 	}
-	resp := s.Handle(ctx, c, r)
+	var resp Response
+	if r.Op == "install" && r.Value == "" {
+		resp = s.install(r, patient{conn, rd})
+	} else {
+		resp = s.Handle(ctx, c, r)
+	}
 	result := "done"
 	if !resp.OK {
 		result = "failed: " + resp.Error

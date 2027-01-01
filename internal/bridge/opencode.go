@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +33,9 @@ type OpenCode struct {
 	mu      sync.Mutex
 	asked   map[string]string
 	helpers map[string]bool
+	// elsewhere is set while the conversation is still in the folder it was
+	// made for, which is no longer the agent's (see follow).
+	elsewhere bool
 }
 
 // Start waits until the server answers, creates or adopts the agent's one
@@ -54,11 +59,15 @@ func (o *OpenCode) Start(ctx context.Context, allowed []string) error {
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
-	if _, err := o.C.CreateSession(ctx, opencode.CreateSession{ID: o.SessionID, Directory: o.Directory}); err != nil {
+	session, err := o.C.CreateSession(ctx, opencode.CreateSession{ID: o.SessionID, Directory: o.Directory})
+	if err != nil {
+		return err
+	}
+	if err := o.follow(ctx, session); err != nil {
 		return err
 	}
 	// The conversation moves to the agent's model, which may have changed
-	// since a model was chosen for it at the terminal (issue #174).
+	// since a model was chosen for it at the terminal.
 	if o.Model != "" {
 		if err := o.C.SwitchModel(ctx, o.SessionID, opencode.ProviderID, o.Model); err != nil {
 			return fmt.Errorf("switching the conversation to %s: %w", o.Model, err)
@@ -67,7 +76,122 @@ func (o *OpenCode) Start(ctx context.Context, allowed []string) error {
 	return o.SetRules(ctx, nil, allowed)
 }
 
+// follow moves an adopted conversation to the agent's folder, if it was
+// made for another: an agent that has moved to another machine may have its
+// project at another path there. OpenCode keeps the folder in
+// its own record of the conversation, and takes no prompt for one whose
+// folder is gone.
+//
+// Moving sets the agent going on whatever waits in its queue. If a restart
+// cut a turn off, the move is therefore left to the bridge's first message
+// to the agent (arrive), so that the turn cut off is taken up before the
+// queue, as after any restart. If messages wait behind a turn that the owner
+// stopped, it is left to the owner's next message: they were told that what
+// waits does so until they write again (Parked). With nothing waiting, the
+// conversation is moved at once.
+func (o *OpenCode) follow(ctx context.Context, s opencode.Session) error {
+	at := s.Location.Directory
+	if at == "" || filepath.Clean(at) == filepath.Clean(o.Directory) {
+		return nil
+	}
+	log.Printf("the conversation was made for %s, and the agent's folder is now %s", strconv.QuoteToGraphic(at), o.Directory)
+	cut, err := o.Stranded(ctx)
+	if err != nil {
+		return err
+	}
+	queue, err := o.C.Queue(ctx, o.SessionID)
+	if err != nil {
+		return err
+	}
+	if cut != (Stranded{}) || len(queue) > 0 {
+		o.mu.Lock()
+		o.elsewhere = true
+		o.mu.Unlock()
+		return nil
+	}
+	return o.move(ctx)
+}
+
+// moveWait is how long a conversation may take to arrive in its new
+// folder.
+const moveWait = 30 * time.Second
+
+// move moves the conversation to the agent's folder, and waits until
+// OpenCode shows it there.
+func (o *OpenCode) move(ctx context.Context) error {
+	if err := o.C.Move(ctx, o.SessionID, o.Directory); err != nil {
+		return fmt.Errorf("moving the conversation to %s: %w", o.Directory, err)
+	}
+	for deadline := time.Now().Add(moveWait); ; {
+		s, err := o.C.GetSession(ctx, o.SessionID)
+		if err != nil {
+			return err
+		}
+		if filepath.Clean(s.Location.Directory) == filepath.Clean(o.Directory) {
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the conversation did not move to %s within %s", o.Directory, moveWait)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	o.mu.Lock()
+	o.elsewhere = false
+	o.mu.Unlock()
+	log.Printf("moved the conversation to %s", o.Directory)
+	return nil
+}
+
+// waitsElsewhere reports whether the conversation still waits to be moved.
+func (o *OpenCode) waitsElsewhere() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.elsewhere
+}
+
+// arrive gives the agent a message while its conversation still waits in a
+// folder that is gone, and moves the conversation. A message that joins
+// what the agent is doing, as the bridge's own to an agent cut off in a
+// turn, must come before the queue, which the move sets going. So it is
+// admitted first, in the one way that OpenCode allows for a conversation
+// whose folder is gone, and the move then sets the agent going on it. Any
+// other message follows the move, behind the queue, where it belongs.
+func (o *OpenCode) arrive(ctx context.Context, eventID, text string, steer bool) error {
+	if !steer {
+		if err := o.move(ctx); err != nil {
+			return err
+		}
+		return o.C.Prompt(ctx, o.SessionID, opencode.Prompt{ID: opencode.PromptID(eventID), Text: text, Delivery: "queue"})
+	}
+	if err := o.C.Admit(ctx, o.SessionID, opencode.PromptID(eventID), text); err != nil {
+		return err
+	}
+	if err := o.move(ctx); err != nil {
+		return err
+	}
+	// The agent is at work a moment after the move, and until then it
+	// still looks cut off.
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if s, err := o.Stranded(ctx); err != nil || s == (Stranded{}) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
 func (o *OpenCode) Prompt(ctx context.Context, eventID, text string, steer bool) error {
+	if o.waitsElsewhere() {
+		return o.arrive(ctx, eventID, text, steer)
+	}
 	delivery := "queue"
 	if steer {
 		delivery = "steer"
@@ -78,6 +202,11 @@ func (o *OpenCode) Prompt(ctx context.Context, eventID, text string, steer bool)
 func (o *OpenCode) Interrupt(ctx context.Context) error { return o.C.Interrupt(ctx, o.SessionID) }
 
 func (o *OpenCode) Pending(ctx context.Context) ([]Request, error) {
+	// A conversation that waits in a folder that is gone works on nothing,
+	// and OpenCode will not list what it asks.
+	if o.waitsElsewhere() {
+		return nil, nil
+	}
 	sessions, err := o.working(ctx)
 	if err != nil {
 		return nil, err
@@ -542,6 +671,10 @@ func (o *OpenCode) Stranded(ctx context.Context) (Stranded, error) {
 }
 
 func (o *OpenCode) Release(ctx context.Context, queued string) error {
+	if o.waitsElsewhere() {
+		// Moving the conversation sets the agent going on its queue.
+		return o.move(ctx)
+	}
 	return o.C.Release(ctx, o.SessionID, queued)
 }
 

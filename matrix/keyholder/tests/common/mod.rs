@@ -1021,6 +1021,16 @@ impl Proxy {
         Err(anyhow!("the proxy never applied {action} to {path_end}"))
     }
 
+    /// Lets every request go on that the proxy holds back.
+    pub async fn release(&self) -> Result<()> {
+        matrix_sdk::reqwest::Client::new()
+            .post(format!("{}/_proxy/release", self.url))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
     pub async fn clear(&self) -> Result<()> {
         matrix_sdk::reqwest::Client::new()
             .delete(format!("{}/_proxy/rules", self.url))

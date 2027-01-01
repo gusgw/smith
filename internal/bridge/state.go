@@ -121,12 +121,26 @@ func LoadState(dir string) (*State, error) {
 }
 
 // Save writes the record atomically: a crash leaves the old one or the new.
-func (s *State) Save() error {
-	b, err := json.MarshalIndent(s, "", "  ")
+func (s *State) Save() error { return writeRecord(s.path, s) }
+
+// readRecord reads a record into v, and leaves v as it is if there is none.
+func readRecord(path string, v any) error {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".new"
+	return json.Unmarshal(b, v)
+}
+
+func writeRecord(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".new"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
@@ -142,12 +156,12 @@ func (s *State) Save() error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, s.path); err != nil {
+	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}
 	// The rename itself lasts through a power cut only once the folder is
 	// written to disk.
-	dir, err := os.Open(filepath.Dir(s.path))
+	dir, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err
 	}

@@ -9,6 +9,10 @@ talk to the agent from Element, on a computer or a phone, through an
 end-to-end encrypted Matrix room. The agent can use only the folders, keys and
 tokens you grant it, and you grant them only at the machine's terminal.
 
+A box can instead run Claude Code, or a program of your own, which smith keeps
+running in a terminal that you attach to and leave. Such an agent has no
+Matrix account of smith's. Section 8 covers it.
+
 ## What you need
 
 - **A Linux machine on 64-bit Intel or AMD** (x86-64), running systemd 254 or
@@ -32,6 +36,9 @@ tokens you grant it, and you grant them only at the machine's terminal.
   and the endpoint's token if it needs one.
 - **Access to GitHub during set-up**, from which smith downloads one fixed
   version of OpenCode, the program that runs inside each box, and checks it.
+- **For an agent that runs Claude Code**, access to Anthropic's download
+  server when you make the first one, and a login or a key for Claude Code.
+  Such an agent needs no Matrix account and no model endpoint.
 
 ## 1. Install smith
 
@@ -299,20 +306,24 @@ needs, and step 5 runs it.
      agent's recovery key instead of showing a new one.
    - **`3. Granting the room you share with the agent.`** smith prints `In
      Element, start a direct chat with @smith.helper:example.org` and waits.
-     In Element on a computer, choose the **+** beside the list of rooms,
-     then **Start new chat**. Type the agent's Matrix id and choose **Go**.
-     If Element waits for a first message before it invites the agent, send
-     one, such as `hello`; the agent never sees it. smith then asks
-     `Grant the room !…? [y/N]`. Type `y` and press Enter.
+     In Element on a computer, choose the **+** beside the list of rooms, then
+     **Start chat** (**Start new chat** in some versions). Type the agent's
+     Matrix id and choose **Go**, and **Continue** if Element asks whether to
+     start a chat with a new contact. If Element waits for a first message
+     before it invites the agent, send one, such as `hello`; the agent never
+     sees it. smith then asks `Grant the room !…? [y/N]`. Type `y` and press
+     Enter.
    - **`4. Comparing emoji, so that you and the agent trust each other.`** In
      Element, open the direct chat and click the agent's name at the top of
      it. In the panel that opens, choose **People** if it is shown, then the
-     agent, then **Verify**, then **Verify by emoji**. Element shows seven
-     emoji with their names, and smith shows the agent's seven. If they are
-     the same and in the same order, choose **They match** in Element and
-     type `yes` at the terminal; smith answers `Verified.` If they differ,
-     choose **They don't match** and type `no`. Nothing is then trusted, and
-     you can try again by running the same `smith new` command.
+     agent, then **Verify User**, **Start Verification** and **Verify by
+     emoji**. Element shows seven emoji with their names, and smith shows the
+     agent's seven. If they are the same and in the same order, choose **They
+     match** in Element and type `yes` at the terminal; smith answers
+     `Verified.` If they differ, choose **They don't match** and type `no`.
+     Nothing is then trusted. Each step must be answered within a minute, or
+     the comparison ends. Either way you can try again by running the same
+     `smith new` command.
    - **`5. Starting the agent.`** smith starts the agent's box and its
      services. Check: it should end with `helper is ready. Say hello in the
      room; it should answer.`
@@ -563,7 +574,8 @@ lines; the third lists your bundles. A profile is a file of all of an agent's
 grants, `~/.config/smith/profiles/helper`, with `bundle=WORD` lines if you
 like. `smith profile helper` grants every line, and `smith profile helper
 --replace` also takes away whatever the profile does not list, except the
-agent's working folder and its rooms.
+agent's working folder, its rooms and the grant that lets a Claude Code agent
+keep its login.
 
     smith creds helper
     smith creds
@@ -665,6 +677,11 @@ change in OpenCode's interface at the terminal is kept in the `terminal`
 folder there, which only your account can read. The logs never contain
 message text.
 
+An agent that runs Claude Code has none of these. Claude Code's own files, its
+conversations among them, are kept in the `claude` folder of the agent's
+record, which only your account can read, without a limit of size or age.
+Section 8 says more.
+
 ## 5. When the agent holds your messages
 
 The agent holds your messages in three cases. In the first two it can say
@@ -675,7 +692,9 @@ the terminal say why. In the third it tells you in the room.
 - **You reset your identity in Element**, for example after losing all your
   devices. The agent can no longer be sure the messages come from you. Run
   `smith verify helper` at the terminal, and compare emoji again as in
-  step 4.
+  step 4. Once is enough for a machine: your other agents there take your new
+  identity from `helper`, and go on with their work meanwhile. If `helper` has
+  compared emoji already, `smith verify --from helper` hands it on by itself.
 - **The room changed**: someone joined, or its settings or anyone's power
   changed. The agent stops acting there until you look. Run
   `smith accept helper`, which shows what changed and asks whether to accept
@@ -695,7 +714,9 @@ Guix's root to the new programs. In every case, a running agent goes on with
 the old programs until you restart it with `smith restart`; `smith status` and
 `smith doctor` name an agent still running older programs. If a command says
 the root service is of another version, run the `systemctl restart` it gives.
-Your agents, their grants and their conversations are kept.
+Your agents, their grants and their conversations are kept. Where the machine
+has an agent that runs Claude Code, set-up also fetches the release of Claude
+Code that the new smith uses, and removes the one it replaces.
 
 To remove an agent, stop it first:
 
@@ -706,12 +727,13 @@ This signs the agent's device out of Matrix, and removes the agent's record,
 its encryption store and its system accounts. Its working folder is kept, and
 so is its Matrix account on the homeserver.
 
-To make the agent again with the same account, as after removing it by mistake
-or to move it to another machine, run `smith new` as in section 3, without
-`--registration-secret`. It asks for the account's password, then for the
-recovery key it showed when the agent was first made, and recovers the agent's
-identity with it: there is no new recovery key, and no new comparison of
-emoji. It offers the direct chat you already share with the agent; answer `y`.
+To make the agent again with the same account, as after removing it by
+mistake, run `smith new` as in section 3, without `--registration-secret`. It
+asks for the account's password, then for the recovery key it showed when the
+agent was first made, and recovers the agent's identity with it: there is no
+new recovery key, and no new comparison of emoji. It offers the direct chat
+you already share with the agent; answer `y`. To move an agent to another
+machine with its conversation and its project, see section 7.
 
 To remove smith itself, change to the package's folder and run:
 
@@ -731,3 +753,495 @@ With Guix, run `sudo ./uninstall.sh --keep-programs` in the release package's
 folder, which also removes set-up's root for Guix's garbage collector, then
 `guix remove smith`. Add `--purge` to remove the records and the
 configuration as well.
+
+## 7. Moving an agent to another machine
+
+An agent can move to another machine with its conversation, its project and
+its grants. Two commands do it. `smith export`, on the machine the agent
+leaves, writes one file. `smith import`, on the machine it goes to, makes the
+agent from that file. The agent keeps its name, its Matrix account, its room
+and its owner, and it never answers from both machines. An agent that runs
+Claude Code or a program of your own (section 8) cannot be moved this way yet:
+copy its folder yourself, and make the agent again on the other machine.
+
+| What travels in the file                 | What does not                     |
+|------------------------------------------|-----------------------------------|
+| The agent's working folder as it is:     | Files larger than 1 GB, unless    |
+| every file, and each git repository      | you change the limit; pipes,      |
+| whole, with its remotes, its branches    | sockets and devices; whatever you |
+| and the changes not yet committed.       | have hidden from the agent.       |
+|                                          |                                   |
+| The conversation, as OpenCode keeps it.  | OpenCode's logs, and the long     |
+|                                          | outputs it saves beside the       |
+|                                          | conversation.                     |
+|                                          |                                   |
+| The agent's model, its pin, and every    | The tokens, ssh keys and cloud    |
+| grant, by name.                          | logins that the grants name, and  |
+|                                          | the agent's own signing key.      |
+|                                          |                                   |
+| What you changed in OpenCode's           | Plugins for the interface, and    |
+| interface, such as the theme.            | any setting of it that is not     |
+|                                          | about how it looks.               |
+|                                          |                                   |
+| The files you sent the agent in the last | The agent's Matrix keys: it gets  |
+| seven days, and what it put in its       | a new device, as when an agent is |
+| outbox.                                  | made again.                       |
+|                                          |                                   |
+| Who is in each room, as you accepted     | Your own `~/.ssh`, if the agent's |
+| them; what the agent has asked you; and  | folder is your home folder: the   |
+| whether it starts at boot.               | agent has never seen it.          |
+
+Before you start, have ready the password of the agent's Matrix account and
+its recovery key; `smith new` showed both when the agent was made. On the new
+machine, install smith and set it up as in sections 1 and 2, with the same
+homeserver and the same owner, and a release no older than the old machine's.
+
+1. **On the old machine, export the agent.**
+
+       smith export helper ~/helper-archive.tar.gz
+
+   This stops the agent, writes the file, which only you can read, and then
+   marks the agent as moved, so that it cannot be started on that machine
+   again. A large project takes a while, and the export says every ten seconds
+   how far it is. It lists what it left out, and ends by saying what to do
+   next. Check: among its last lines should be `helper is marked as moved, and
+   cannot be started here.`
+2. **Carry the file to the new machine**, for example with `scp`. The agent's
+   key holder has sealed it, so it cannot be changed on the way without the
+   import's finding out. Whoever can read it can read the conversation and the
+   project, so keep it where no agent can.
+3. **On the new machine, import it.**
+
+       smith import ~/helper-archive.tar.gz
+
+   The import reads the whole file before it makes anything, and shows what
+   the file says: the agent, its owner, its Matrix account, its model, the
+   size of its project and each of its grants.
+
+   It asks `Where does the project go on this machine?` and offers
+   `agents/helper` in your home folder; the line before says where the project
+   was on the old machine. Press Enter to take the folder offered, or type
+   another. The folder must be empty or not yet there: an import writes over
+   nothing.
+
+   Each grant is shown as it will stand on this machine, marked `ok` or
+   `missing`. A grant is missing when what it names is not on this machine: a
+   token's file, an ssh key, a folder, a cloud login. The grant is kept all
+   the same, so that nothing the agent was meant to have is forgotten. A path
+   in the agent's old folder is moved to the new one, and a path in your old
+   home folder to your home here; the line says so. A line marked `refused`
+   is something in the file that smith cannot grant, and it is left out.
+
+   Then it asks `Make helper here with all of this?` Type `yes`. To leave some
+   grants out, type their numbers instead, such as `3 5`. `no` makes nothing.
+
+   Last, it asks for the account's password and the recovery key, neither of
+   which it shows or keeps, and recovers the agent's identity on a new device.
+   With that it tries the file's seal. A file that was changed in any way
+   since the export is refused, nothing in it is unpacked, and what had been
+   made for it is taken back.
+
+   The rest asks nothing more, and takes a while for a large project. The
+   import unpacks the project and the conversation, signs out every other
+   device of the account, so that no copy of the agent left anywhere else can
+   read or answer, and starts the agent. Check: it should end with
+   `helper is ready on this machine. Say hello in the room; it should answer.`
+4. **Say hello in the room.** The agent answers from the new machine, with its
+   conversation as it was. A message you sent while the agent was on its way
+   is not passed on: the room says that it was refused because it was sent
+   before the agent was recovered, so send it again.
+5. **Put back what did not travel.** The import ends with a list headed
+   `Not on this machine yet`, and `smith creds helper` and `smith doctor` name
+   each item until it is there, with what puts it right: a token's file to
+   write, an ssh key to copy and load in your ssh agent, a login to make. If
+   the agent signs its commits, it has a new signing key here: `smith keys`
+   prints its public half, to register on your forge in place of the old one.
+6. **On the old machine, remove the agent**, once it answers on the new one:
+
+       smith remove helper
+
+   Its working folder there is kept, as any removed agent's is; delete it
+   yourself when you no longer want it.
+
+Some things to know:
+
+- **Large files.** A file larger than 1 GB is left out and listed, except
+  inside a repository's own `.git` folder, since a repository with a file
+  missing is broken. `--max-file 5G` changes the limit, and `--max-file none`
+  leaves nothing out for its size. Copy what was left out yourself if you need
+  it.
+- **Hidden files.** What you hid from the agent with `smith grant helper hide`
+  is left out of the file, because what is hidden is usually a secret. The
+  grant travels. The import then does not start the agent: it names each
+  hidden path, and you put each back before you run `smith start helper`, so
+  that it is covered from the agent's first moment on the new machine.
+- **Secrets written into the project.** Tokens and keys do not travel, but the
+  project and the conversation travel as they are. So the export looks in
+  everything it writes for each token and login you granted the agent, and if
+  it finds one, written as it is, it names the file and the grant, never the
+  value. Keep such a file as you would the secret. For a file without it, run
+  `smith export helper --undo`, change the secret or take it out, or hide the
+  file from the agent, and export again. The export cannot look for the
+  model's key, which only root can read.
+- **Repositories travel whole.** Each works where it arrives, one with a
+  second working tree, or that borrows another's objects, among them. If such
+  a repository needs one that lies outside the agent's folder, both commands
+  name it, since the other is not in the file. smith does not offer to leave a
+  repository's history behind and fetch it again from its remote. That would
+  mean running git in the agent's folder outside its box, where the
+  repository's own settings and hooks, which the agent can write, would run as
+  you. smith never does that: it copies a repository as the files it is.
+- **The people in the room.** The agent takes with it who was in each room
+  when you last accepted that. If somebody has joined since, before the move
+  or while the agent was on its way, it does not act in that room on the new
+  machine until you have looked and run `smith accept helper`.
+- **A stopped agent stays stopped.** Messages that wait because you wrote
+  `!stop` wait on the new machine too, until you write again.
+- **If the import stops part of the way**, as after a mistyped recovery key,
+  run the same command again, with the same options: it goes on from where it
+  stopped. It does not ask again what you agreed to, and the grants stay as
+  you settled them. Until it has finished, the agent cannot be started on the
+  new machine either.
+- **To keep the agent on the old machine after all**, run
+  `smith export helper --undo` there, then `smith start helper`. Do not import
+  its file after that: an import signs out every other copy of the agent, and
+  the file does not hold what the agent has done since.
+- **The file as a backup.** It is an ordinary compressed tar archive, which
+  `tar -tzf` lists. To take one and go on working, export the agent, undo the
+  mark and start it again, as above. Import such a file only when the copy it
+  was taken from is gone. An old file is as genuine as the newest: the import
+  says when the one you give it was made.
+- **Only the newest import answers.** An agent's Matrix account is used for
+  nothing but that agent, so an import treats every other device of the
+  account as an older copy, and signs it out. A copy brought back from a
+  backup of the old machine, or made by importing the same file twice,
+  therefore cannot answer beside the newest one. If the homeserver will not
+  sign the other devices out, the import says so, and tells you to remove the
+  old copy yourself.
+
+## 8. Claude Code, or a program of your own, in a box
+
+An agent's box need not run OpenCode. It can run Claude Code, or any program
+of yours, and smith then gives the program what it gives every agent: a box of
+its own, the folders, keys and tokens you grant, limits on memory and
+processors, the same restrictions, and a terminal that lasts while you are
+away. This takes the place of starting the program in `screen` or `tmux`.
+
+Claude Code can also be joined to Matrix, as an OpenCode agent is: see
+"Claude Code in a Matrix room" below. Without that, and for any other
+program, smith gives the agent nothing more. It makes it no Matrix account and
+passes it no messages, so nothing this guide says about the room applies to
+it: you talk to it at the terminal, or the program brings a way of its own.
+[SECURITY-MODEL.md](SECURITY-MODEL.md) says what smith protects for such an
+agent and what it does not.
+
+Set-up, in section 2, is the same whatever your agents run. It asks for a
+homeserver, your Matrix id and a model endpoint. Only agents in Matrix use the
+first two, and only agents that run OpenCode the last. If you have none of
+these, give addresses of the right form all the same, such as
+`https://matrix.invalid`, `@you:matrix.invalid` and
+`https://models.invalid/v1`. `smith doctor` does not ask after them while
+every agent on the machine runs a program of its own.
+
+### Making a Claude Code agent
+
+1. Choose the agent's name and make its working folder, as in steps 1 and 2 of
+   section 3:
+
+       mkdir -p ~/agents/coder
+
+2. Make the agent:
+
+       smith new coder --folder ~/agents/coder --claude
+
+   `smith new` works through three steps, and prints a numbered heading for
+   each.
+
+   - **`1. Making the agent's record.`** Nothing is needed from you. No
+     account is made, on this machine or in Matrix.
+   - **`2. Fetching Claude Code, if this machine has not got it.`** The first
+     time on a machine, smith downloads one fixed release of Claude Code from
+     Anthropic's download server, `downloads.claude.ai`, about 305 MB, as you
+     and not as root. It checks the download against the checksum built into
+     smith, and keeps it where only root can change it. Every Claude Code agent on the machine
+     runs that release, which never updates itself; a new release of smith
+     brings a newer one.
+   - **`3. Starting the agent.`** smith starts the box, and Claude Code in it.
+     Check: its last lines should begin `coder is ready. Attach your terminal
+     to its program: smith attach coder`.
+3. Attach your terminal:
+
+       smith attach coder
+
+   smith prints `Attached to coder, which runs Claude Code 2.1.352. To leave
+   it running, press Ctrl-] three times within a second.` Then it shows
+   Claude Code's own screen. Claude Code asks for a text style, and then how
+   to log in, which "Logging in" below describes. Last, it asks whether you
+   trust the agent's folder, with `No, exit` marked: move to
+   `Yes, I trust this folder` with the arrow keys before you press Enter.
+4. Leave the terminal when you like, by pressing Ctrl-] three times within a
+   second. smith answers
+   `Left coder running. To return to it: smith attach coder`, and Claude Code
+   goes on working.
+
+Whatever follows `--` on the command is given to Claude Code each time it
+starts, so that is where Claude Code's own options go:
+
+    smith new coder --folder ~/agents/coder --claude -- --continue
+
+`claude --help` lists them, in a shell opened with `smith shell coder`. Two
+cautions. Any program on the machine can read the options, in the list of
+processes, so never put a key among them. And Claude Code ends at once if it
+is told to continue a conversation in a folder where it has had none, so make
+the agent without `--continue`, have a first conversation, and add the option
+afterwards.
+
+To change the options, run `smith new` again with the agent's name, its folder
+and all the options you now want: the new ones take the place of the old. It
+answers `From its next start it runs …`, and `smith restart coder` makes that
+now.
+
+### Claude Code in a Matrix room
+
+With `--account`, a Claude Code agent has a Matrix account of its own, and you
+write to it in an encrypted room, as to an agent that runs OpenCode:
+
+    smith new coder --folder ~/agents/coder --claude --account @coder:example.org
+
+The command makes the record and fetches Claude Code, as above, and then goes
+through the same steps as in section 3: it logs the account in, waits for you
+to start a direct chat with it in Element, and has you compare emoji once. Run
+it with `--account` for a Claude Code agent that you have already, and that
+agent is joined to Matrix; smith stops it for that and starts it again.
+
+Attach to it once, with `smith attach coder`, to log in to Claude Code and to
+say that you trust the folder. Until then your messages wait.
+
+Section 4 then holds for it, with these differences:
+
+- **`!now` stops what it is doing.** A message that you send while it works
+  waits until it has finished, as with any agent. `!now` with text stops the
+  work, as `!stop` does, and the agent reads the text at once, with all that it
+  did before still in mind.
+- **How much it asks you is for you to choose.** Left to itself, Claude Code
+  starts in its auto mode, in which it judges most commands and changes itself
+  and seldom asks. To be asked before most commands and every change to a file,
+  make the agent with `-- --permission-mode default`, and to be asked before
+  commands alone, with `-- --permission-mode acceptEdits`. Each request comes
+  to the room, with its code, and stands at the terminal at the same time; the
+  first answer counts. `run CODE` and `smith grant coder allow` work as in
+  section 4.
+- **Its plans come to the room too.** A plan that waits for your approval is
+  shown as a request, which `yes CODE` approves. A question with set answers is
+  answered as in section 4.
+- **An open menu at the terminal holds your messages back.** If Claude Code has
+  not taken up a message after two minutes, the room says so. It reads the
+  message when the menu is closed.
+- **It goes on with its last conversation** each time it starts, so leave
+  `--continue` out of its options.
+- **Its model is its own affair**, chosen with its option `--model` or in its
+  settings. `smith model` and `smith pin` do not apply.
+
+If you grant the machine's own `/etc/claude-code` to such an agent, or your
+organisation sends Claude Code settings of its own, those take the place of
+the settings that join it to the room, and it hears nothing from there.
+
+An agent like this cannot be moved with `smith export` yet.
+
+### Logging in
+
+Claude Code needs a login of its own in each box. smith never copies yours
+into a box, so the first time you attach, Claude Code asks how you want to log
+in. Choose as you would on your own machine. Claude Code shows an address:
+open it in a browser on any machine, log in there, and paste the code you are
+given into the terminal.
+
+The login is kept in the agent's record and belongs to that agent alone. A
+grant, `claude-login true`, lets the record keep it from one start to the
+next; `smith new --claude` gives the agent that grant. `smith creds coder`
+says whether the agent is logged in, and never shows the login: the grant's
+line reads `missing` until you have logged in, and `ok` afterwards.
+
+`smith revoke coder claude-login true` deletes the login at once, whichever
+way you made it. A Claude Code that is running may still hold it in memory
+until you restart the agent, and the command says so. Without the grant, a
+login made in the box is deleted each time the agent starts.
+
+Do not choose a third-party platform at Claude Code's question and type a key
+there, as it lets you for Amazon Bedrock. It keeps such a key in its settings,
+where every command that it runs can read it, and smith does not count it as a
+login. Grant the key as a variable, as below.
+
+To use a key in place of a login, grant it as a variable. Put the key in a
+file that only you can read, `~/.config/smith/tokens/anthropic`, then run:
+
+    smith grant coder env ANTHROPIC_API_KEY=token:anthropic
+    smith restart coder
+
+Claude Code asks once, at the terminal, whether to use the key, with `No`
+marked: choose `Yes`. Then revoke `claude-login`, which the agent no longer
+needs; otherwise `smith doctor` goes on reporting that no login has been made.
+Any other variable that Claude Code reads is granted in the same way, with its
+value in a token file: the address of a gateway in `ANTHROPIC_BASE_URL`, for
+example.
+
+### What smith keeps for Claude Code
+
+Everything Claude Code keeps is in one folder of the agent's record,
+`/var/lib/smith/agents/coder/claude`, which only your account can read: its
+settings, its plugins, its conversations and its login. The folder lasts
+across restarts and upgrades, and `smith remove` deletes it with the rest of
+the record. In the box it is `/var/lib/smith/claude`, and `~/.claude` there
+leads to it. The rest of the box's home folder is made afresh at each start,
+as for any agent.
+
+In the box smith settles three things that Claude Code would otherwise decide
+for itself: its folder is the one above, its shell is bash, and it does not
+update itself. [CONFIGURATION.md](CONFIGURATION.md) lists the settings.
+
+smith also gives Claude Code settings that nothing in the box can change, in
+the box's own `/etc/claude-code/managed-settings.json`. They refuse Claude
+Code's file tools a file called `secrets.txt`, anything in a folder called
+`private`, and the agent's login, and they keep its shell and its folder as
+smith set them. What Claude Code may do without asking you is not among them:
+that stays yours to choose, in Claude Code's own settings or among its
+options. If the machine has settings of its own in `/etc/claude-code` and you
+want those in the box, grant the folder with
+`smith grant coder bind /etc/claude-code:ro`. They then take the place of
+smith's, whole.
+
+The commands that Claude Code runs are kept from its login by the box's
+restriction, as an OpenCode agent's commands are kept from OpenCode's
+password. [SECURITY-MODEL.md](SECURITY-MODEL.md) says how far that goes.
+
+### What Claude Code's plugins need
+
+smith does not carry Claude Code's plugins. A
+plugin that you install from inside Claude Code is kept in the agent's folder
+above. What a plugin needs from outside that folder, you grant as you grant
+anything:
+
+- a folder of files, with `smith grant coder bind PATH`, or `PATH:ro` if the
+  plugin only reads them. It appears at the same path in the box. That holds
+  for folders inside your own `~/.claude` too, such as `~/.claude/skills`,
+  from the agent's next start; the whole of `~/.claude` cannot be granted,
+  since the agent has a folder of its own there.
+- a key or a token, with `smith grant coder token NAME`, which puts the file
+  `~/.config/smith/tokens/NAME` in the box, read-only, or with
+  `smith grant coder env VAR=token:NAME`, which gives Claude Code its value as
+  a variable.
+- a program, which must be in the box to run there. The box has the machine's
+  `/usr`, and looks for programs in `/usr/local/bin`, `/usr/bin` and `/bin`. A
+  program kept under your home folder is granted with its folder, and named by
+  its whole path in the plugin's settings.
+
+Before it starts Claude Code, smith looks for the program of each enabled
+plugin's servers, and does not start the agent if one is not in the box: a
+messaging plugin that cannot run would leave an agent that looks well and
+hears nothing. `smith start coder` then names the plugin and the program.
+Install the program on the machine, or grant the folder it is in; or turn the
+plugin off, by writing `false` beside its name under `enabledPlugins` in
+`/var/lib/smith/agents/coder/claude/settings.json`. smith cannot see whether a
+plugin that starts also works, so look at the terminal the first time.
+
+`smith shell coder` opens a shell in the box, where you can see whatever a
+plugin will see. The box shares the machine's network, so a plugin reaches
+whatever the machine reaches.
+
+### A program of your own
+
+    smith new job --folder ~/work/job --program /usr/bin/python3 -- serve.py
+
+This makes an agent called `job` whose box runs the program you name, with the
+arguments after `--`, in the agent's folder, as you. Give the program's whole
+path. The program must be a file that the box has at that path: the box has
+the machine's `/usr`, the agent's folder and the folders you grant, so a
+script in the agent's folder will do. The program is given the variables you
+granted, and `TERM` set to `xterm-256color`.
+
+A program that ends is started again, as the next part says. For work that
+runs once and ends, make the agent's program a shell, attach, and start the
+work there; it goes on when you leave:
+
+    smith new job --folder ~/work/job --program /usr/bin/bash
+
+### The terminal, and starting and stopping
+
+`smith attach` joins the one terminal that the program runs in, and the
+program does not know who is attached. A terminal that arrives is shown the
+program's latest output. The program is then told the size of your window,
+which makes a program that draws the whole screen, as Claude Code does, draw
+it again. Two terminals may be attached at once: both see the same, either may
+type, and the window's size is that of whichever attached or was resized last.
+Everything you type goes to the program, Ctrl-C included. Only Ctrl-] pressed
+three times within a second leaves.
+
+The program starts with the agent, with nobody attached, and `smith enable`
+starts the agent at boot. If the program ends, smith starts it again: after a
+second the first time, then after twice as long each time, up to a minute, and
+after a second again once it has run for a minute. An attached terminal is
+told so:
+
+    [smith] The program stopped: it ended with exit status 1. It starts again
+    in 2 seconds, or at once if you press a key.
+
+So leaving Claude Code with `/exit` starts a new Claude Code. To end the
+program for good, stop the agent. `smith stop job` closes the program's
+terminal, as closing a terminal's window does. If the program is still there
+ten seconds later, smith asks it to end, and ten seconds after that ends it.
+
+`smith status`, `smith logs`, `smith shell`, `smith enable`, grants, bundles,
+profiles, `smith creds` and `smith doctor` work as for any agent;
+`smith status` shows what the agent runs where another agent's line shows its
+model. What concerns Matrix or a model does not apply, and says so:
+`smith model`, `smith pin` and `smith verify`, and the `room` and `allow`
+grants. An agent keeps the kind it was made with. To change what an agent of
+this kind runs, run `smith new` again with its name, its folder and the new
+program or options.
+
+### Moving a Claude Code agent from another launcher
+
+smith moves nothing for you, and reads nothing of another launcher's. You can
+move an agent yourself, in these steps. `OLD` stands for the folder where the
+other launcher kept the agent's home.
+
+1. Stop the agent in the other launcher. If it talks to you through a plugin,
+   it must not run in two places at once.
+2. Make the agent in smith with the same working folder, and stop it:
+
+       smith new coder --folder ~/src/project --claude
+       smith stop coder
+
+3. Copy what Claude Code kept under the other launcher into the agent's folder
+   in smith's record, which is yours to write. Claude Code needs the contents
+   of the old `.claude` folder, and the old `.claude.json` file inside the new
+   folder beside them. Leave the old login behind: the agent logs in again in
+   its new box. If the old one had logged in with a key of the Anthropic
+   Console, take the line `"primaryApiKey"` out of the copied `.claude.json`
+   too.
+
+       cp -a OLD/.claude/. /var/lib/smith/agents/coder/claude/
+       cp -a OLD/.claude.json /var/lib/smith/agents/coder/claude/.claude.json
+       rm -rf /var/lib/smith/agents/coder/claude/.credentials.json \
+           /var/lib/smith/agents/coder/claude/backups
+
+4. Claude Code files each conversation under `projects`, in a folder named
+   after the working folder's path, with every character but the letters a to
+   z and A to Z and the digits written as `-`; a very long name is cut, and a
+   code added. smith gives the working folder the same path in the box as on
+   the machine. If it had another path in the old launcher's container, Claude
+   Code looks in another folder under `projects`. The surest way is to see
+   which: start the agent once, say one thing to it, stop it, and move the old
+   conversations, the files that end in `.jsonl`, into the folder that Claude
+   Code has just made.
+5. Grant what the old launcher gave the agent: its other folders, its keys and
+   tokens, and what its plugins need, as above.
+6. If the old launcher started Claude Code with options, give them after `--`,
+   as above.
+7. Start the agent, attach, and log in:
+
+       smith start coder
+       smith attach coder
+
+   Then see that Claude Code finds its conversations, and that it has started
+   its plugins.

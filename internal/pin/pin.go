@@ -6,6 +6,7 @@ package pin
 
 import (
 	_ "embed"
+	"strconv"
 	"strings"
 )
 
@@ -20,6 +21,8 @@ type Release struct {
 	Version string
 	URL     string
 	SHA256  string
+	// Size is the download's size in bytes, where the pin gives it.
+	Size int64
 }
 
 func parse(s string) Release {
@@ -36,6 +39,8 @@ func parse(s string) Release {
 			r.URL = v
 		case "SHA256":
 			r.SHA256 = v
+		case "SIZE":
+			r.Size, _ = strconv.ParseInt(v, 10, 64)
 		}
 	}
 	return r

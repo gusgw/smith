@@ -182,7 +182,7 @@ func TestUsage(t *testing.T) {
 		}
 	}
 	for _, cmd := range []string{"setup", "new", "model", "pin", "start", "stop", "restart", "status", "logs", "attach", "shell", "verify",
-		"accept", "enable", "disable", "grant", "revoke", "grants", "bundles", "profile", "creds", "keys", "doctor", "remove"} {
+		"accept", "enable", "disable", "grant", "revoke", "grants", "bundles", "profile", "creds", "keys", "doctor", "remove", "export", "import"} {
 		if !strings.Contains(out.String(), " "+cmd+" ") && !strings.Contains(out.String(), " "+cmd+"\n") {
 			t.Errorf("help does not name the command %s", cmd)
 		}
@@ -726,8 +726,7 @@ func TestNewMakesTheAccount(t *testing.T) {
 
 // An account given with capitals logs in, because the homeserver ignores
 // them there, but Element finds it only by the homeserver's own spelling:
-// new says which that is, as it logs in and where the owner needs it
-// (issue #192).
+// new says which that is, as it logs in and where the owner needs it.
 func TestNewSaysHowTheHomeserverSpellsTheAccount(t *testing.T) {
 	const real = "@agent.21cmfast:example.org"
 	for _, c := range []struct {
@@ -784,6 +783,83 @@ func TestNewSaysHowTheHomeserverSpellsTheAccount(t *testing.T) {
 		if !strings.Contains(out.String(), "a direct chat with "+real) {
 			t.Errorf("%s: step 3 does not name %s:\n%s", c.given, real, out)
 		}
+	}
+}
+
+// One comparison of emoji serves every agent of the same owner: the others
+// are given the identity, and none of them is stopped. With --from there is
+// no comparison at all.
+func TestOneComparisonServesEveryAgent(t *testing.T) {
+	for _, args := range [][]string{{"verify", "alice"}, {"verify", "--from", "alice"}} {
+		e, out, errb := env(t, "yes\n")
+		doctorConfig(t, e)
+		e.Socket = filepath.Join(t.TempDir(), "s")
+		l, err := net.Listen("unix", e.Socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		var mu sync.Mutex
+		var asked []string
+		go func() {
+			for {
+				conn, err := l.Accept()
+				if err != nil {
+					return
+				}
+				var r rootd.Request
+				in := bufio.NewReader(conn)
+				line, _ := in.ReadBytes('\n')
+				json.Unmarshal(line, &r)
+				mu.Lock()
+				asked = append(asked, strings.TrimSpace(r.Op+" "+r.Agent+" "+r.Value))
+				mu.Unlock()
+				resp := rootd.Response{OK: true}
+				switch r.Op {
+				case "status":
+					resp.Agents = []rootd.AgentStatus{{Name: "alice", Running: true}, {Name: "bob", Running: true}, {Name: "carol"},
+						{Name: "dan", Owner: "@else:example.org", Running: true}, {Name: "erin", Owner: "@owner:example.org", Running: true},
+						{Name: "fay", Program: "Claude Code", Running: true}}
+				case "pass-on":
+					resp.Changed = r.Agent != "erin"
+				case "keyholder":
+					fmt.Fprintln(conn, `{"type":"emoji","emoji":[{"symbol":"x","description":"Fish"}]}`)
+					in.ReadBytes('\n')
+					fmt.Fprintln(conn, `{"type":"verified"}`)
+					fmt.Fprintln(conn, `{"type":"exit","code":0}`)
+					conn.Close()
+					continue
+				}
+				json.NewEncoder(conn).Encode(resp)
+				conn.Close()
+			}
+		}()
+		if code := run(e, args...); code != 0 {
+			t.Fatalf("%v: %s\n%s", args, errb, out)
+		}
+		for _, want := range []string{"bob takes your identity from alice, within a minute.", "carol takes your identity from alice, at its next start.",
+			"erin trusts this identity already.", "You need not compare emoji with them."} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("%v: missing %q in:\n%s", args, want, out)
+			}
+		}
+		if strings.Contains(out.String(), "dan") || strings.Contains(out.String(), "fay") {
+			t.Errorf("%v: another owner's agent, or one without Matrix, was named:\n%s", args, out)
+		}
+		mu.Lock()
+		all := strings.Join(asked, "\n")
+		mu.Unlock()
+		if strings.Contains(all, "stop bob") || strings.Contains(all, "start bob") || strings.Contains(all, "pass-on dan") || strings.Contains(all, "pass-on fay") {
+			t.Errorf("%v: asked for:\n%s", args, all)
+		}
+		if compared := strings.Contains(all, "keyholder alice"); compared != (len(args) == 2) {
+			t.Errorf("%v: compared emoji: %v", args, compared)
+		}
+	}
+	e, _, errb := env(t, "")
+	doctorConfig(t, e)
+	if code := run(e, "verify", "--from", "nobody"); code == 0 || !strings.Contains(errb.String(), "there is no agent called nobody") {
+		t.Errorf("from no agent: %s", errb)
 	}
 }
 
@@ -972,8 +1048,8 @@ func TestAPinThroughVercelIsMarkedAlpha(t *testing.T) {
 }
 
 // What a homeserver calls its rooms and members is written plainly where
-// the owner decides on it: no name can move the cursor and write over a line
-// (issue #216). A changed identity is named by the status and the doctor.
+// the owner decides on it: no name can move the cursor and write over a line.
+// A changed identity is named by the status and the doctor.
 func TestAcceptShowsWhatTheHomeserverWrote(t *testing.T) {
 	e, out, _ := env(t, "n\n")
 	doctorConfig(t, e)

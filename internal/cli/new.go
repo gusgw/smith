@@ -33,6 +33,8 @@ func newAgent(args []string, e *Env) error {
 	token := fs.String("model-token", "", "the agent's own model token: a file of that name in "+name.ConfigDir()+"/tokens")
 	model := fs.String("model", "", "the agent's model at the endpoint, such as team-a/devstral")
 	secretFile := fs.String("registration-secret", "", "a file holding the homeserver's registration secret, to make the agent's account if it does not exist; read once, never kept")
+	claude := fs.Bool("claude", false, "run Claude Code in the agent's box, in place of OpenCode; with --account it is joined to Matrix; its own arguments follow --")
+	program := fs.String("program", "", "run this program of yours in the agent's box, in place of OpenCode, with no Matrix account; its arguments follow --")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -43,23 +45,39 @@ func newAgent(args []string, e *Env) error {
 	if err != nil {
 		return err
 	}
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	own, err := programFlags(*claude, *program, fs.Args(), given)
+	if err != nil {
+		return err
+	}
 	cfg, err := loadConfig(e)
 	if err != nil {
 		return err
 	}
-	step := func(n int, text string) { fmt.Fprintf(e.Out, "\n%d. %s\n", n, text) }
-
-	step(1, "Making the agent's record and accounts.")
-	if _, err := call(e, rootd.Request{Op: "new", Agent: agent, Folder: abs, Owner: *ownerFlag, Token: *token, Model: *model}); err != nil {
-		if !strings.Contains(err.Error(), "already an agent called") {
+	if own != nil && !own.Matrix {
+		// One that was joined to Matrix before is finished as one.
+		if own.Matrix, err = joined(e, agent); err != nil {
 			return err
 		}
-		fmt.Fprintln(e.Out, "   Already made; carrying on.")
-		if *model != "" {
-			if _, err := call(e, rootd.Request{Op: "model", Agent: agent, Value: *model}); err != nil {
-				return err
+	}
+	if own != nil && !own.Matrix {
+		for _, f := range []string{"owner", "registration-secret"} {
+			if given[f] {
+				return fail("--"+f+" is for an agent in Matrix", "name the agent's Matrix account with --account, or leave --"+f+" out")
 			}
 		}
+		return newProgram(e, agent, abs, own)
+	}
+	n := 0
+	step := func(text string) { n++; fmt.Fprintf(e.Out, "\n%d. %s\n", n, text) }
+
+	if own != nil {
+		if _, err := recordProgram(e, step, agent, abs, *ownerFlag, own); err != nil {
+			return err
+		}
+	} else if err := recordAgent(e, step, rootd.Request{Op: "new", Agent: agent, Folder: abs, Owner: *ownerFlag, Token: *token, Model: *model}); err != nil {
+		return err
 	}
 	// The agent's owner: its own, as recorded, or the installation's.
 	owner := cfg.Owner
@@ -75,7 +93,7 @@ func newAgent(args []string, e *Env) error {
 	if err != nil {
 		return err
 	}
-	step(2, "Logging in to Matrix and setting up encryption.")
+	step("Logging in to Matrix and setting up encryption.")
 	if who.LoggedIn {
 		fmt.Fprintf(e.Out, "   Already logged in as %s; carrying on.\n", who.UserID)
 		if _, err := call(e, rootd.Request{Op: "account", Kind: "set", Agent: agent, Value: who.UserID}); err != nil {
@@ -162,7 +180,7 @@ func newAgent(args []string, e *Env) error {
 		return nil
 	}
 
-	step(3, "Granting the room you share with the agent.")
+	step("Granting the room you share with the agent.")
 	have, err := call(e, rootd.Request{Op: "grants", Agent: agent})
 	if err != nil {
 		return err
@@ -220,7 +238,7 @@ func newAgent(args []string, e *Env) error {
 		}
 	}
 
-	step(4, "Comparing emoji, so that you and the agent trust each other.")
+	step("Comparing emoji, so that you and the agent trust each other.")
 	if who, err = whoami(e, agent); err != nil {
 		return err
 	}
@@ -236,14 +254,56 @@ func newAgent(args []string, e *Env) error {
 		fmt.Fprintln(e.Out, "   Verified.")
 	}
 
-	step(5, "Starting the agent.")
+	step("Starting the agent.")
 	if _, err := call(e, rootd.Request{Op: "start", Agent: agent}); err != nil && !strings.Contains(err.Error(), "already running") {
 		return err
 	}
 	sshFilter(e, agent, "start")
+	if own != nil {
+		fmt.Fprintf(e.Out, "\n%s is ready. Claude Code asks you to log in the first time, at its terminal: %s attach %s\n", agent, name.Command(), agent)
+		fmt.Fprintln(e.Out, "The login is kept for this agent alone. Then say hello in the room; it should answer.")
+		return nil
+	}
 	fmt.Fprintf(e.Out, "\n%s is ready. Say hello in the room; it should answer.\n", agent)
 	return nil
 }
+
+// recordAgent makes the record of an agent that runs OpenCode. For one that
+// is there already, it changes its model if one is named.
+func recordAgent(e *Env, step func(string), r rootd.Request) error {
+	step("Making the agent's record and accounts.")
+	if _, err := call(e, r); err != nil {
+		if !strings.Contains(err.Error(), "already an agent called") {
+			return err
+		}
+		fmt.Fprintln(e.Out, "   Already made; carrying on.")
+		if r.Model != "" {
+			if _, err := call(e, rootd.Request{Op: "model", Agent: r.Agent, Value: r.Model}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// joined reports whether there is an agent of that name that runs Claude
+// Code and is joined to Matrix.
+func joined(e *Env, agent string) (bool, error) {
+	st, err := call(e, rootd.Request{Op: "status"})
+	if err != nil {
+		return false, err
+	}
+	for _, a := range st.Agents {
+		if a.Name == agent {
+			return a.Matrix, nil
+		}
+	}
+	return false, nil
+}
+
+// inMatrix reports whether an agent has a Matrix account of the program's
+// making.
+func inMatrix(a rootd.AgentStatus) bool { return a.Program == "" || a.Matrix }
 
 type identity struct {
 	LoggedIn bool   `json:"logged_in"`
@@ -319,8 +379,16 @@ func compareEmoji(e *Env, agent, owner string) error {
 
 // verify compares emoji with the owner again, as after the owner resets
 // their identity, when the agent holds the owner's messages until it does.
-// The agent is stopped for the comparison and started again after it.
+// The agent is stopped for the comparison and started again after it. The
+// owner's other agents on the machine then take the identity from this one,
+// so that one comparison serves them all; with --from, that is all it does.
 func verify(args []string, e *Env) error {
+	if len(args) > 0 && args[0] == "--from" {
+		if len(args) != 2 {
+			return fail("give the agent that has compared emoji with you", "run "+name.Command()+" verify --from AGENT")
+		}
+		return passOn(e, args[1])
+	}
 	if err := need(args, 1, "the agent's name"); err != nil {
 		return err
 	}
@@ -334,6 +402,11 @@ func verify(args []string, e *Env) error {
 	if st, err := call(e, rootd.Request{Op: "status"}); err == nil {
 		for _, a := range st.Agents {
 			if a.Name == agent {
+				// Said before anything is stopped for it.
+				if !inMatrix(a) {
+					return fail(agent+" runs a program of its own, and has no Matrix account of "+name.Command()+"'s to compare emoji with",
+						"if the program has its own messaging, verify it there")
+				}
 				running = a.Running
 				if a.Owner != "" {
 					owner = a.Owner
@@ -358,8 +431,70 @@ func verify(args []string, e *Env) error {
 		sshFilter(e, agent, "start")
 		fmt.Fprintf(e.Out, "%s started again.\n", agent)
 	}
+	return passOn(e, agent)
+}
+
+// passOn has the owner's other agents on this machine take the owner's
+// identity from an agent that confirmed it. No running agent is stopped.
+func passOn(e *Env, from string) error {
+	cfg, err := loadConfig(e)
+	if err != nil {
+		return err
+	}
+	st, err := call(e, rootd.Request{Op: "status"})
+	if err != nil {
+		return err
+	}
+	ownerOf := func(a rootd.AgentStatus) string {
+		if a.Owner != "" {
+			return a.Owner
+		}
+		return cfg.Owner
+	}
+	owner := ""
+	for _, a := range st.Agents {
+		if a.Name == from && inMatrix(a) {
+			owner = ownerOf(a)
+		}
+	}
+	if owner == "" {
+		return fail("there is no agent called "+from+" that talks to you in Matrix", "run "+name.Command()+" status, which lists them")
+	}
+	var problems []string
+	took := 0
+	for _, a := range st.Agents {
+		// An agent that runs a program of the owner's has no Matrix keys.
+		if a.Name == from || !inMatrix(a) || ownerOf(a) != owner {
+			continue
+		}
+		resp, err := call(e, rootd.Request{Op: "pass-on", Agent: a.Name, Value: from})
+		switch {
+		case err != nil:
+			problems = append(problems, fmt.Sprintf("%s: %v", a.Name, err))
+		case resp.Changed:
+			took++
+			when := "at its next start"
+			if a.Running {
+				when = "within a minute"
+			}
+			fmt.Fprintf(e.Out, "%s takes your identity from %s, %s.\n", a.Name, from, when)
+		default:
+			fmt.Fprintf(e.Out, "%s trusts this identity already.\n", a.Name)
+		}
+	}
+	if took > 0 {
+		fmt.Fprintln(e.Out, "You need not compare emoji with them. "+afterPassOn)
+	}
+	if len(problems) > 0 {
+		return fail(strings.Join(problems, "\n"), "compare emoji with each agent named above: "+name.Command()+" verify AGENT")
+	}
 	return nil
 }
+
+// afterPassOn says what the owner may still see in Element for each agent,
+// as Element 1.12.38 showed it.
+const afterPassOn = "In its chat, Element may say that its digital identity was reset, because your own is new. " +
+	"Your messages reach it all the same; click Withdraw verification to be rid of the notice."
 
 // makeAccount makes the agent's Matrix account with the homeserver's
 // registration secret, and returns the password it chose, which it shows

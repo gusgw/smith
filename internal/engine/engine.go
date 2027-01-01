@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -105,7 +106,8 @@ func (n Nspawn) Stop(ctx context.Context, unit string) error {
 	return nil
 }
 
-// find returns the process id of a named process in a unit's box.
+// find returns the process id of a named process in a unit's box: the first
+// that was started there.
 func (n Nspawn) find(ctx context.Context, unit, process string) string {
 	out, err := n.R.Run(ctx, "systemctl", "show", unit, "-p", "ControlGroup", "--value")
 	if err != nil {
@@ -119,20 +121,37 @@ func (n Nspawn) find(ctx context.Context, unit, process string) string {
 	if len(comm) > 15 {
 		comm = comm[:15] // the kernel keeps 15 characters of a process name
 	}
-	var found string
+	var pids []string
 	filepath.WalkDir(filepath.Join("/sys/fs/cgroup", cg), func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.Name() != "cgroup.procs" || found != "" {
-			return nil
-		}
-		b, _ := os.ReadFile(p)
-		for _, pid := range strings.Fields(string(b)) {
-			c, _ := os.ReadFile("/proc/" + pid + "/comm")
-			if strings.TrimSpace(string(c)) == comm {
-				found = pid
-			}
+		if err == nil && d.Name() == "cgroup.procs" {
+			b, _ := os.ReadFile(p)
+			pids = append(pids, strings.Fields(string(b))...)
 		}
 		return nil
 	})
+	return firstOf("/proc", comm, pids)
+}
+
+// firstOf returns which of some processes has a name and, of several that
+// have it, the one with the lowest number in its box: the box's first program
+// is also what Claude Code starts there to speak with it, later.
+func firstOf(proc, comm string, pids []string) string {
+	found, lowest := "", 0
+	for _, pid := range pids {
+		c, _ := os.ReadFile(filepath.Join(proc, pid, "comm"))
+		if strings.TrimSpace(string(c)) != comm {
+			continue
+		}
+		status, _ := os.ReadFile(filepath.Join(proc, pid, "status"))
+		for l := range strings.Lines(string(status)) {
+			if numbers, ok := strings.CutPrefix(l, "NSpid:"); ok {
+				f := strings.Fields(numbers)
+				if n, err := strconv.Atoi(f[len(f)-1]); err == nil && (found == "" || n < lowest) {
+					found, lowest = pid, n
+				}
+			}
+		}
+	}
 	return found
 }
 

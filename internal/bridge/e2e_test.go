@@ -39,6 +39,18 @@ type e2e struct {
 	outbox, sendDir string
 }
 
+// shortDir is a folder with a short name, whatever the test is called, for
+// a socket, whose path has at most 108 characters.
+func shortDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "e2e-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
 func startE2E(t *testing.T) *e2e {
 	t.Helper()
 	bin := os.Getenv("OPENCODE_BIN")
@@ -62,7 +74,7 @@ func startE2E(t *testing.T) *e2e {
 	work := dir("work")
 	url, pw, _ := runOpenCode(t, bin, root, settings)
 
-	kh, err := khfake.Start(t.TempDir())
+	kh, err := khfake.Start(shortDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,6 +96,9 @@ func startE2E(t *testing.T) *e2e {
 	go oc.ServeTools(ctx, opencode.ToolServer{Name: "matrix", Directory: work, Tools: []opencode.Tool{b.ReplyTool(), b.FileTool()},
 		OnConnect: func() { b.ToolsConnected(); ready <- struct{}{} }})
 	<-ready
+	// As the program does before it serves, so that the rules a test sets are
+	// not replaced by the bridge's first ones.
+	b.RefreshRules(ctx)
 	events := make(chan Event, 64)
 	go agent.Watch(ctx, events)
 	go func() {
@@ -108,6 +123,13 @@ func startE2E(t *testing.T) *e2e {
 // finds the same sessions.
 func runOpenCode(t *testing.T, bin, root string, settings []byte) (url, pw string, stop func()) {
 	t.Helper()
+	return runOpenCodeIn(t, bin, root, "work", settings)
+}
+
+// runOpenCodeIn is runOpenCode in another folder under root than work, as
+// when the agent's folder has changed since the conversation was made.
+func runOpenCodeIn(t *testing.T, bin, root, folder string, settings []byte) (url, pw string, stop func()) {
+	t.Helper()
 	dir := func(p ...string) string {
 		d := filepath.Join(append([]string{root}, p...)...)
 		os.MkdirAll(d, 0o755)
@@ -120,7 +142,7 @@ func runOpenCode(t *testing.T, bin, root string, settings []byte) (url, pw strin
 	rand.Read(pwb)
 	pw = hex.EncodeToString(pwb)
 	cmd := exec.Command(bin, "serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0")
-	cmd.Dir = dir("work")
+	cmd.Dir = dir(folder)
 	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir("home"), "XDG_CONFIG_HOME=" + dir("config"),
 		"XDG_DATA_HOME=" + dir("data"), "XDG_STATE_HOME=" + dir("state"), "XDG_CACHE_HOME=" + dir("cache"),
 		"OPENCODE_CONFIG_DIR=" + conf, "OPENCODE_PASSWORD=" + pw}, opencode.Env()...)
@@ -223,7 +245,7 @@ func TestEndToEndPermissionRequestAnsweredFromTheRoom(t *testing.T) {
 
 // A turn that the model endpoint refuses is reported in the room with the
 // endpoint's reason, once, and the next message takes up the one that went
-// unanswered (issue #204).
+// unanswered.
 func TestEndToEndAFailedTurnIsReported(t *testing.T) {
 	e := startE2E(t)
 	e.model.SetScript(standin.Script{Replies: []standin.Reply{

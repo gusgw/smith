@@ -32,8 +32,7 @@ machine, never on one you rely on.
 - **Commit messages** have a short summary line, then what changed and why,
   and name the issue, for example `Closes #12.`
 - **The program's name** is defined once, in `internal/name`, and a test
-  fails if it is written anywhere else in the code. See
-  [RENAMING.md](RENAMING.md).
+  fails if it is written anywhere else in the code.
 - **Writing,** in code comments and documentation, is plain British
   English, in full sentences.
 

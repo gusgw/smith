@@ -7,8 +7,8 @@
 //
 //	go build -ldflags "-X <module>/internal/name.Name=<other>"
 //
-// RENAMING.md describes a full rename, including the repository and the Go
-// module path.
+// A full rename also changes the Go module path in go.mod and in the import
+// lines, the packages' own files, and the documentation.
 package name
 
 import (

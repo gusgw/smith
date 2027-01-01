@@ -14,7 +14,7 @@ import (
 )
 
 // A named pipe or a link in the place of a file that another account wrote
-// is not read, and does not hold up the root service (issue #212).
+// is not read, and does not hold up the root service.
 func TestOnlyPlainFilesAreRead(t *testing.T) {
 	r, _ := boxed(t)
 	home := withHome(t, r)

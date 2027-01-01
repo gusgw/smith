@@ -34,9 +34,11 @@ func (g Grant) String() string { return g.Kind + "=" + g.Value }
 // commits, and sign=always also has git sign every commit. hide=PATH covers
 // a file or folder inside a granted folder, so that the agent cannot open
 // it. gpu=true, wayland=true and perf=true give the host's NVIDIA card, the
-// owner's Wayland socket and the system call perf needs.
+// owner's Wayland socket and the system call perf needs. claude-login=true
+// lets an agent that runs Claude Code keep, in its record, the login that
+// its owner makes inside its box.
 var Kinds = []string{"bind", "token", "env", "ssh-key", "room", "allow", "aws", "gcp", "gh", "glab", "memory", "cpus", "sign", "hide",
-	"gpu", "wayland", "perf"}
+	"gpu", "wayland", "perf", "claude-login"}
 
 // Single are the kinds an agent holds at most one of.
 var Single = []string{"memory", "cpus", "sign"}
@@ -105,7 +107,7 @@ func Parse(kind, value string) (Grant, error) {
 		if !allowRe.MatchString(value) {
 			return Grant{}, fmt.Errorf("allow takes ACTION:PATTERN, such as shell:make *, not %q", value)
 		}
-	case "gh", "glab", "gpu", "wayland", "perf":
+	case "gh", "glab", "gpu", "wayland", "perf", "claude-login":
 		if value != "true" {
 			return Grant{}, fmt.Errorf("%s takes the value true, not %q", kind, value)
 		}

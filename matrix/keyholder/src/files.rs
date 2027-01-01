@@ -19,6 +19,9 @@ use std::time::Duration;
 /// The message types that carry a file.
 pub(crate) const FILE_TYPES: [&str; 4] = ["m.file", "m.image", "m.audio", "m.video"];
 
+/// How the reason begins when a message waits for its file.
+pub(crate) const LATER: &str = "its file cannot be fetched yet";
+
 /// What became of a message's file.
 pub(crate) enum Fetched {
     /// The message carries no file, or this installation takes none.
@@ -107,7 +110,7 @@ pub(crate) async fn fetch(
         }
         Download::TooLarge => Fetched::Refuse(too_large),
         Download::Never(why) => Fetched::Refuse(format!("its file could not be fetched: {why}")),
-        Download::Later(why) => Fetched::Hold(format!("its file cannot be fetched yet: {why}")),
+        Download::Later(why) => Fetched::Hold(format!("{LATER}: {why}")),
     };
     let _ = std::fs::remove_file(&enc);
     let _ = std::fs::remove_file(&dec);

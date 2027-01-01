@@ -14,8 +14,8 @@ import (
 )
 
 // The line for a terminal gives the agent's command as one word, whatever
-// quotes it holds: pasted into a shell, it runs nothing of the agent's
-// (issue #214). It is left out where it could not mean just that command.
+// quotes it holds: pasted into a shell, it runs nothing of the agent's.
+// It is left out where it could not mean just that command.
 func TestTheLineForATerminalRunsNothingOfTheAgents(t *testing.T) {
 	r := newRig(t)
 	r.say(t, "go")

@@ -103,3 +103,23 @@ func TestAMissingFileSaysWhatToDo(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+// A model endpoint on one of the ports kept for the agents could never be
+// reached from a box, so the settings are refused, and say why.
+func TestAModelEndpointOnAnAgentsPortIsRefused(t *testing.T) {
+	for endpoint, refused := range map[string]bool{
+		"http://127.0.0.1:41000/v1":           true,
+		"http://127.0.0.1:41855/v1":           true,
+		"https://models.example.org:41999/v1": true,
+		"http://127.0.0.1:40999/v1":           false,
+		"http://127.0.0.1:42000/v1":           false,
+		"https://models.example.org/v1":       false,
+		"http://[::1]:41500/v1":               true,
+	} {
+		c := Config{Model: Model{Endpoint: endpoint}}
+		got := strings.Contains(c.Check().Error(), "which no agent can reach: ports 41000 to 41999 are kept for the agents")
+		if got != refused {
+			t.Errorf("%s: refused for its port: %v, want %v", endpoint, got, refused)
+		}
+	}
+}

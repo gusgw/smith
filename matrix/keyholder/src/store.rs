@@ -192,9 +192,10 @@ impl Store {
         Ok(())
     }
 
+    /// The held messages, in the order in which they were first held.
     pub fn held(&self) -> Result<Vec<Held>> {
         let mut st = self.db.prepare(
-            "SELECT room, event_id, reason, first_seen, told FROM held ORDER BY first_seen",
+            "SELECT room, event_id, reason, first_seen, told FROM held ORDER BY first_seen, rowid",
         )?;
         let rows = st.query_map([], |r| {
             Ok(Held {
@@ -302,6 +303,18 @@ mod tests {
         assert!(s.held().unwrap()[0].told);
         s.release("$a").unwrap();
         assert!(s.held().unwrap().is_empty());
+
+        // Held in the same second: in the order in which they came, also
+        // when one is held again for another reason.
+        for id in ["$z", "$m", "$c"] {
+            s.hold("!r", id, "no key", 20).unwrap();
+        }
+        s.hold("!r", "$z", "untrusted device", 20).unwrap();
+        let ids: Vec<String> = s.held().unwrap().into_iter().map(|h| h.event_id).collect();
+        assert_eq!(ids, ["$z", "$m", "$c"]);
+        for id in ids {
+            s.release(&id).unwrap();
+        }
 
         let n = |kind: &str| Notice {
             kind: kind.into(),

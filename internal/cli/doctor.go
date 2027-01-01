@@ -40,12 +40,13 @@ func doctorCmd(e *Env) error {
 		report(f)
 	}
 
+	st, stErr := call(e, rootd.Request{Op: "status"})
 	fmt.Fprintln(e.Out, "The installation")
-	for _, f := range installation(e) {
+	for _, f := range installation(e, stErr != nil || usesMatrix(st.Agents)) {
 		report(f)
 	}
 
-	if st, err := call(e, rootd.Request{Op: "status"}); err == nil {
+	if stErr == nil {
 		if len(st.Agents) > 0 {
 			fmt.Fprintln(e.Out, "The agents")
 		}
@@ -71,9 +72,22 @@ func doctorCmd(e *Env) error {
 func fine(what string) doctor.Finding         { return doctor.Finding{OK: true, What: what} }
 func trouble(what, fix string) doctor.Finding { return doctor.Finding{What: what, Fix: fix} }
 
-// installation checks the configuration, the root service, and whether the
-// homeserver and the model endpoint answer.
-func installation(e *Env) []doctor.Finding {
+// usesMatrix reports whether the homeserver and the model endpoint are in
+// use: by an agent that runs OpenCode, or, with no agents yet, by the one
+// that set-up was run for. Agents that run a program of their own use
+// neither.
+func usesMatrix(agents []rootd.AgentStatus) bool {
+	for _, a := range agents {
+		if inMatrix(a) {
+			return true
+		}
+	}
+	return len(agents) == 0
+}
+
+// installation checks the configuration, the root service, and, where they
+// are in use, whether the homeserver and the model endpoint answer.
+func installation(e *Env, inUse bool) []doctor.Finding {
 	var out []doctor.Finding
 	cfg, err := loadConfig(e)
 	if err != nil {
@@ -102,6 +116,11 @@ func installation(e *Env) []doctor.Finding {
 
 	if cfg == nil {
 		return out
+	}
+	if !inUse {
+		// A homeserver or an endpoint that is down is no fault of an
+		// installation none of whose agents speaks to it.
+		return append(out, fine("the homeserver and the model endpoint are not asked: every agent here runs a program of its own"))
 	}
 	get := e.Get
 	if get == nil {
@@ -149,6 +168,16 @@ func httpGet(url string) (int, error) {
 func agentFindings(e *Env, a rootd.AgentStatus) []doctor.Finding {
 	var out []doctor.Finding
 	who := a.Name + ": "
+	// An agent that has moved away is only waiting to be removed, and one
+	// that has not finished arriving is not yet an agent: nothing else of
+	// either is worth checking.
+	if a.Moved != nil {
+		return []doctor.Finding{fine(who + "moved to another machine; " + movingText(a))}
+	}
+	if a.Importing != "" {
+		return []doctor.Finding{trouble(who+"its import was not finished, so it cannot be started",
+			"run the same "+name.Command()+" import again, which goes on from where it stopped, or remove what there is of it: "+name.Command()+" remove "+a.Name)}
+	}
 	if !a.Running && (a.KeyHolder == "active" || a.Bridge == "active") {
 		// Stopped as a whole, an agent has no key holder or bridge either.
 		out = append(out, trouble(who+"its box is not running, though its key holder or bridge is: the box stopped by itself",
@@ -158,6 +187,8 @@ func agentFindings(e *Env, a rootd.AgentStatus) []doctor.Finding {
 	} else if a.KeyHolder != "" && (a.KeyHolder != "active" || a.Bridge != "active") {
 		out = append(out, trouble(fmt.Sprintf("%srunning, but its key holder is %s and its bridge %s", who, orDash(a.KeyHolder), orDash(a.Bridge)),
 			"see "+name.Command()+" logs "+a.Name+", then "+name.Command()+" restart "+a.Name))
+	} else if a.Program != "" {
+		out = append(out, fine(who+"running "+a.Program))
 	} else {
 		out = append(out, fine(who+"running"))
 	}
@@ -185,7 +216,8 @@ func agentFindings(e *Env, a rootd.AgentStatus) []doctor.Finding {
 		out = append(out, trouble(who+"runs "+old+", and this installation is "+version.Version+", as after an upgrade",
 			"restart it: "+name.Command()+" restart "+a.Name))
 	}
-	if a.Model == "" {
+	// An agent that runs a program of its own has no model here.
+	if a.Model == "" && a.Program == "" {
 		out = append(out, trouble(who+"has no model, and there is no default", "give it one: "+name.Command()+" model "+a.Name+" NAME"))
 	}
 	if states, err := agentGrants(e, a.Name); err == nil {

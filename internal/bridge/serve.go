@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"time"
 
@@ -54,6 +55,8 @@ func (b *Bridge) Serve(ctx context.Context, kh *KeyHolder, events <-chan Event) 
 				if err := b.reconcile(ctx, cause); err != nil {
 					log.Printf("reading the agent's pending requests: %v", err)
 				}
+			case "at_terminal":
+				b.say(ctx, "", "terminal-"+e.ID, fmt.Sprintf("%s\n\nTo see to it at the terminal: %s attach %s", e.Text, b.cfg.Command, b.cfg.Agent))
 			default:
 				if err := b.Reconcile(ctx); err != nil {
 					log.Printf("reading the agent's pending requests: %v", err)

@@ -20,7 +20,8 @@ Three more commands show what the doctor summarises:
 | Command              | What it shows                                      |
 |----------------------|----------------------------------------------------|
 | `smith status`       | Each agent: running or stopped, its folder, its    |
-|                      | model, and the state of its key holder and bridge. |
+|                      | model, and the state of its key holder and bridge; |
+|                      | or, in their place, the program it runs.           |
 |                      |                                                    |
 | `smith logs helper`  | The last 200 lines logged by the agent's key       |
 |                      | holder, its bridge and its box, oldest first.      |
@@ -88,7 +89,9 @@ Set-up checks the same before it asks you anything.
 - **"the homeserver does not answer at …"** or **"the model endpoint does not
   answer at …"**: check the address and this machine's network. The doctor
   only asks whether anything answers there, so a wrong address and a service
-  that is down look the same. Change an address with `sudo smith setup`.
+  that is down look the same. Change an address with `sudo smith setup`. The
+  doctor asks after neither while every agent on the machine runs a program
+  of its own, and says so.
 
 ## 4. What the doctor says about an agent
 
@@ -107,8 +110,10 @@ Each of these lines starts with the agent's name.
   your identity in Element, or somebody else made a new one for your account.
   The agent holds your messages, and cannot say so in the room, because
   whoever made the new identity could read it. If it was you, run `smith
-  verify helper` and compare emoji. If it was not, change your account's
-  password first.
+  verify helper` and compare emoji; your other agents on the machine then
+  trust the new identity too. If one of them has compared emoji already, run
+  `smith verify --from` with its name instead. If it was not you, change your
+  account's password first.
 - **"… is hidden from it, but is open in its running box"**: the file was
   replaced on this machine, which took its cover away in the running box, and
   smith could not cover it again, as where SELinux enforces. `smith restart
@@ -129,14 +134,23 @@ Each of these lines starts with the agent's name.
   agent is not running or holds no keys; load the key with `ssh-add`.
 - **"runs …, and this installation is …, as after an upgrade"**: the line
   names the agent's key holder or bridge, or both, with the version each
-  runs. The agent still runs the programs from before the upgrade.
+  runs; for an agent that runs a program of its own, it names the box's
+  supervisor. The agent still runs the programs from before the upgrade.
   `smith restart helper`.
 - **"has no model, and there is no default"**: give it one with
   `smith model helper NAME`.
 - **A grant, then `is missing` or `is locked`**: what the grant names is not
   there, or is an ssh key behind a passphrase you have not entered. The
   reason follows, such as a token's file that does not exist or a key that
-  is not in your ssh agent. `smith creds helper` shows every grant.
+  is not in your ssh agent, with what would put it right. `smith creds
+  helper` shows every grant. An agent that has moved from another machine
+  keeps every grant it had, and those that the new machine cannot give yet
+  are named here until it can.
+- **"its import was not finished, so it cannot be started"**: `smith
+  import` stopped part of the way, as after a mistyped recovery key or a
+  full disk. Run the same `smith import` command again: it goes on from
+  where it stopped. To give the import up instead, `smith remove helper`;
+  the archive is as it was, and can be imported again, here or elsewhere.
 
 ## 5. When a command fails
 
@@ -170,7 +184,7 @@ it:`. These are the failures that need more than that line.
   problems are listed above that line, and section 2 covers each.
   **"downloading OpenCode failed"**: check the network and run it again.
   **"the OpenCode download's checksum does not match the pinned one"**: do
-  not go round this; report it, as section 8 says.
+  not go round this; report it, as section 9 says.
 - **`smith attach helper` or `smith shell helper` answers "… as the owner,
   not as root"**: run it without `sudo`. **"is not running, or its box has
   no terminal service"**: start the agent first. **"helper's box was started
@@ -205,7 +219,111 @@ it:`. These are the failures that need more than that line.
   means its encrypted store cannot be used. In either case the agent has to
   be made again: `smith stop helper`, `smith remove helper`, then `smith new`
   with the same account, which asks for the account's password and its
-  recovery key. Section 6 of the guide describes this.
+  recovery key. Section 6 of the guide describes this. A device is also
+  signed out when the agent is imported on another machine, which signs out
+  every other copy: then the agent lives there, and this copy is only to be
+  removed.
+- **`smith start helper`, or `smith new helper`, answers "helper was exported
+  on … to …, to move to another machine, and is kept here only until it
+  answers there"**: the agent was exported with `smith export`, and is marked
+  as moved, so that it cannot answer from two machines. Once it answers on the
+  other machine, `smith remove helper`. To keep it on this machine after all,
+  `smith export helper --undo`, then `smith start helper`; section 7 of the
+  guide says what that means for the file. An agent that starts at boot fails
+  to start, with the same words in the system's log, until it is removed or
+  kept. `smith status` shows such an agent as `moved`, and `smith doctor` as
+  "moved to another machine", which is no problem.
+- **"helper is still being imported"**: `smith import` did not finish, as in
+  section 4. Run the same `smith import` command again.
+- **`smith export` answers "helper was started, or another export of it begun,
+  while it was being exported"**: the file might not hold the agent's latest
+  work, so it is not kept and the agent is not marked. Run the export again.
+  **"… is already there, and an export writes over nothing"**: give the file
+  another name. **"…'s own folder, which the archive is made from"**: write
+  the file somewhere outside the agent's folder. Whenever an export fails, it
+  says whether the agent is marked, and whether it stopped the agent, with the
+  command that starts it again.
+- **`smith export` warns that the file lies in "a folder of the agent …, which
+  can read the archive there"**: an agent can read that folder, and change the
+  file unless the folder is granted read-only. Move the file to where no agent
+  can reach it.
+- **`smith export` ends with "Secrets that you granted helper are written in
+  these files, and so are in the archive"**: a token or login that you granted
+  the agent is written, as it is, in a file of its project or in its
+  conversation. The lines below name each file and grant, never a value. Keep
+  the file as you would the secret; or run `smith export helper --undo`,
+  change the secret or take it out, and export again.
+- **`smith import` answers "… is not imported: …"**: the words after the colon
+  say why. "it was cut short" or "it is damaged": the file did not arrive
+  whole, so copy it again. "it has form …, of a later release": upgrade smith
+  on this machine first. "it holds …, which an export never writes", or
+  "something follows its end": the file is not as `smith export` wrote it. Do
+  not use it: export the agent again.
+- **`smith import` answers "helper's key holder did not seal it as it is"**:
+  the file is not, byte for byte, the one that was exported, or it is another
+  agent's. It may have been damaged on its way, or somebody has changed it.
+  Nothing in it was unpacked, and what the import had made is gone again. Copy
+  the file afresh from the machine it was written on; if that one is refused
+  as well, export the agent again.
+- **An export or an import says of a repository that "git needs what lies
+  outside the folder, and is not in the archive"**: the repository is a
+  working tree of another, or borrows another's objects, and that other one
+  lies outside the agent's folder. It does not work without it. Bring the
+  other repository to the new machine yourself; or, before you export, make
+  the one in the agent's folder whole, with a clone of its own.
+- **`smith export` answers "the folder of helper cannot be exported: … leads
+  through the link …"**: the agent's folder lies inside another agent's, and a
+  link has been put in its place, perhaps by that agent. See where the link
+  leads before you do anything else. The agent cannot be started either until
+  the folder is there again.
+- **A moved agent takes nothing that you type at its terminal**: you had
+  stopped it with messages waiting, and nobody has written to it in the room
+  since the move. OpenCode takes no words for a conversation whose folder is
+  gone. Write to the agent in the room, which moves its conversation to the
+  new folder and lets the messages that waited go first.
+- **`smith import` answers "the archive says that helper obeys …, and here it
+  would obey …"**: an agent keeps its owner when it moves, and the file names
+  another Matrix id than this machine's owner. If the id in the file is yours,
+  give it with `--owner`. If it is not, the file is not one of your agents'.
+- **"there is already an agent called helper on this machine, and an agent
+  keeps its name when it moves"**: if that agent is the file's own, imported
+  here before, it needs only `smith start helper`. If it is another, remove it
+  first, if it is the one you do not want, or import the file on another
+  machine.
+- **`smith import` says that a folder "is not empty"**: an import writes over
+  nothing. Name a folder that is empty or not yet there. **"… has room for …,
+  and what the archive holds needs …"**: the import counts what the file holds
+  before it writes any of it. Make room, or name a folder on another disk; if
+  the folder it names is smith's own, under `/var/lib`, the conversation and
+  the agent's files go there, so make room there.
+- **`smith import` shows a grant as `refused`, "not a grant this release can
+  make"**: the file names a grant that this release does not know, or one with
+  a character in it that does not show. It is left out, and the rest is
+  imported. If you know what it should be, grant it afterwards with `smith
+  grant`.
+- **`smith import` answers "the import of helper began with … for its …, and
+  this one names …"**: an import that is taken up again changes nothing that
+  was settled when it began, neither the agent's owner, nor its model, nor its
+  model token. Run it with the options you gave then; the model can be changed
+  afterwards with `smith model`.
+- **`smith import` answers "the archive does not name a Matrix account for the
+  agent"**, or that it names "more than any agent has" of grants: the file is
+  not as `smith export` wrote it. Do not use it: export the agent again.
+- **`smith import` answers "recovering the agent's identity failed"**: the
+  account's password or its recovery key was mistyped. Run the same command
+  again; nothing has been signed out.
+- **`smith import` warns "the account's other devices could not be signed out
+  here"**: the homeserver would not delete them with the account's password,
+  for the reason in the brackets. The agent on this machine works, but a copy
+  left elsewhere could answer beside it. Run `smith remove helper` on the
+  machine the agent came from, which signs that copy's device out itself.
+- **`smith import` ends "helper is made, and not started yet: these were
+  hidden from it"**: what you hide from an agent does not travel. Put each
+  file or folder it names back where it was, or take the grant away with
+  `smith revoke helper hide PATH`, then `smith start helper`.
+- **"the archive's conversation was kept by OpenCode …, and this installation
+  has the older …"**: upgrade smith on this machine, which brings a newer
+  OpenCode, then import the file again.
 
 ## 6. What the agent says in the room
 
@@ -237,7 +355,8 @@ are about.
   smith obeys only encrypted messages. "replay of …": the homeserver sent an
   old message again as if new. "it was sent before the agent was
   recovered or made again, and may have been dealt with already": send it
-  again if it has not been. For a file:
+  again if it has not been. A message sent while an agent was moving to
+  another machine meets the same refusal. For a file:
   "its file is larger than the limit of … MB", "its file was not encrypted",
   "its file does not match the hash in the owner's message", or "its file
   could not be fetched: …" with the homeserver's reason.
@@ -307,7 +426,109 @@ are about.
    failing: `smith doctor` checks that it answers, and `smith attach helper`
    shows OpenCode's own screen.
 
-## 7. After an upgrade
+## 7. An agent that runs Claude Code, or a program of your own
+
+Such an agent has no key holder, no bridge and no room, so little of sections
+4 to 6 applies to it. `smith status` shows what it runs, `smith logs helper`
+shows its box's log, and `smith attach helper` shows the program itself.
+Section 8 of the guide describes these agents; here `helper` stands for one of
+them.
+
+- **`smith start helper` answers "helper stopped as soon as it started: …",
+  and the words after the colon begin "the program cannot be started"**: the
+  box has no program at the path the agent was given, or may not run it. The
+  message goes on "if it lies in a folder, is the folder granted to the
+  agent?", because the box has only the machine's `/usr`, the agent's own
+  folder and the folders you granted. Grant the folder, or name another
+  program by running `smith new` again.
+- **The words after the colon say that Claude Code "cannot run its plugins"**:
+  an enabled plugin of Claude Code's starts a server, and the server's program
+  is not in the box, which would leave the plugin silent. The message names
+  the plugin, the program and where it was looked for. Install the program on
+  this machine, or grant the agent the folder it is in and name it by its
+  whole path in the plugin's own settings; or turn the plugin off, as section
+  8 of the guide says.
+- **The words after the colon begin "refusing to start the program"**: the box
+  could not prove that the program and its commands would be restricted, as
+  with "refusing to start OpenCode" in section 5. `smith doctor` names the
+  cause under "The machine".
+- **"this machine has not got Claude Code …"**: the release of Claude Code
+  that this smith uses is not on the machine, as after an upgrade whose set-up
+  did not run. Run `sudo smith setup --keep`, which fetches it, then start the
+  agent.
+- **`smith new` answers "fetching … failed"**: the download of Claude Code did
+  not finish, and the reason follows. Check the machine's network and run the
+  same command again. If the reason is "the download's checksum does not match
+  the pinned one", do not go round it; report it, as section 9 says.
+- **"… is not a program on this machine"**: `--program` takes the whole path
+  of a file that may be run, such as `/usr/bin/bash`.
+- **In the attached terminal, "The program stopped: …. It starts again in …,
+  or at once if you press a key."**: the program ended, and smith starts it
+  again by itself, after a wait that doubles each time up to a minute. The
+  words after the colon say how it ended. For the times when nobody was
+  attached, `smith logs helper` shows the same as "the program stopped (…);
+  starting it again in …".
+- **The program ends again and again**: it ends by itself each time it starts.
+  Attach, and read what it prints before it ends. Claude Code ends at once
+  when its options tell it to continue a conversation and the folder has none,
+  which it reports as `No conversation found to continue`; when you answer no
+  to its question about trusting the folder; and, with its option `-p`, after
+  each answer. Change the options by running `smith new` again, as section 8
+  of the guide describes.
+- **`smith attach helper` ends with "the box closed the terminal of …"**: the
+  agent was stopped or its box ended while you were attached; or your terminal
+  showed nothing for five seconds while the program had much to write, as when
+  its output is paused with Ctrl-S or its network is gone, and was let go so
+  that the program could go on. `smith status` says whether the agent runs. If
+  it does, attach again.
+- **Claude Code says `Unable to connect to Anthropic services`**: when it
+  first starts in a box, Claude Code asks two of its maker's hosts,
+  `api.anthropic.com` and `platform.claude.com`, whether it can reach them,
+  whatever address you have given it for its model. The box shares the
+  machine's network. If the machine reaches the internet only through a proxy,
+  grant the proxy's address as the variable `HTTPS_PROXY`, and the folder of
+  any certificate it needs, named in the variable `NODE_EXTRA_CA_CERTS`.
+  Claude Code brings its own list of certificate authorities, so the box needs
+  none of the machine's.
+- **Claude Code asks you to log in again**: its login is kept only while the
+  agent holds the grant `claude-login true`, which `smith grants helper`
+  lists. A login also ends by itself after a time, and Claude Code then asks
+  for a new one. `smith creds helper` says whether a login is there.
+- **The doctor says `claude-login=true is missing`, then "no login yet: attach
+  a terminal to the agent and log in to Claude Code there, …"**: nobody has
+  logged in to Claude Code in this agent's box, or the login has been deleted.
+  Attach and log in. If the agent uses a key that you granted as a variable,
+  revoke the grant instead: `smith revoke helper claude-login true`.
+- **`smith revoke helper claude-login true` warns "the login kept for … is
+  deleted, but the Claude Code that is running may still hold it until you
+  restart the agent"**: the login is gone from the agent's record, but the
+  running program may have it in memory. `smith restart helper` ends that.
+- **A grant or a revoke of a variable warns "the program that is running keeps
+  the variables it was started with, and so does what it runs, until you
+  restart the agent"**: a program of your own gets the variables you grant
+  when it starts, and hands them on to whatever it runs. `smith restart
+  helper` gives it the new ones, and takes away those you revoked. If you
+  revoked a key because it is known to somebody, change the key itself as
+  well.
+- **"in the box, … has a folder of its own for Claude Code in the place of
+  …"**: the whole of your `~/.claude` cannot be granted to an agent that runs
+  Claude Code. Grant the folders in it that the agent needs, such as
+  `~/.claude/skills`.
+- **A command answers "… runs a program of its own, which … gives no OpenCode
+  and no Matrix account, so …"**: `smith model`, `smith pin` and the `room`
+  and `allow` grants are for agents that run OpenCode. **"… runs OpenCode, and
+  an agent keeps the kind it was made with"**: an agent made to run OpenCode
+  cannot be given a program, nor the other way about. Make another agent.
+- **The agent's ssh filter logs a signature for GitHub whenever Claude Code
+  starts**: on its main screen Claude Code runs `ssh -T git@github.com`, to
+  learn whether the agent has a key that GitHub knows. In a box that asks the
+  agent's ssh filter, which signs only with a key you granted, and logs it.
+- **A plugin of Claude Code's does not work in the box**, though the agent
+  starts: its program was found, and fails. See at the terminal what Claude
+  Code says of it. What a plugin needs, such as a folder or a token, must be
+  granted; section 8 of the guide says how.
+
+## 8. After an upgrade
 
 - Run `sudo smith setup --keep` if the package did not: it keeps every
   setting and installs the services for the new programs.
@@ -320,7 +541,7 @@ are about.
   an upgrade. smith's package tells it to leave agents alone; restart them
   yourself when it suits you.
 
-## 8. Reporting a fault
+## 9. Reporting a fault
 
 Open an issue on the project's page with:
 

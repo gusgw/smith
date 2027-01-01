@@ -89,7 +89,8 @@ func TestOpenCodeIsNotStartedUnrestricted(t *testing.T) {
 }
 
 // fakeRestrict writes a stand-in for the restricting program: it runs
-// "opencode -- PROGRAM ARGS" unrestricted, and its check passes or fails.
+// "opencode -- PROGRAM ARGS" and "program -- PROGRAM ARGS" unrestricted,
+// and its checks pass or fail.
 func fakeRestrict(t *testing.T, dir string, pass bool) string {
 	t.Helper()
 	check := `echo "the restriction is in force"`
@@ -99,8 +100,8 @@ func fakeRestrict(t *testing.T, dir string, pass bool) string {
 	p := filepath.Join(dir, "restrict")
 	os.WriteFile(p, []byte(`#!/bin/sh
 case "$1" in
-opencode) while [ "$1" != "--" ]; do shift; done; shift; exec "$@" ;;
-check) `+check+` ;;
+opencode|program) while [ "$1" != "--" ]; do shift; done; shift; exec "$@" ;;
+check|check-program) `+check+` ;;
 esac
 `), 0o755)
 	return p

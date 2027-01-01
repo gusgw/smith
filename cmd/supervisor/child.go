@@ -18,7 +18,6 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"smith/internal/attach"
 	"smith/internal/restrict"
 )
 
@@ -217,25 +216,11 @@ func join(a, b net.Conn) {
 // that only the owner and the bridge's account can enter. Of those, only
 // the bridge's account is served, and only from outside the box.
 func (s *server) forBridge(sock string, bridge uint32) error {
-	os.Remove(sock)
-	l, err := net.Listen("unix", sock)
+	l, err := listen(sock, 0o666)
 	if err != nil {
 		return err
 	}
-	// Any account may connect that can reach it, which the folder decides.
-	if err := os.Chmod(sock, 0o666); err != nil {
-		return err
-	}
-	go s.relay(l, func(c net.Conn) error {
-		peer, err := attach.Peer(c)
-		if err != nil {
-			return err
-		}
-		if peer.Uid != bridge || peer.Pid != 0 {
-			return fmt.Errorf("it came from process %d of the account %d, which is not the bridge", peer.Pid, peer.Uid)
-		}
-		return nil
-	})
+	go s.relay(l, func(c net.Conn) error { return fromBridge(c, bridge) })
 	return nil
 }
 

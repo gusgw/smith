@@ -2,7 +2,7 @@
 //! their marks, deciding what to deliver, hold or refuse, and sending. It is
 //! the backend of the protocol session (src/protocol.rs).
 
-use crate::{Config, files, log, now, watch};
+use crate::{CONFIRMED, Config, audit, files, log, now, watch};
 use anyhow::Result;
 use keyholder::protocol::{
     Backend, Closed, FileRef, FromKeyholder, Identity, Message, SendFileRequest, SendOutcome,
@@ -16,6 +16,7 @@ use matrix_sdk::{
         AlgorithmInfo, DeviceLinkProblem, EncryptionInfo, TimelineEvent, TimelineEventKind,
         VerificationLevel, VerificationState,
     },
+    encryption::identities::UserIdentity,
     ruma::{
         OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, UInt,
         api::client::{message::get_message_events, room::get_room_event},
@@ -36,6 +37,7 @@ use matrix_sdk::{
     },
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use tokio::io::AsyncWrite;
 
 pub(crate) enum Verdict {
@@ -80,6 +82,11 @@ pub(crate) struct Holder {
     pub synced: bool,
     /// When the store was last recovered, in milliseconds; 0 if never.
     pub recovered_at_ms: i64,
+    /// The encryption session of each held message, by event id, for
+    /// earlier_first. A message whose file cannot be fetched is not here:
+    /// it holds up no other. Nothing is kept on disk, since every held
+    /// message is tried again when a bridge connects.
+    pub held_in: HashMap<String, String>,
 }
 
 impl Backend for Holder {
@@ -273,6 +280,7 @@ impl Holder {
                             file,
                             vote,
                         };
+                        self.earlier_first(room_id, &raw, &id, session).await?;
                         self.deliver(&room, &raw, &id, what, session).await?;
                         "delivered"
                     }
@@ -280,6 +288,7 @@ impl Holder {
                         log(format!("holding {id}: {reason}"));
                         self.store
                             .hold(room_id.as_str(), id.as_str(), &reason, now())?;
+                        self.note_held(&raw, &id, &reason);
                         "held"
                     }
                     Verdict::Refuse(reason) if reason == BEFORE_RECOVERY => {
@@ -549,6 +558,43 @@ impl Holder {
         if let Err(e) = r {
             log(format!("{}: {e}", path.display()));
         }
+    }
+
+    /// Notices whether the owner's identity is the one confirmed, and takes
+    /// a new one that another agent on this machine has confirmed. The owner
+    /// compared emoji with that agent, and the root service brought its
+    /// public key here, where nothing in a box can write. So the identity
+    /// that the homeserver shows is accepted if it has that very key, and
+    /// otherwise waits for a comparison of its own.
+    pub async fn settle_identity(&self) -> Result<()> {
+        let encryption = self.client.encryption();
+        let Some(mut identity) = encryption.get_user_identity(&self.owner).await? else {
+            return Ok(());
+        };
+        let given = std::fs::read_to_string(&self.cfg.identity_file).unwrap_or_default();
+        if !identity.is_verified() && master(&identity).is_some_and(|m| m == given.trim()) {
+            if identity.has_verification_violation() {
+                identity.withdraw_verification().await?;
+            }
+            identity.verify().await?;
+            // The signature counts once the homeserver shows it.
+            for _ in 0..20 {
+                if let Some(now) = encryption.request_user_identity(&self.owner).await? {
+                    identity = now;
+                }
+                if identity.is_verified() {
+                    log("took the owner's new identity, which another agent here has confirmed");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+        let verified = identity.is_verified();
+        self.mark_identity(!verified);
+        if verified {
+            confirmed(&self.store, &identity)?;
+        }
+        Ok(())
     }
 
     /// Records, in a file the root service reads, the rooms the key holder
@@ -1053,9 +1099,75 @@ impl Holder {
         session: &mut Session<W>,
     ) -> Result<()> {
         for h in self.store.held()? {
+            // The self-check, in a task of its own, has just found this one.
+            if h.reason == audit::MISSING {
+                self.tell_missing(&h.room, &h.event_id, session).await?;
+            }
             self.retry_one(h, session).await?;
         }
         Ok(())
+    }
+
+    /// Before a message is delivered, tries again those held earlier in the
+    /// same room and encryption session. One key opens them all, and it may
+    /// have come since they were last tried; the owner's messages reach the
+    /// agent in the order in which they were sent.
+    async fn earlier_first<W: AsyncWrite + Unpin>(
+        &mut self,
+        room: &RoomId,
+        raw: &Raw<AnyTimelineEvent>,
+        id: &OwnedEventId,
+        session: &mut Session<W>,
+    ) -> Result<()> {
+        let Some((megolm, _)) = place_in_session(raw) else {
+            return Ok(());
+        };
+        let held = self.store.held()?;
+        for h in held.into_iter().take_while(|h| h.event_id != id.as_str()) {
+            if h.room == room.as_str() && self.held_in.get(&h.event_id) == Some(&megolm) {
+                Box::pin(self.retry_one(h, session)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn note_held(&mut self, raw: &Raw<AnyTimelineEvent>, id: &OwnedEventId, reason: &str) {
+        match place_in_session(raw) {
+            Some((megolm, _)) if !reason.starts_with(files::LATER) => {
+                self.held_in.insert(id.to_string(), megolm);
+            }
+            _ => {
+                self.held_in.remove(id.as_str());
+            }
+        }
+    }
+
+    /// Ends the holding of a message.
+    fn let_go(&mut self, event_id: &str) -> Result<()> {
+        self.held_in.remove(event_id);
+        self.store.release(event_id)
+    }
+
+    /// Tells the owner, once, of a message that the self-check found missing,
+    /// before it is passed on.
+    pub async fn tell_missing<W: AsyncWrite + Unpin>(
+        &self,
+        room: &str,
+        event_id: &str,
+        session: &mut Session<W>,
+    ) -> Result<()> {
+        let key = format!("audit told missing {event_id}");
+        if self.store.get(&key)?.is_some() {
+            return Ok(());
+        }
+        session
+            .notify(&FromKeyholder::Held {
+                room: room.to_string(),
+                event_id: event_id.to_string(),
+                reason: audit::MISSING.to_string(),
+            })
+            .await?;
+        self.store.set(&key, "1")
     }
 
     async fn retry_one<W: AsyncWrite + Unpin>(
@@ -1067,7 +1179,7 @@ impl Holder {
             RoomId::parse(&h.room),
             OwnedEventId::try_from(h.event_id.as_str()),
         ) else {
-            return self.store.release(&h.event_id);
+            return self.let_go(&h.event_id);
         };
         // A room that the owner has revoked gives the agent nothing more.
         // Not when the list cannot be read, which is not a revoke.
@@ -1075,7 +1187,7 @@ impl Holder {
             log(format!("let go of {id}: {room_id} is no longer granted"));
             self.store
                 .set_examined(&h.room, &h.event_id, "skipped", now())?;
-            return self.store.release(&h.event_id);
+            return self.let_go(&h.event_id);
         }
         let Some(room) = self.client.get_room(&room_id) else {
             return Ok(());
@@ -1110,22 +1222,23 @@ impl Holder {
                     file,
                     vote,
                 };
+                self.earlier_first(&room_id, &raw, &id, session).await?;
                 self.deliver(&room, &raw, &id, what, session).await?;
                 self.store
                     .set_examined(&h.room, &h.event_id, "delivered", now())?;
-                self.store.release(&h.event_id)
+                self.let_go(&h.event_id)
             }
             Verdict::Refuse(reason) => {
                 self.refuse(&room_id, &raw, &id, &reason, session).await?;
                 self.store
                     .set_examined(&h.room, &h.event_id, "refused", now())?;
-                self.store.release(&h.event_id)
+                self.let_go(&h.event_id)
             }
             Verdict::Skip(reason) => {
                 log(format!("skipped {id}: {reason}"));
                 self.store
                     .set_examined(&h.room, &h.event_id, "skipped", now())?;
-                self.store.release(&h.event_id)
+                self.let_go(&h.event_id)
             }
             Verdict::Hold(reason) => {
                 let age = now() - h.first_seen;
@@ -1134,7 +1247,7 @@ impl Holder {
                     self.remember(&raw, &id)?;
                     self.store
                         .set_examined(&h.room, &h.event_id, "lost", now())?;
-                    self.store.release(&h.event_id)?;
+                    self.let_go(&h.event_id)?;
                     return self
                         .tell("lost", &h.room, &h.event_id, &reason, session)
                         .await;
@@ -1144,6 +1257,7 @@ impl Holder {
                 }
                 self.store
                     .hold(&h.room, &h.event_id, &reason, h.first_seen)?;
+                self.note_held(&raw, &id, &reason);
                 if age >= self.cfg.hold_alert && !h.told {
                     self.store.set_told(&h.event_id)?;
                     return self
@@ -1154,6 +1268,22 @@ impl Holder {
             }
         }
     }
+}
+
+/// The public master key of an identity.
+pub(crate) fn master(identity: &UserIdentity) -> Option<String> {
+    identity.master_key().get_first_key().map(|k| k.to_base64())
+}
+
+/// Keeps the public key of the owner's identity, now that it is confirmed.
+pub(crate) fn confirmed(store: &Store, identity: &UserIdentity) -> Result<()> {
+    let now = master(identity);
+    if let Some(m) = &now
+        && store.get(CONFIRMED)?.as_ref() != now.as_ref()
+    {
+        store.set(CONFIRMED, m)?;
+    }
+    Ok(())
 }
 
 /// Why a message from before a recovery is not obeyed.

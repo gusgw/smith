@@ -138,7 +138,7 @@ func write(t *testing.T, path string) string {
 // Every folder between a writable granted folder and a path granted or
 // hidden inside it is mounted on itself in the box, at a start and at once
 // in a running box, so that the agent cannot rename it; none is where the
-// agent cannot write (issue #211).
+// agent cannot write.
 func TestTheFoldersAboveAHiddenPathCannotBeRenamed(t *testing.T) {
 	r, b := boxed(t)
 	other := t.TempDir()

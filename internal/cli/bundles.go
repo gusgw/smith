@@ -295,7 +295,9 @@ func profile(args []string, e *Env) error {
 	if n > 0 {
 		return fail(fmt.Sprintf("profile %s: %d source(s) not on this machine (MISSING above); nothing changed", file, n), "")
 	}
-	// 3. The agent's own folder and rooms, which the replace option keeps.
+	// 3. The agent's own folder and rooms, which the replace option keeps,
+	// as it keeps the grant that lets a Claude Code agent keep its login:
+	// these are what making the agent gave it.
 	st, err := call(e, rootd.Request{Op: "status"})
 	if err != nil {
 		return err
@@ -324,7 +326,7 @@ func profile(args []string, e *Env) error {
 		}
 		for _, g := range resp.Grants {
 			kind, value, _ := strings.Cut(g, "=")
-			own := kind == "room" || (kind == "bind" && strings.TrimSuffix(value, ":ro") == folder)
+			own := kind == "room" || kind == "claude-login" || (kind == "bind" && strings.TrimSuffix(value, ":ro") == folder)
 			if want[g] || own {
 				continue
 			}

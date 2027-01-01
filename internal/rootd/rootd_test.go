@@ -1,6 +1,7 @@
 package rootd
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -577,7 +578,7 @@ func TestNewChecksAndRemoveRefusesARunningAgent(t *testing.T) {
 }
 
 // Removing an agent ends its start at boot, so that it does not fail at
-// every boot, nor a new agent of the same name start unasked (issue #203).
+// every boot, nor a new agent of the same name start unasked.
 func TestRemovingAnAgentEndsItsStartAtBoot(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("agents are made as the owner, not root")
@@ -770,7 +771,7 @@ func TestStartPreparesOpenCode(t *testing.T) {
 
 // The bridge is pointed at the supervisor's socket, in a folder that only
 // the owner and the bridge's group can enter, and a start whose port
-// another program has taken moves the agent to another (issue #210).
+// another program has taken moves the agent to another.
 func TestTheBridgeIsGivenTheSupervisorsSocket(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("agents are made as the owner, not root")
@@ -854,6 +855,8 @@ func TestKeyholderCommandsAreChecked(t *testing.T) {
 type fakeUnits struct {
 	mu     sync.Mutex
 	whoami string
+	// of holds the answers of agents that have one of their own.
+	of map[string]string
 	// failSetProperty refuses every change to a running service.
 	failSetProperty bool
 	// journal is what a box's log holds.
@@ -866,6 +869,11 @@ func (f *fakeUnits) Run(_ context.Context, argv ...string) ([]byte, error) {
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, strings.Join(argv, " "))
 	if argv[len(argv)-1] == "whoami" {
+		for a, id := range f.of {
+			if slices.Contains(argv, "--uid="+units.KeyHolderUser(a)) {
+				return []byte("a log line\n" + id + "\n"), nil
+			}
+		}
 		return []byte("a log line\n" + f.whoami + "\n"), nil
 	}
 	if argv[0] == "journalctl" {
@@ -976,6 +984,90 @@ func TestStartRefusesAnAgentNotReady(t *testing.T) {
 	}
 	if !slices.ContainsFunc(u.calls, func(c string) bool { return strings.HasPrefix(c, "systemctl start ") }) {
 		t.Fatalf("the key holder and bridge were not started: %v", u.calls)
+	}
+}
+
+// An identity that one agent confirmed by emoji is handed to another of the
+// same owner, from one key holder's record to the other's: a caller names
+// the agent, never a key. Nothing is handed on that was not confirmed, or
+// between agents of different owners.
+func TestAConfirmedIdentityIsHandedOn(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	r := newRig(t)
+	key, old := strings.Repeat("k", 42)+"8", strings.Repeat("o", 42)+"8"
+	said := func(owner, identity string) string {
+		return fmt.Sprintf(`{"logged_in":true,"owner":%q,"identity":%q}`, owner, identity)
+	}
+	u := &fakeUnits{of: map[string]string{"alice": said("@o:example.org", key), "bob": said("@o:example.org", old),
+		"carol": said("@else:example.org", old), "dan": `{"logged_in":true,"owner":null}`, "erin": said("@o:example.org", ""),
+		"fay": said("@o:example.org", "../../etc/passwd")}}
+	r.s.Units = u
+	for a := range u.of {
+		if resp := r.do(t, Request{Op: "new", Agent: a, Folder: t.TempDir()}); !resp.OK {
+			t.Fatal(resp.Error)
+		}
+	}
+	file := func(a string) string {
+		b, _ := os.ReadFile(filepath.Join(r.s.agentDir(a), "identity"))
+		return string(b)
+	}
+	if resp := r.do(t, Request{Op: "pass-on", Agent: "bob", Value: "alice"}); !resp.OK || !resp.Changed {
+		t.Fatalf("handing on: %+v", resp)
+	}
+	if got := file("bob"); got != key+"\n" {
+		t.Fatalf("bob was given %q", got)
+	}
+	if fi, err := os.Stat(filepath.Join(r.s.agentDir("bob"), "identity")); err != nil || fi.Mode().Perm() != 0o640 {
+		t.Fatalf("the file: %v %v", fi, err)
+	}
+	for _, c := range []struct{ to, from, want string }{
+		{"carol", "alice", "carol belongs to @else:example.org, and alice to @o:example.org"},
+		{"dan", "alice", "has not compared emoji with anyone yet"},
+		{"bob", "erin", "erin has not recorded that it confirmed your identity"},
+		{"bob", "fay", "fay has not recorded that it confirmed your identity"},
+		{"bob", "nobody", "there is no agent called nobody"},
+		{"nobody", "alice", "there is no agent called nobody"},
+		{"alice", "alice", "cannot hand your identity to itself"},
+		{"../bob", "alice", "agent"},
+	} {
+		if resp := r.do(t, Request{Op: "pass-on", Agent: c.to, Value: c.from}); resp.OK || !strings.Contains(resp.Error, c.want) {
+			t.Errorf("from %s to %s: %+v, want %q", c.from, c.to, resp, c.want)
+		}
+	}
+	if file("carol")+file("dan")+file("alice") != "" || file("bob") != key+"\n" {
+		t.Error("a refusal wrote a file")
+	}
+	// An agent that has confirmed the same identity is left alone.
+	u.of["bob"] = said("@o:example.org", key)
+	if resp := r.do(t, Request{Op: "pass-on", Agent: "bob", Value: "alice"}); !resp.OK || resp.Changed {
+		t.Fatalf("to one that has it: %+v", resp)
+	}
+}
+
+// While a command is at work on an agent's keys, such as the comparison of
+// emoji, the agent is not started, and no second command begins.
+func TestAnAgentIsNotStartedDuringItsComparison(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("agents are made as the owner, not root")
+	}
+	r := newRig(t)
+	r.s.Units = &fakeUnits{whoami: `{"logged_in":true,"owner":"@o:example.org"}`}
+	r.do(t, Request{Op: "new", Agent: "alice", Folder: r.folder})
+	r.s.atKeys.Store("alice", "verify")
+	if resp := r.do(t, Request{Op: "start", Agent: "alice"}); resp.OK || !strings.Contains(resp.Error, "alice is comparing emoji with you; finish that first") {
+		t.Fatalf("started during its comparison: %+v", resp)
+	}
+	here, there := net.Pipe()
+	go r.s.streamKeyholder(context.Background(), there, bufio.NewReader(there), Request{Op: "keyholder", Agent: "alice", Args: []string{"verify", "@o:example.org"}})
+	line, err := bufio.NewReader(here).ReadString('\n')
+	if err != nil || !strings.Contains(line, "another command is at work on the keys of alice") {
+		t.Fatalf("a second comparison: %q %v", line, err)
+	}
+	r.s.atKeys.Delete("alice")
+	if resp := r.do(t, Request{Op: "start", Agent: "alice"}); !resp.OK {
+		t.Fatal(resp.Error)
 	}
 }
 
@@ -1433,7 +1525,7 @@ func TestAgentNames(t *testing.T) {
 }
 
 // The bridge is told the agent's model at every start, so that it can move
-// the conversation to a changed one (issue #174).
+// the conversation to a changed one.
 func TestTheBridgeIsToldTheAgentsModel(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("agents are made as the owner, not root")
@@ -1456,7 +1548,7 @@ func TestTheBridgeIsToldTheAgentsModel(t *testing.T) {
 	if b, _ := os.ReadFile(env); !strings.Contains(string(b), "BRIDGE_MODEL=team-a/second\n") || !strings.Contains(string(b), "BRIDGE_PIN=\n") {
 		t.Fatalf("after the model changed:\n%s", b)
 	}
-	// Its pin too, to name when a turn fails (issue #204).
+	// Its pin too, to name when a turn fails.
 	a.Pin = &Pin{Service: OpenRouter, Hosts: []string{"coreweave"}, Precision: "int4"}
 	if err := r.s.setUpServices(context.Background(), *a); err != nil {
 		t.Fatal(err)
@@ -1468,7 +1560,7 @@ func TestTheBridgeIsToldTheAgentsModel(t *testing.T) {
 
 // A pin's words are checked as plain names, its record kept, and its
 // service's own form written into OpenCode's settings at every start, on
-// the agent's model alone (issue #197).
+// the agent's model alone.
 func TestAPinIsKeptAndWrittenIntoTheSettings(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("agents are made as the owner, not root")

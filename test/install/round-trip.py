@@ -87,12 +87,19 @@ def step(what):
     log(f"step {len(steps)}: {what}")
 
 
+# The ports kept for agents: nothing in a box may connect to them, so a
+# stand-in model on one of them would never be reached.
+AGENTS_PORTS = range(41000, 42000)
+
+
 def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
+    while True:
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        if port not in AGENTS_PORTS:
+            return port
 
 
 class Server:
@@ -501,6 +508,28 @@ def a_taken_port(m, owner, room, name):
     ask(owner, room, "hello on another port", "the owner's message is answered on the new port")
     _, out = m.sh("cat taken.log 2>&1; pkill -f taken.py; rm -f taken.py taken.log")
     check("the program that took the port was sent nothing", "No such file" in out, out)
+
+
+def a_program_beside(m, owner, room, name):
+    """An agent that runs a program of its owner's stands beside the one
+    that runs OpenCode. It cannot reach that one's OpenCode, which answers
+    as before."""
+    if not newer_than(m, name, 0, 2, 18):
+        log("this release runs no program of the owner's; it is not tried")
+        return
+    port = json.loads(m.sh(f"sudo cat /var/lib/{name}/agents/{AGENT}/agent.json")[1])["port"]
+    ok, out = m.sh(f"mkdir -p ~/beside && {name} new beside --folder ~/beside --program /usr/bin/bash && sleep 2 && {name} status")
+    check("an agent with a program of the owner's runs beside the agent",
+          ok and re.search(r"beside\s+running", out) and re.search(rf"{AGENT}\s+running", out), out)
+    reach = f"(exec 3<>/dev/tcp/127.0.0.1/{port}) 2>&1; echo reached=$?"
+    ok, _ = m.sh(f"bash -c {shlex.quote(reach + ' | grep -q reached=0')}; bash -c {shlex.quote(reach)} | grep -q reached=0")
+    check("the agent's OpenCode can be reached from the machine itself", ok)
+    _, out = m.sh(f"{name} shell beside -- bash -c {shlex.quote(reach)}")
+    check("the program beside it cannot reach it", "reached=1" in out and "Permission denied" in out, out)
+    ask(owner, room, "hello beside a program", "the agent answers with the program beside it")
+    ok, out = m.sh(f"{name} stop beside && {name} remove beside && {name} status")
+    check("the agent with the program is removed, and the other runs on", ok and "beside" not in out.splitlines()[-1] and
+          re.search(rf"{AGENT}\s+running", out), out)
 
 
 def a_box_that_stops(m, owner, room, name):
@@ -944,6 +973,7 @@ def main():
             a_hidden_file(m, name, a.keys)
             a_moved_folder(m, name)
             a_taken_port(m, owner, room, name)
+            a_program_beside(m, owner, room, name)
             a_box_that_stops(m, owner, room, name)
             a_reinstall(m, owner, room, name, kind, base)
         if a.remake and room:

@@ -50,6 +50,8 @@ func TestParseChecksAndNormalises(t *testing.T) {
 		{"gpu", "true", "gpu=true", ""},
 		{"wayland", "true", "wayland=true", ""},
 		{"perf", "yes", "", "takes the value true"},
+		{"claude-login", "true", "claude-login=true", ""},
+		{"claude-login", "mine", "", "takes the value true"},
 	} {
 		g, err := Parse(c.kind, c.value)
 		switch {

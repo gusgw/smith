@@ -27,6 +27,8 @@
 //!     {"cmd":"vote","room":"!r","poll":"$p","answer":"ID"} -> {"event":"$e"}
 //!     {"cmd":"wait_poll_end","poll":"$p","timeout":120} -> {"ended":true}
 //!     {"cmd":"devices","user":"@a"}                   -> {"devices":[...]}
+//!     {"cmd":"new_identity"}      -> {"new_identity":true}; the old one,
+//!                                    and its recovery key, are gone
 //!     {"cmd":"logout"}                                -> {"logged_out":true}
 //!     {"cmd":"quit"}
 //!
@@ -372,6 +374,11 @@ async fn handle(
                 .request_user_identity(&user)
                 .await?
                 .ok_or_else(|| anyhow!("{user} has no identity"))?;
+            // After the owner's own identity has changed, the user's counts
+            // as changed too; asking to compare is the owner's answer to it.
+            if identity.has_verification_violation() {
+                identity.withdraw_verification().await?;
+            }
             let request = identity.request_verification().await?;
             let mut changes = Box::pin(request.changes());
             let sas = loop {
@@ -535,6 +542,28 @@ async fn handle(
                 })
                 .collect();
             json!({"devices": list})
+        }
+        "new_identity" => {
+            let user = client.user_id().ok_or_else(|| anyhow!("no user"))?;
+            let args: Vec<String> = std::env::args().collect();
+            let text = std::fs::read_to_string(&args[4])?;
+            let password = text
+                .lines()
+                .filter_map(|l| l.split_once(' '))
+                .find(|(name, _)| *name == user.localpart())
+                .map(|(_, pw)| pw.trim().to_string())
+                .ok_or_else(|| anyhow!("no password for {}", user.localpart()))?;
+            if let Some(handle) = client.encryption().recovery().reset_identity().await? {
+                let mut auth =
+                    uiaa::Password::new(uiaa::UserIdentifier::from(user.to_owned()), password);
+                if let matrix_sdk::encryption::CrossSigningResetAuthType::Uiaa(info) =
+                    handle.auth_type()
+                {
+                    auth.session = Some(info.session().to_owned());
+                }
+                handle.reset(uiaa::AuthData::Password(auth)).await?;
+            }
+            json!({"new_identity": true})
         }
         "logout" => {
             client.matrix_auth().logout().await?;

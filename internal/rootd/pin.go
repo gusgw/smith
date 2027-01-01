@@ -11,7 +11,7 @@ import (
 // OpenRouter or Vercel's AI Gateway, which otherwise choose among every host
 // that serves the model. The agent's record keeps what the owner asked for;
 // the root service writes the service's own form into OpenCode's settings
-// at every start, which OpenCode adds to each request's body (issue #197).
+// at every start, which OpenCode adds to each request's body.
 type Pin struct {
 	Service   string   `json:"service"`
 	Hosts     []string `json:"hosts"`
@@ -19,8 +19,7 @@ type Pin struct {
 }
 
 // The services a pin may be for. Vercel's is alpha: it is tested only by
-// the shape of the request, never against Vercel itself (Angus, 22 December
-// 2026).
+// the shape of the request, never against Vercel itself.
 const (
 	OpenRouter = "openrouter"
 	Vercel     = "vercel"

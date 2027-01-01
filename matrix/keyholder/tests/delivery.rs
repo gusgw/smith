@@ -425,6 +425,96 @@ async fn late_keys() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Keeps every room key from the key holder: its requests for new events
+/// fail, and it learns of messages from the rooms' history alone.
+async fn keep_keys_out(proxy: &Proxy) -> anyhow::Result<()> {
+    proxy.rules(json!([no_sync()])).await?;
+    proxy.wait_for("/sync", "fail").await
+}
+
+fn no_sync() -> serde_json::Value {
+    json!({"method": "GET", "path": "/sync$", "action": "fail", "status": 404})
+}
+
+/// Lets the keys in, and returns once the key holder has them: it asks for
+/// new events one request at a time, so when the second is made, all that
+/// the first brought is in its store. A request held back stays so.
+async fn let_keys_in(proxy: &Proxy) -> anyhow::Result<()> {
+    proxy
+        .rules(json!([
+            {"method": "GET", "path": "/sync$", "action": "delay", "delay_ms": 1, "times": 1},
+            {"method": "GET", "path": "/sync$", "action": "hold", "times": 1},
+        ]))
+        .await?;
+    proxy.wait_for("/sync", "hold").await
+}
+
+/// One key opens two held messages, and it arrives when the key holder has
+/// tried the first again and not yet the second. They come in the order in
+/// which they were sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_messages_keep_their_order() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let proxy = Proxy::start(&url).await?;
+    let env = [
+        ("KEYHOLDER_RETRY_SECS", "1"),
+        ("KEYHOLDER_HOLD_ALERT_SECS", "2"),
+    ];
+    let (s, mut kh) = setup(&url, &proxy.url, &env).await?;
+    keep_keys_out(&proxy).await?;
+    s.owner.send(&s.room, "one").await?;
+    let two = s.owner.send(&s.room, "two").await?;
+    kh.expect("held").await?;
+    kh.expect("held").await?;
+
+    let path = format!("/event/{}$", two.as_str().replace('$', "\\$"));
+    proxy
+        .rules(json!([no_sync(), {"method": "GET", "path": path, "action": "hold"}]))
+        .await?;
+    proxy.wait_for(two.as_str(), "hold").await?;
+    let_keys_in(&proxy).await?;
+    proxy.clear().await?;
+    proxy.release().await?;
+
+    kh.take("one").await?;
+    kh.take("two").await?;
+    kh.quiet(QUICK).await
+}
+
+/// The same, where the second message is a new one: its key arrives when
+/// the key holder has tried the held message again and is reading what is
+/// new in the room.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_message_goes_before_a_new_one() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let proxy = Proxy::start(&url).await?;
+    let env = [
+        ("KEYHOLDER_RETRY_SECS", "1"),
+        ("KEYHOLDER_HOLD_ALERT_SECS", "2"),
+    ];
+    let (s, mut kh) = setup(&url, &proxy.url, &env).await?;
+    keep_keys_out(&proxy).await?;
+    s.owner.send(&s.room, "one").await?;
+    kh.expect("held").await?;
+
+    proxy
+        .rules(json!([no_sync(), {"method": "GET", "path": "/messages$", "action": "hold"}]))
+        .await?;
+    proxy.wait_for("/messages", "hold").await?;
+    s.owner.send(&s.room, "two").await?;
+    let_keys_in(&proxy).await?;
+    proxy.clear().await?;
+    proxy.release().await?;
+
+    kh.take("one").await?;
+    kh.take("two").await?;
+    kh.quiet(QUICK).await
+}
+
 /// A message from a new device of the owner is held until the owner
 /// cross-signs that device; then it is delivered. A device that is never
 /// cross-signed is never obeyed.
@@ -729,6 +819,95 @@ async fn the_owners_identity_reset() -> anyhow::Result<()> {
     assert!(tokio::time::timeout(WAIT, child.wait()).await??.success());
     let mut kh = s.kh.start().await?;
     kh.take("after the reset").await?;
+    kh.quiet(QUICK).await
+}
+
+/// The owner resets their identity and compares emoji with another agent on
+/// the machine. This one is handed the new identity's public key while it
+/// runs, and delivers what it held, with no comparison of its own. Another
+/// key changes nothing: only the one that the homeserver shows counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_identity_is_handed_on() -> anyhow::Result<()> {
+    use matrix_sdk::ruma::api::client::uiaa;
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("identity");
+    let env = [
+        ("KEYHOLDER_RETRY_SECS", "1"),
+        ("KEYHOLDER_HOLD_ALERT_SECS", "2"),
+        ("KEYHOLDER_IDENTITY_FILE", file.to_str().unwrap()),
+    ];
+    let (s, mut kh) = setup(&url, &url, &env).await?;
+    let me = |out: String| -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::from_str(out.lines().last().unwrap_or("{}"))?)
+    };
+    let master = async || -> anyhow::Result<String> {
+        let id = s
+            .owner
+            .client
+            .encryption()
+            .request_user_identity(&s.owner.user)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the owner has no identity"))?;
+        Ok(id.master_key().get_first_key().unwrap().to_base64())
+    };
+    s.owner.send(&s.room, "before the reset").await?;
+    kh.take("before the reset").await?;
+    let old = master().await?;
+    assert_eq!(
+        me(s.kh.command_output(&["whoami"], &[]).await?)?["identity"],
+        old.as_str(),
+        "the identity confirmed by emoji is recorded"
+    );
+
+    let handle = s
+        .owner
+        .client
+        .encryption()
+        .recovery()
+        .reset_identity()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no reset was needed"))?;
+    let mut pw = uiaa::Password::new(
+        uiaa::UserIdentifier::from(&s.owner.user),
+        s.owner.password.clone(),
+    );
+    if let matrix_sdk::encryption::CrossSigningResetAuthType::Uiaa(info) = handle.auth_type() {
+        pw.session = Some(info.session().to_owned());
+    }
+    handle.reset(uiaa::AuthData::Password(pw)).await?;
+    let new = master().await?;
+    assert_ne!(old, new);
+    s.owner.send(&s.room, "after the reset").await?;
+    let held = kh.expect("held").await?;
+    assert!(
+        held["reason"]
+            .as_str()
+            .unwrap()
+            .contains("identity has changed"),
+        "{held}"
+    );
+    // The old identity, a made-up one and an empty file change nothing.
+    for wrong in [old.as_str(), &"A".repeat(43), ""] {
+        std::fs::write(&file, wrong)?;
+        kh.quiet(Duration::from_millis(2500)).await?;
+    }
+    assert_eq!(
+        me(s.kh.command_output(&["whoami"], &[]).await?)?["identity"],
+        old.as_str()
+    );
+
+    std::fs::write(&file, format!("{new}\n"))?;
+    kh.take("after the reset").await?;
+    assert_eq!(
+        me(s.kh.command_output(&["whoami"], &[]).await?)?["identity"],
+        new.as_str()
+    );
+    // It trusts the owner in the other direction too: its answers go out.
+    let sent = send_as_agent(&mut kh, s.room.as_str(), "answer-1", "I hear you").await;
+    assert_eq!(sent["type"], "sent", "{sent}");
     kh.quiet(QUICK).await
 }
 
@@ -1623,5 +1802,89 @@ async fn a_deleted_message_holds_up_no_other() -> anyhow::Result<()> {
     s.owner.send(&s.room, "while it was stopped").await?;
     let mut kh = s.kh.start().await?;
     kh.take("while it was stopped").await?;
+    Ok(())
+}
+
+/// An agent moves to another machine, and takes with it the
+/// state of its room as the owner accepted it. One stranger had joined
+/// before the move, and the agent had stopped acting in the room; another
+/// joined while it was on its way. The owner accepted neither, so the new
+/// copy does not act in the room either: what it said there they would read.
+/// Once the owner has accepted the change, it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_accepts_no_stranger() -> anyhow::Result<()> {
+    let Some(url) = homeserver() else {
+        return Ok(());
+    };
+    for joined_before in [true, false] {
+        let (s, mut kh) = setup(&url, &url, &[]).await?;
+        s.owner.send(&s.room, "before the stranger").await?;
+        kh.take("before the stranger").await?;
+        let stranger = Owner::new(&url).await?;
+        let room = s.owner.client.get_room(&s.room).unwrap();
+        if joined_before {
+            room.invite_user_by_id(&stranger.user).await?;
+            stranger.client.join_room_by_id(&s.room).await?;
+            s.owner.wait_joined(&s.room, &stranger.user).await?;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let v = send_as_agent(&mut kh, s.room.as_str(), "r-1", "for the owner (1)").await;
+            assert_eq!(v["type"], "send_failed", "the old copy went on: {v}");
+        }
+        assert_eq!(kh.stop().await?, Some(0));
+        let rooms = s.kh.command_output(&["rooms"], &[]).await?;
+        assert!(rooms.contains(s.owner.user.as_str()), "{rooms}");
+        assert!(!rooms.contains(stranger.user.as_str()), "{rooms}");
+        if !joined_before {
+            room.invite_user_by_id(&stranger.user).await?;
+            stranger.client.join_room_by_id(&s.room).await?;
+            s.owner.wait_joined(&s.room, &stranger.user).await?;
+        }
+
+        // What an import does: another store, the same grants, the
+        // recovery, and the rooms as they were accepted.
+        let new = KeyHolder::new(&url)?;
+        new.grant(&s.room)?;
+        let out = new
+            .command_output(
+                &[
+                    "recover",
+                    s.agent.as_str(),
+                    "test agent (moved)",
+                    s.owner.user.as_str(),
+                ],
+                &[
+                    s.kh.password.as_deref().unwrap(),
+                    s.kh.recovery_key.as_deref().unwrap(),
+                ],
+            )
+            .await?;
+        let device: serde_json::Value = serde_json::from_str(out.trim())?;
+        let out = new.command_output(&["adopt"], &[rooms.trim()]).await?;
+        assert!(out.contains(s.room.as_str()), "{out}");
+        // A second time it changes nothing.
+        let out = new.command_output(&["adopt"], &[rooms.trim()]).await?;
+        assert!(out.contains("\"adopted\":[]"), "{out}");
+        let mut kh = new.start().await?;
+        s.owner
+            .wait_for_device(&s.agent, device["device_id"].as_str().unwrap())
+            .await?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let v = send_as_agent(&mut kh, s.room.as_str(), "r-2", "for the owner (2)").await;
+        assert_eq!(
+            v["type"], "send_failed",
+            "after the move the agent speaks to a stranger (joined before it: {joined_before}): {v}"
+        );
+        let stopped = std::fs::read_to_string(new.dir.path().join("state/suspended.json"))?;
+        assert!(stopped.contains(stranger.user.as_str()), "{stopped}");
+        let stopped: serde_json::Value = serde_json::from_str(&stopped)?;
+        let digest = stopped[s.room.as_str()]["digest"].as_str().unwrap();
+        std::fs::write(
+            new.dir.path().join("state/accepted"),
+            format!("{} {digest}\n", s.room),
+        )?;
+        let v = send_as_agent(&mut kh, s.room.as_str(), "r-3", "for both (3)").await;
+        assert_eq!(v["type"], "sent", "the owner accepted the change: {v}");
+        assert_eq!(kh.stop().await?, Some(0));
+    }
     Ok(())
 }

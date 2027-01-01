@@ -72,7 +72,7 @@ func (e *e2e) idle(t *testing.T) {
 
 // Two messages, the second sent while the agent works on the first, are
 // answered in one run. Each answer reaches the owner once, whichever way
-// the agent gives it, and in the same words too (issue #213).
+// the agent gives it, and in the same words too.
 func TestEndToEndEachMessageIsAnswered(t *testing.T) {
 	for _, c := range []struct {
 		name          string
@@ -195,8 +195,10 @@ func TestEndToEndAHelpersRequestsReachTheOwner(t *testing.T) {
 type machine struct {
 	e2e
 	bin, root, state string
-	settings         []byte
-	off              func()
+	// folder is the agent's folder under root; empty is work.
+	folder   string
+	settings []byte
+	off      func()
 }
 
 func newMachine(t *testing.T) *machine {
@@ -205,7 +207,7 @@ func newMachine(t *testing.T) *machine {
 	ms := httptest.NewServer(m.model)
 	t.Cleanup(ms.Close)
 	m.settings, _ = opencode.Settings{BaseURL: ms.URL + "/v1", APIKey: "none", Model: "test-model"}.JSON()
-	kh, err := khfake.Start(t.TempDir())
+	kh, err := khfake.Start(shortDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,9 +219,12 @@ func newMachine(t *testing.T) *machine {
 
 func (m *machine) on(t *testing.T) {
 	t.Helper()
-	url, pw, stop := runOpenCode(t, m.bin, m.root, m.settings)
+	if m.folder == "" {
+		m.folder = "work"
+	}
+	url, pw, stop := runOpenCodeIn(t, m.bin, m.root, m.folder, m.settings)
 	ctx, cancel := context.WithCancel(context.Background())
-	work := filepath.Join(m.root, "work")
+	work := filepath.Join(m.root, m.folder)
 	oc := opencode.New(url, pw)
 	m.agent = &OpenCode{C: oc, SessionID: "ses_bridgetest", Directory: work}
 	if err := m.agent.Start(ctx, nil); err != nil {

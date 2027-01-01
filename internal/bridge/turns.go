@@ -172,11 +172,13 @@ func (b *Bridge) wakeStranded(ctx context.Context) {
 	case <-ctx.Done():
 		return
 	}
+	b.passing.Lock()
+	defer b.passing.Unlock()
+	// Looked at again once no other catch-up is at work: two can overlap,
+	// and the first may just have set the agent going.
 	if again, err := b.agent.Stranded(ctx); err != nil || again != s {
 		return
 	}
-	b.passing.Lock()
-	defer b.passing.Unlock()
 	b.mu.Lock()
 	owners := b.standsFor(s.Turn)
 	if b.state.Woken == nil {

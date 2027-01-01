@@ -33,7 +33,7 @@ func (b *Bridge) TurnFailed(ctx context.Context) bool {
 	if told || !f.FromRoom {
 		return true
 	}
-	why := "OpenCode gave no reason."
+	why := b.cfg.Program + " gave no reason."
 	if reason := b.failureReason(f.Reason); reason != "" {
 		why = "The reason given:\n\n    " + reason
 	}

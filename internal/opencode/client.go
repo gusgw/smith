@@ -126,6 +126,11 @@ type Rule struct {
 type Session struct {
 	ID          string `json:"id"`
 	Permissions []Rule `json:"permissions"`
+	// Location is where the session works: the folder it was made for, or
+	// the one it was last moved to.
+	Location struct {
+		Directory string `json:"directory"`
+	} `json:"location"`
 }
 
 // CreateSession describes a session to create. Creating an ID that exists
@@ -146,6 +151,42 @@ func (c *Client) CreateSession(ctx context.Context, s CreateSession) (Session, e
 	var out envelope[Session]
 	err := c.do(ctx, http.MethodPost, "/api/session", body, &out)
 	return out.Data, err
+}
+
+// GetSession reads a session as it is now.
+func (c *Client) GetSession(ctx context.Context, sessionID string) (Session, error) {
+	var out envelope[Session]
+	err := c.do(ctx, http.MethodGet, "/api/session/"+url.PathEscape(sessionID), nil, &out)
+	return out.Data, err
+}
+
+// Move moves a session to another folder, which must exist: OpenCode's own
+// way, which records the change in the conversation and tells the model
+// where it now works. It also sets the session going on whatever waits in
+// its queue. A session whose folder is gone can be moved, but takes no
+// prompt until it has been: OpenCode answers that with "Location not
+// found".
+func (c *Client) Move(ctx context.Context, sessionID, directory string) error {
+	return c.do(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/move", map[string]any{"directory": directory}, nil)
+}
+
+// Admit puts a message of the caller's own in a session's queue without
+// setting the session going, to be taken before the prompts that wait
+// there. OpenCode calls such a message synthetic, and gives it to the model
+// as it gives a prompt. Unlike a prompt, it is taken for a session whose
+// folder is gone. A message admitted twice under one id is one message:
+// the first admission stands, and a second is that message again. OpenCode
+// refuses an id that a record of another kind has, such as a prompt sent
+// under it before, which is no error here: the message is then there
+// already.
+func (c *Client) Admit(ctx context.Context, sessionID, id, text string) error {
+	body := map[string]any{"id": id, "text": text, "delivery": "steer", "resume": false}
+	err := c.do(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/synthetic", body, nil)
+	var e *Error
+	if errors.As(err, &e) && e.Status == http.StatusConflict {
+		return nil
+	}
+	return err
 }
 
 // SetPermissions replaces a session's permission rules.

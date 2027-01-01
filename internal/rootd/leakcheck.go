@@ -84,6 +84,21 @@ func grantedSecrets(o box.Owner, all []grants.Grant, glabCopy string) []Secret {
 	return out
 }
 
+// GrantedSecrets reads the secrets among an agent's grants, each KIND=VALUE,
+// from the files of the owner whose home is given, as that owner: an export
+// looks for them in what it archives. The model key is not
+// among them, since only root can read it.
+func GrantedSecrets(home string, lines []string) []Secret {
+	var all []grants.Grant
+	for _, line := range lines {
+		kind, value, _ := strings.Cut(line, "=")
+		if g, err := grants.Parse(kind, value); err == nil {
+			all = append(all, g)
+		}
+	}
+	return grantedSecrets(box.Owner{Home: home, UID: os.Getuid(), GID: os.Getgid()}, all, "")
+}
+
 // leakCheckFile is where an agent's bridge reads the secrets to look for.
 func (s *Server) leakCheckFile(agent string) string {
 	return filepath.Join(s.agentDir(agent), "leak-check")
@@ -95,6 +110,10 @@ func (s *Server) leakCheckFile(agent string) string {
 func (s *Server) writeLeakCheck(agent string, o box.Owner, all []grants.Grant) error {
 	if s.Accounts == nil {
 		return nil // tests of the box alone
+	}
+	// An agent that is not in Matrix has no bridge to look.
+	if a, err := s.readAgent(agent); err == nil && !a.inMatrix() {
+		return nil
 	}
 	_, bgid, err := s.Accounts.Lookup(units.BridgeUser(agent))
 	if err != nil {

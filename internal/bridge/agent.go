@@ -6,9 +6,8 @@ import (
 	"time"
 )
 
-// Agent is what the bridge needs from a coding agent. OpenCode
-// is the first; pi, for the trial, can be another behind the same
-// interface.
+// Agent is what the bridge needs from a coding agent: OpenCode, or Claude
+// Code (Claude).
 type Agent interface {
 	// Prompt admits a message. The Matrix event id makes admission
 	// idempotent: the same event admitted twice is one message.
@@ -138,6 +137,9 @@ type Status struct {
 
 // Event is something the agent tells the bridge.
 type Event struct {
-	Kind    string // "turn_ended", "requests_changed" or "reconnected"
+	Kind    string // "turn_ended", "requests_changed", "reconnected" or "at_terminal"
 	Outcome string // for turn_ended
+	// ID and Text are, for at_terminal, something that the owner must see to
+	// at the agent's terminal, and what it is called, so that it is said once.
+	ID, Text string
 }

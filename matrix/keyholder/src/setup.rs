@@ -2,7 +2,7 @@
 //! listing invitations, and the emoji comparison in which owner and agent
 //! confirm the same short row of pictures.
 
-use crate::{Config, log, open_store, restore};
+use crate::{Config, holder, log, open_store, restore, serve};
 use anyhow::{Result, anyhow, bail};
 use futures_util::StreamExt;
 use matrix_sdk::{
@@ -23,7 +23,6 @@ use matrix_sdk::{
 };
 use serde_json::json;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
 /// Prints the agent's pending invitations as JSON lines: the room, who
@@ -103,6 +102,8 @@ pub(crate) async fn invites(cfg: &Config, owner: &str) -> Result<()> {
 /// "yes" on standard input, and confirms. On success the owner is recorded,
 /// and the agent's keys sign the owner's identity.
 pub(crate) async fn verify(cfg: &Config, owner: &str) -> Result<()> {
+    // The agent's service must not use the same keys meanwhile.
+    let _lock = serve::lock(cfg)?;
     let store = open_store(cfg)?;
     let client = restore(cfg, &store).await?;
     let owner: OwnedUserId = UserId::parse(owner)?;
@@ -155,8 +156,21 @@ pub(crate) async fn verify(cfg: &Config, owner: &str) -> Result<()> {
 
     println!(
         "{}",
-        json!({"type": "waiting", "message": format!("In Element, open your direct chat with {me} and click its name at the top; in the panel that opens, choose People if it is shown, then {me}; then choose Verify, then Verify by emoji.")})
+        json!({"type": "waiting", "message": format!("In Element, open your direct chat with {me} and click its name at the top; in the panel that opens, choose People if it is shown, then {me}; then choose Verify User, Start Verification and Verify by emoji. Each step must be answered within a minute.")})
     );
+    // What is typed, line by line. Its end means that nobody is there any
+    // more, and a comparison that nobody will answer must not stay open.
+    // A thread of its own reads, since the program could not end while one of
+    // the library's waited for another line.
+    let (typed_tx, mut typed) = mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if typed_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
     let mut joined = false;
     let request = loop {
         tokio::select! {
@@ -168,6 +182,12 @@ pub(crate) async fn verify(cfg: &Config, owner: &str) -> Result<()> {
                 }
                 if let Some(r) = client.encryption().get_verification_request(&sender, &flow).await {
                     break r;
+                }
+            }
+            line = typed.recv() => {
+                // An answer given before there is a question counts for nothing.
+                if line.is_none() {
+                    bail!("the terminal went away before the comparison began");
                 }
             }
             _ = tokio::time::sleep(Duration::from_millis(500)) => {
@@ -217,7 +237,7 @@ pub(crate) async fn verify(cfg: &Config, owner: &str) -> Result<()> {
         ));
         match sas.state() {
             SasState::KeysExchanged { .. } => break,
-            SasState::Cancelled(info) => bail!("cancelled: {}", info.reason()),
+            SasState::Cancelled(info) => bail!(broken_off(info.reason())),
             _ => {}
         }
         if sas_changes.next().await.is_none() {
@@ -230,11 +250,20 @@ pub(crate) async fn verify(cfg: &Config, owner: &str) -> Result<()> {
         .iter()
         .map(|e| json!({"symbol": e.symbol, "description": e.description}))
         .collect();
+    while typed.try_recv().is_ok() {}
     println!("{}", json!({"type": "emoji", "emoji": emoji}));
-    let mut answer = String::new();
-    BufReader::new(tokio::io::stdin())
-        .read_line(&mut answer)
-        .await?;
+    // The time may run out, or the owner may refuse in Element, while the
+    // question stands: then there is nothing left to answer.
+    let answer = loop {
+        tokio::select! {
+            line = typed.recv() => break line.unwrap_or_default(),
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                if let SasState::Cancelled(info) = sas.state() {
+                    bail!(broken_off(info.reason()));
+                }
+            }
+        }
+    };
     if answer.trim() != "yes" {
         sas.mismatch().await?;
         bail!("the emoji did not match; nothing was verified");
@@ -245,7 +274,7 @@ pub(crate) async fn verify(cfg: &Config, owner: &str) -> Result<()> {
             break;
         }
         if let SasState::Cancelled(info) = sas.state() {
-            bail!("cancelled: {}", info.reason());
+            bail!(broken_off(info.reason()));
         }
         if sas_changes.next().await.is_none() {
             break;
@@ -264,6 +293,7 @@ pub(crate) async fn verify(cfg: &Config, owner: &str) -> Result<()> {
         if let Some(identity) = client.encryption().request_user_identity(&owner).await?
             && identity.is_verified()
         {
+            holder::confirmed(&store, &identity)?;
             verified = true;
             break;
         }
@@ -273,8 +303,17 @@ pub(crate) async fn verify(cfg: &Config, owner: &str) -> Result<()> {
         bail!("the owner's identity was not recorded as verified");
     }
     store.set("owner", owner.as_str())?;
+    // The status says at once that the agent trusts its owner again.
+    let _ = std::fs::remove_file(cfg.state_dir.join("identity-changed"));
     println!("{}", json!({"type": "verified", "owner": owner}));
     Ok(())
+}
+
+/// Why a comparison that had begun came to nothing.
+fn broken_off(reason: &str) -> String {
+    format!(
+        "the comparison was broken off ({reason}); each step must be answered within a minute, here and in Element"
+    )
 }
 
 /// Joins granted rooms the owner has invited the agent to; reports whether

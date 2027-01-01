@@ -288,10 +288,16 @@ func ownedBy(path string, uid, gid int, mode os.FileMode) error {
 // links lead. It also returns the first bash on the path, which OpenCode
 // is told to use. host is the host's top folder, "/" except in tests.
 func restrictBinds(program, host string) ([]box.Bind, string, error) {
+	return wrapBinds(program, host, restrict.Wrapped)
+}
+
+// wrapBinds is restrictBinds for any list of programs to mount the
+// restricting program over.
+func wrapBinds(program, host string, names []string) ([]box.Bind, string, error) {
 	var binds []box.Bind
 	var bash string
 	done := map[string]bool{}
-	for _, prog := range restrict.Wrapped {
+	for _, prog := range names {
 		for _, dir := range restrict.PATH {
 			real, err := filepath.EvalSymlinks(filepath.Join(host, dir, prog))
 			if err != nil {

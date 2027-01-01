@@ -20,7 +20,8 @@ import (
 
 // The key holder commands the command line may run through the root
 // service, with the number of arguments each takes.
-var keyholderCommands = map[string]int{"login": 2, "invites": 1, "verify": 1, "devices": 0, "whoami": 0, "recover": 3, "logout": 0}
+var keyholderCommands = map[string]int{"login": 2, "invites": 1, "verify": 1, "devices": 0, "whoami": 0, "recover": 3, "logout": 0,
+	"others": 0, "seal": 1, "rooms": 0, "adopt": 0}
 
 var argRe = regexp.MustCompile(`^[A-Za-z0-9@:._ ()=+-]{1,200}$`)
 
@@ -67,6 +68,14 @@ func (s *Server) streamKeyholder(ctx context.Context, conn net.Conn, rest *bufio
 		fail(err.Error())
 		return
 	}
+	if !a.inMatrix() {
+		fail(noMatrix(a, "it has no key holder to ask"))
+		return
+	}
+	if why := noDevice(a, r.Args); why != "" {
+		fail(why)
+		return
+	}
 	// Repairs the agent's accounts and folders, as after an upgrade.
 	if err := s.setUpServices(ctx, *a); err != nil {
 		fail(err.Error())
@@ -85,6 +94,14 @@ func (s *Server) streamKeyholder(ctx context.Context, conn net.Conn, rest *bufio
 	if err != nil {
 		fail(err.Error())
 		return
+	}
+	if !readOnly {
+		// Nor may the agent be started until the command has ended.
+		if _, busy := s.atKeys.LoadOrStore(r.Agent, r.Args[0]); busy {
+			fail(fmt.Sprintf("another command is at work on the keys of %s; let it finish first", r.Agent))
+			return
+		}
+		defer s.atKeys.Delete(r.Agent)
 	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	stdin, _ := cmd.StdinPipe()
@@ -131,27 +148,41 @@ func (s *Server) streamKeyholder(ctx context.Context, conn net.Conn, rest *bufio
 	mu.Unlock()
 }
 
+// identity is what an agent's key holder says of itself.
+type identity struct {
+	LoggedIn bool   `json:"logged_in"`
+	Owner    string `json:"owner"`
+	// Identity is the public key of the owner's Matrix identity that the
+	// agent has confirmed.
+	Identity string `json:"identity"`
+}
+
+// whoami asks an agent's key holder about itself, running or not.
+func (s *Server) whoami(ctx context.Context, agent string) (identity, error) {
+	var id identity
+	argv, err := s.keyholderArgv(agent, []string{"whoami"})
+	if err != nil {
+		return id, err
+	}
+	if s.Units == nil {
+		return id, errors.New("units are not managed here")
+	}
+	out, err := s.Units.Run(ctx, argv...)
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.Contains(line, `"logged_in"`) && json.Unmarshal([]byte(line), &id) == nil {
+			return id, nil
+		}
+	}
+	return id, fmt.Errorf("its key holder could not be asked (%v: %s)", err, strings.TrimSpace(string(out)))
+}
+
 // notReady says why an agent's key holder cannot run yet, or "" if it can:
 // it must be logged in and must have compared emoji with the owner.
 func (s *Server) notReady(ctx context.Context, agent string) string {
-	argv, err := s.keyholderArgv(agent, []string{"whoami"})
-	if err != nil {
-		return err.Error()
-	}
-	out, err := s.Units.Run(ctx, argv...)
-	var id struct {
-		LoggedIn bool   `json:"logged_in"`
-		Owner    string `json:"owner"`
-	}
-	found := false
-	for _, line := range strings.Split(string(out), "\n") {
-		if strings.Contains(line, `"logged_in"`) && json.Unmarshal([]byte(line), &id) == nil {
-			found = true
-		}
-	}
+	id, err := s.whoami(ctx, agent)
 	switch {
-	case !found:
-		return fmt.Sprintf("its key holder could not be asked (%v: %s)", err, strings.TrimSpace(string(out)))
+	case err != nil:
+		return err.Error()
 	case !id.LoggedIn:
 		return "it is not logged in to Matrix"
 	case id.Owner == "":

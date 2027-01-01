@@ -82,7 +82,7 @@ func stranger(t *testing.T, port string, came *atomic.Int32) net.Listener {
 	return l
 }
 
-// The bridge's way to OpenCode leads to OpenCode or nowhere (issue #210),
+// The bridge's way to OpenCode leads to OpenCode or nowhere,
 // with the real OpenCode under its real restriction: its interface, its
 // events and the reply tool's connection all work through it; and once
 // OpenCode has stopped, whoever takes its port is given nothing.

@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -128,5 +130,27 @@ func TestAnUnknownMachineIsNotRunning(t *testing.T) {
 	f := &fakeSystemd{running: map[string]bool{}}
 	if running, err := (Nspawn{R: f}).Running(context.Background(), "m.nobody"); running || err != nil {
 		t.Fatalf("running %v, %v", running, err)
+	}
+}
+
+// Several processes in a box can have the first program's name, as what
+// Claude Code starts to speak with it has. The one to stop is the first.
+func TestTheBoxsFirstProgramIsTheOneStopped(t *testing.T) {
+	proc := t.TempDir()
+	for pid, x := range map[string][2]string{
+		"900": {"tool-supervisor", "NSpid:\t900\t310\n"},
+		"77":  {"bash", "NSpid:\t77\t1\n"},
+		"801": {"tool-supervisor", "Name:\tx\nNSpid:\t801\t2\nThreads:\t1\n"},
+		"100": {"tool-supervisor", "NSpid:\t100\t45\n"},
+	} {
+		os.MkdirAll(filepath.Join(proc, pid), 0o755)
+		os.WriteFile(filepath.Join(proc, pid, "comm"), []byte(x[0]+"\n"), 0o644)
+		os.WriteFile(filepath.Join(proc, pid, "status"), []byte(x[1]), 0o644)
+	}
+	if got := firstOf(proc, "tool-supervisor", []string{"900", "77", "5", "801", "100"}); got != "801" {
+		t.Errorf("found %q", got)
+	}
+	if got := firstOf(proc, "other", []string{"900", "801"}); got != "" {
+		t.Errorf("found %q for a name that none has", got)
 	}
 }
