@@ -122,6 +122,7 @@ func loginBox(t *testing.T, dir, real string, maker []string) (owner *reader, cf
 	spec := box.ProgramSpec{What: "Claude Code, in a test", Path: seal, Args: []string{claude}, Env: append(append([]string{
 		"HOME=" + filepath.Join(dir, "home"), "CLAUDE_CONFIG_DIR=" + cfg, "ANTHROPIC_CONFIG_DIR=" + filepath.Join(cfg, "anthropic"),
 		"CLAUDE_CODE_NO_FLICKER=1", "TMPDIR=" + filepath.Join(dir, "tmp"), "CLAUDE_CODE_TMPDIR=" + filepath.Join(dir, "tmp")}, maker...), settings...)}
+	needsTopFolder(t)
 	return attachTo(t, startBox(t, dir, spec, hybrid, true)), cfg
 }
 

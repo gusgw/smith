@@ -81,6 +81,7 @@ func TestClaudeCodeLivesInTheBoxsTerminal(t *testing.T) {
 		"HOME=" + filepath.Join(dir, "home"), "CLAUDE_CONFIG_DIR=" + filepath.Join(dir, "cfg"), "CLAUDE_CODE_NO_FLICKER=1",
 		"TMPDIR=" + filepath.Join(dir, "tmp"), "CLAUDE_CODE_TMPDIR=" + filepath.Join(dir, "tmp"),
 		"ANTHROPIC_BASE_URL=http://127.0.0.1:9"}, apart...)}
+	needsTopFolder(t)
 	x := startBox(t, dir, spec, hybrid, true)
 	// Nobody is attached while it starts.
 	eventually(t, x, "Claude Code's first files", func() bool {
@@ -502,6 +503,7 @@ func TestClaudeCodeDrawsItsScreenAgainForATerminalThatArrives(t *testing.T) {
 		"HOME=" + filepath.Join(dir, "home"), "CLAUDE_CONFIG_DIR=" + filepath.Join(dir, "cfg"), "CLAUDE_CODE_NO_FLICKER=1",
 		"TMPDIR=" + filepath.Join(dir, "tmp"), "CLAUDE_CODE_TMPDIR=" + filepath.Join(dir, "tmp"),
 		"ANTHROPIC_BASE_URL=http://" + l.Addr().String(), "ANTHROPIC_API_KEY=made-up-key"}, apart...)}
+	needsTopFolder(t)
 	x := startBox(t, filepath.Join(dir, "work"), spec, hybrid, true)
 
 	// Each question is given a moment after it appears, as a person gives

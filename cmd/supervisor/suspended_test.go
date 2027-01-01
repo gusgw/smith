@@ -38,6 +38,7 @@ func atItsMainScreen(t *testing.T) *aBox {
 		"HOME=" + filepath.Join(dir, "home"), "CLAUDE_CONFIG_DIR=" + filepath.Join(dir, "cfg"), "CLAUDE_CODE_NO_FLICKER=1",
 		"TMPDIR=" + filepath.Join(dir, "tmp"), "CLAUDE_CODE_TMPDIR=" + filepath.Join(dir, "tmp"),
 		"ANTHROPIC_BASE_URL=http://" + l.Addr().String(), "ANTHROPIC_API_KEY=made-up-key"}, apart...)}
+	needsTopFolder(t)
 	return startBox(t, work, spec, hybrid, true)
 }
 

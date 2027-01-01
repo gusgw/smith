@@ -89,6 +89,30 @@ type aBox struct {
 	sock string
 }
 
+// namespaces are a process namespace of a test's own, and the user namespace
+// without which an account that is not root cannot make one.
+func namespaces() *syscall.SysProcAttr {
+	return &syscall.SysProcAttr{
+		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID,
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getuid(), HostID: os.Getuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getgid(), HostID: os.Getgid(), Size: 1}},
+	}
+}
+
+// needsTopFolder skips a test of the real restriction in such a namespace
+// where a program in one may not list the top folder, which the restriction
+// must do. Ubuntu keeps it from that, unless the setting
+// kernel.apparmor_restrict_unprivileged_userns is 0. A real box is started by
+// root, and is not kept from it.
+func needsTopFolder(t *testing.T) {
+	t.Helper()
+	cmd := exec.Command("ls", "/")
+	cmd.SysProcAttr = namespaces()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("this machine does not let a program in a namespace of a test's own list /: %v: %s", err, out)
+	}
+}
+
 // startBox starts the supervisor with a program of the owner's. With
 // apart, it is the first process of a process namespace of its own, and
 // the test is skipped where the machine does not let a test make one.
@@ -104,11 +128,7 @@ func startBox(t *testing.T, dir string, spec box.ProgramSpec, restrictBin string
 		"SUPERVISOR_WORKDIR=" + dir, "SUPERVISOR_ATTACH_SOCKET=" + x.sock, "SUPERVISOR_AGENT=tester"}, env...)
 	x.cmd.Stderr = x.logs
 	if apart {
-		x.cmd.SysProcAttr = &syscall.SysProcAttr{
-			Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID,
-			UidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getuid(), HostID: os.Getuid(), Size: 1}},
-			GidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getgid(), HostID: os.Getgid(), Size: 1}},
-		}
+		x.cmd.SysProcAttr = namespaces()
 	}
 	if err := x.cmd.Start(); err != nil {
 		if apart && (errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.ENOSPC)) {
