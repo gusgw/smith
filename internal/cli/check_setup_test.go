@@ -39,13 +39,16 @@ func TestCheckALookAtSetUpAgainstSetUp(t *testing.T) {
 	os.MkdirAll(cc, 0o755)
 	os.WriteFile(filepath.Join(cc, "claude"), nil, 0o755)
 	os.MkdirAll(filepath.Join(state, name.Name, "claude-code", "1.0.0"), 0o755)
+	// Set-up refuses a machine without it, as one that only builds may be. It
+	// is looked for and not run.
+	os.WriteFile(filepath.Join(stubs, "systemd-nspawn"), []byte("#!/bin/sh\nexit 1\n"), 0o755)
 	etc := filepath.Join(dir, "etc")
 	os.MkdirAll(filepath.Join(etc, "systemd", "system"), 0o755)
 	os.WriteFile(filepath.Join(etc, "token"), []byte("t"), 0o600)
 	in := func(before []string, args ...string) (string, error) {
 		argv := append([]string{"-rm", "--", "sh", "-c",
 			`mkdir -p "$0/was" && mount --rbind /etc "$0/was" && mount --bind "$0/etc" /etc && mount --bind "$0/state" /var/lib && ` +
-				`for f in passwd group nsswitch.conf ssl ca-certificates resolv.conf hosts localtime os-release subuid subgid; do [ -e "/etc/$f" ] || ln -s "$0/was/$f" /etc/; done; exec "$@"`, dir}, before...)
+				`for f in passwd group nsswitch.conf ssl ca-certificates resolv.conf hosts localtime os-release subuid subgid; do [ -e "/etc/$f" ] || [ -L "/etc/$f" ] || ln -s "$0/was/$f" /etc/; done; exec "$@"`, dir}, before...)
 		cmd := exec.Command("unshare", append(append(argv, prog), args...)...)
 		cmd.Env = append(os.Environ(), "PATH="+stubs+":/usr/bin:/bin:/usr/sbin:/sbin", "SUDO_USER=")
 		out, err := cmd.CombinedOutput()
