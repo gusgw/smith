@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"smith/internal/archive"
+	"smith/internal/config"
 	"smith/internal/name"
 	"smith/internal/rootd"
 	"smith/internal/units"
@@ -182,11 +183,18 @@ func exportAgent(args []string, e *Env) error {
 	if _, err := os.Lstat(file); err == nil {
 		return fail(file+" is already there, and an export writes over nothing", "give another name, or move that file away")
 	}
+	// The root service says first whether the agent can be exported at
+	// all, and only then that it runs: so the agent is stopped only for an
+	// export that can be made.
+	ask := rootd.Request{Op: "export", Kind: "begin", Agent: agent, Move: &rootd.Move{File: file}}
+	if e.looking() {
+		return wouldExport(e, cfg, file, was, ask, maxFile)
+	}
 	part := file + ".part"
 	os.Remove(part) // what an export that was cut short left
 	out, err := os.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
-		return fail("the archive cannot be written: "+err.Error(), "give a file in a folder that is yours and that is there")
+		return cannotWrite(err)
 	}
 	kept := false
 	defer func() {
@@ -219,12 +227,8 @@ func exportAgent(args []string, e *Env) error {
 		}
 		return fail(what, fix)
 	}
-	// The root service says first whether the agent can be exported at
-	// all, and only then that it runs: so the agent is stopped only for an
-	// export that can be made.
-	ask := rootd.Request{Op: "export", Kind: "begin", Agent: agent, Move: &rootd.Move{File: file}}
 	begin, err := call(e, ask)
-	if err != nil && strings.Contains(err.Error(), "is running; stop it first") {
+	if err != nil && runsNow(err) {
 		if err := simple("stop", []string{agent}, e); err != nil {
 			return err
 		}
@@ -255,28 +259,9 @@ func exportAgent(args []string, e *Env) error {
 
 	fmt.Fprintf(e.Out, "Writing %s …\n", file)
 	sum := sha256.New()
-	host, _ := os.Hostname()
-	m := archive.Manifest{MadeBy: version.Version, MadeAt: time.Now().UTC().Truncate(time.Second), Host: host, Kind: archive.KindOpenCode,
-		Parts:    []string{archive.PartBridge, archive.PartOpenCode, archive.PartTerminal, archive.PartInbox, archive.PartOutbox, archive.PartProject},
-		Grants:   ex.Grants,
-		Rooms:    rooms,
-		OpenCode: cfg.OpenCode.Version, MaxFile: maxFile,
-		Agent: archive.Agent{Name: ex.Agent.Name, Folder: ex.Agent.Folder, Home: ex.Home, Account: ex.Agent.Account, Owner: ex.Owner,
-			Homeserver: cfg.Homeserver, Model: ex.Model, ModelToken: ex.Agent.ModelToken, StartsAtBoot: ex.StartsAtBoot}}
-	if p := ex.Agent.Pin; p != nil {
-		m.Agent.Pin = &archive.Pin{Service: p.Service, Hosts: p.Hosts, Precision: p.Precision}
-	}
-	a, err := archive.NewWriter(io.MultiWriter(out, sum), m)
+	a, err := archiveOf(e, cfg, ex, rooms, maxFile, io.MultiWriter(out, sum))
 	if err != nil {
 		return unmarked(err)
-	}
-	a.Progress = progress(e, "read")
-	// The secrets granted to the agent are looked for in what is written,
-	// so that one written into the project or the conversation is named.
-	if home, err := os.UserHomeDir(); err == nil {
-		for _, s := range rootd.GrantedSecrets(home, ex.Grants) {
-			a.Secrets = append(a.Secrets, archive.Secret{Name: s.Name, Value: s.Value})
-		}
 	}
 	if err := writeParts(a, e, ex, out, maxFile); err != nil {
 		return unmarked(fail("writing the archive: "+err.Error(), "make room, or choose another place for the file"))
@@ -314,6 +299,42 @@ func exportAgent(args []string, e *Env) error {
 	}
 	exported(e, agent, file, a.End(), ex, maxFile)
 	return nil
+}
+
+// cannotWrite says that there is no writing an archive where it was to go.
+func cannotWrite(err error) error {
+	return fail("the archive cannot be written: "+err.Error(), "give a file in a folder that is yours and that is there")
+}
+
+// runsNow reports whether an export was refused because the agent runs.
+func runsNow(err error) bool { return strings.Contains(err.Error(), "is running; stop it first") }
+
+// archiveOf begins an agent's archive on w, with its manifest.
+func archiveOf(e *Env, cfg *config.Config, ex *rootd.Export, rooms map[string]json.RawMessage, maxFile int64, w io.Writer) (*archive.Writer, error) {
+	host, _ := os.Hostname()
+	m := archive.Manifest{MadeBy: version.Version, MadeAt: time.Now().UTC().Truncate(time.Second), Host: host, Kind: archive.KindOpenCode,
+		Parts:    []string{archive.PartBridge, archive.PartOpenCode, archive.PartTerminal, archive.PartInbox, archive.PartOutbox, archive.PartProject},
+		Grants:   ex.Grants,
+		Rooms:    rooms,
+		OpenCode: cfg.OpenCode.Version, MaxFile: maxFile,
+		Agent: archive.Agent{Name: ex.Agent.Name, Folder: ex.Agent.Folder, Home: ex.Home, Account: ex.Agent.Account, Owner: ex.Owner,
+			Homeserver: config.Shown(cfg.Homeserver), Model: ex.Model, ModelToken: ex.Agent.ModelToken, StartsAtBoot: ex.StartsAtBoot}}
+	if p := ex.Agent.Pin; p != nil {
+		m.Agent.Pin = &archive.Pin{Service: p.Service, Hosts: p.Hosts, Precision: p.Precision}
+	}
+	a, err := archive.NewWriter(w, m)
+	if err != nil {
+		return nil, err
+	}
+	a.Progress = progress(e, "read")
+	// The secrets granted to the agent are looked for in what is written,
+	// so that one written into the project or the conversation is named.
+	if home, err := os.UserHomeDir(); err == nil {
+		for _, s := range rootd.GrantedSecrets(home, ex.Grants) {
+			a.Secrets = append(a.Secrets, archive.Secret{Name: s.Name, Value: s.Value})
+		}
+	}
+	return a, nil
 }
 
 // askKeyHolder runs a key holder command that answers in one line, and
@@ -381,10 +402,11 @@ func writeParts(a *archive.Writer, e *Env, ex *rootd.Export, out *os.File, maxFi
 			return err
 		}
 	}
-	// The archive itself is in no part of it, wherever it is written.
+	// The archive itself is in no part of it, wherever it is written. In a
+	// look there is none.
 	var self unix.Stat_t
 	skip := &self
-	if unix.Fstat(int(out.Fd()), &self) != nil {
+	if out == nil || unix.Fstat(int(out.Fd()), &self) != nil {
 		skip = nil
 	}
 	record := e.agentDir(ex.Agent.Name)
@@ -447,7 +469,9 @@ func showNotes(e *Env, heading string, notes []archive.Note, more int, file stri
 		}
 		fmt.Fprintf(e.Out, "  %s: %s%s\n", archive.Shown(where), archive.Shown(n.Why), size)
 	}
-	if rest := len(notes) - notesShown + more; rest > 0 {
+	if rest := len(notes) - notesShown + more; rest > 0 && file == "" {
+		fmt.Fprintf(e.Out, "  and %d more\n", rest)
+	} else if rest > 0 {
 		fmt.Fprintf(e.Out, "  and %d more; tar -xzOf %s %s lists them\n", rest, file, archive.EndName)
 	}
 }
@@ -459,6 +483,21 @@ func exported(e *Env, agent, file string, end archive.End, ex *rootd.Export, max
 	if fi, err := os.Stat(file); err == nil {
 		size = fi.Size()
 	}
+	archiveHolds(e, agent, file, end, ex, maxFile)
+	fmt.Fprintf(e.Out, "\n%s is exported to %s (%s), which only you can read.\n", agent, file, sizeText(size))
+	fmt.Fprintln(e.Out, "The export puts no key, token or password of the agent's in the archive. The archive does hold the agent's conversation and "+
+		"its project as they are, with whatever is written in them: keep it as you would those. The agent's key holder has sealed it, and an import "+
+		"refuses it if anything in it has been changed.")
+	fmt.Fprintf(e.Out, "%s is marked as moved, and cannot be started here.\n", agent)
+	fmt.Fprintf(e.Out, "On the other machine, run %s import FILE. It asks for the password of %s and for its recovery key.\n", c, ex.Agent.Account)
+	fmt.Fprintf(e.Out, "Once the agent answers there, remove it here: %s remove %s. To keep it here after all: %s export %s --undo.\n", c, agent, c, agent)
+}
+
+// archiveHolds says what an archive holds, what was left out of it, and
+// which of the secrets granted to the agent are written in it. In a look
+// there is no file.
+func archiveHolds(e *Env, agent, file string, end archive.End, ex *rootd.Export, maxFile int64) {
+	c := name.Command()
 	project := end.Parts[archive.PartProject]
 	fmt.Fprintf(e.Out, "  its project, %s: %s, %s\n", ex.Agent.Folder, filesText(project.Files), sizeText(project.Bytes))
 	if db := end.Parts[archive.PartOpenCode]; db.Files > 0 {
@@ -483,17 +522,15 @@ func exported(e *Env, agent, file string, end archive.End, ex *rootd.Export, max
 	showNotes(e, "Worth knowing:", notes, end.MoreNotes, file)
 	if len(secrets) > 0 {
 		showNotes(e, fmt.Sprintf("Secrets that you granted %s are written in these files, and so are in the archive:", agent), secrets, 0, file)
+		if file == "" {
+			fmt.Fprintf(e.Out, "  Whoever reads the archive would read them. To have an archive without them, first change each secret, or take it out of its file, "+
+				"or hide the file from the agent (%s grant %s hide PATH).\n", c, agent)
+			return
+		}
 		fmt.Fprintf(e.Out, "  Whoever reads the archive reads them. Either keep it as you would the secrets; or, to have an archive without them, keep %s here "+
 			"(%s export %s --undo), then change each secret, or take it out of its file, or hide the file from the agent (%s grant %s hide PATH), and export again.\n",
 			agent, c, agent, c, agent)
 	}
-	fmt.Fprintf(e.Out, "\n%s is exported to %s (%s), which only you can read.\n", agent, file, sizeText(size))
-	fmt.Fprintln(e.Out, "The export puts no key, token or password of the agent's in the archive. The archive does hold the agent's conversation and "+
-		"its project as they are, with whatever is written in them: keep it as you would those. The agent's key holder has sealed it, and an import "+
-		"refuses it if anything in it has been changed.")
-	fmt.Fprintf(e.Out, "%s is marked as moved, and cannot be started here.\n", agent)
-	fmt.Fprintf(e.Out, "On the other machine, run %s import FILE. It asks for the password of %s and for its recovery key.\n", c, ex.Agent.Account)
-	fmt.Fprintf(e.Out, "Once the agent answers there, remove it here: %s remove %s. To keep it here after all: %s export %s --undo.\n", c, agent, c, agent)
 }
 
 // undoExport takes the mark of a moved agent away, so that it can be
@@ -506,6 +543,9 @@ func undoExport(agent string, e *Env) error {
 	c := name.Command()
 	if !resp.Changed {
 		fmt.Fprintf(e.Out, "%s is not marked as moved; nothing changed.\n", agent)
+		return nil
+	}
+	if e.looking() {
 		return nil
 	}
 	fmt.Fprintf(e.Out, "%s is no longer marked as moved. Start it with %s start %s.\n", agent, c, agent)

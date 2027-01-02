@@ -63,6 +63,19 @@ func (b *Bridge) abs(path string) string {
 // files or the host's programs. It goes by the path as written: the bridge
 // is outside the box and cannot see where a link in it leads.
 func place(folders []folder, path string) string {
+	in := holder(folders, path)
+	switch {
+	case in == nil:
+		return "outside the granted folders"
+	case in.readOnly:
+		return fmt.Sprintf("inside the granted folder %s, which is read-only", in.path)
+	}
+	return "inside the granted folder " + in.path
+}
+
+// holder is the granted folder that a path lies inside, the innermost if
+// several hold it, or nil if none does.
+func holder(folders []folder, path string) *folder {
 	var in *folder
 	for i, f := range folders {
 		if path != f.path && !strings.HasPrefix(path, strings.TrimSuffix(f.path, "/")+"/") {
@@ -72,13 +85,7 @@ func place(folders []folder, path string) string {
 			in = &folders[i]
 		}
 	}
-	switch {
-	case in == nil:
-		return "outside the granted folders"
-	case in.readOnly:
-		return fmt.Sprintf("inside the granted folder %s, which is read-only", in.path)
-	}
-	return "inside the granted folder " + in.path
+	return in
 }
 
 // changeText describes what an edit would change: each file's lines added

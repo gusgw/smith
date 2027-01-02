@@ -136,3 +136,34 @@ func TestRequestsWithoutToolsDoNotUseTheScript(t *testing.T) {
 		t.Fatalf("tooled request got %q", got)
 	}
 }
+
+// A request that offers no tools, such as a judge's, is answered from the
+// plain replies: one whose words the last user message holds, kept if it
+// says so, and the others in order; then the usual answer. A reply reports
+// the tokens it is given.
+func TestPlainRepliesToRequestsWithoutTools(t *testing.T) {
+	srv := httptest.NewServer(New("m", Script{Untooled: "usual", Plain: []Reply{
+		{When: "push", Text: "kept", Keep: true, Tokens: 40}, {When: "once", Text: "used once"}, {Text: "first"}, {Text: "second"}}}))
+	defer srv.Close()
+	for _, c := range []struct {
+		say, want string
+		tokens    int
+	}{{"git push", "kept", 40}, {"x", "first", 2}, {"only once", "used once", 2}, {"only once", "second", 2}, {"a push again", "kept", 40}, {"x", "usual", 2}} {
+		var out struct {
+			Choices []struct {
+				Message struct{ Content string } `json:"message"`
+			} `json:"choices"`
+			Usage struct {
+				Total int `json:"total_tokens"`
+			} `json:"usage"`
+		}
+		resp := post(t, srv.URL, `{"messages":[{"role":"system","content":"push once"},{"role":"user","content":"`+c.say+`"}]}`)
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if got := out.Choices[0].Message.Content; got != c.want || out.Usage.Total != c.tokens {
+			t.Errorf("%q: got %q and %d tokens, want %q and %d", c.say, got, out.Usage.Total, c.want, c.tokens)
+		}
+	}
+}

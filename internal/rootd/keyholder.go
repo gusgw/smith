@@ -76,6 +76,14 @@ func (s *Server) streamKeyholder(ctx context.Context, conn net.Conn, rest *bufio
 		fail(why)
 		return
 	}
+	if r.Look != nil {
+		if len(r.Args) != 1 || r.Args[0] != "whoami" {
+			fail("a key holder command cannot be asked only what it would do; nothing was done")
+			return
+		}
+		s.whoamiByRecord(a, send)
+		return
+	}
 	// Repairs the agent's accounts and folders, as after an upgrade.
 	if err := s.setUpServices(ctx, *a); err != nil {
 		fail(err.Error())
@@ -155,6 +163,11 @@ type identity struct {
 	// Identity is the public key of the owner's Matrix identity that the
 	// agent has confirmed.
 	Identity string `json:"identity"`
+	// UserID is the agent's own Matrix id, and Self the public key of its
+	// own Matrix identity, which the agents that share a room with it are
+	// given (shared.go).
+	UserID string `json:"user_id"`
+	Self   string `json:"self"`
 }
 
 // whoami asks an agent's key holder about itself, running or not.

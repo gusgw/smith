@@ -22,6 +22,11 @@ pub const MAX_LINE: usize = 1 << 20;
 pub enum FromBridge {
     Hello {
         versions: Vec<u32>,
+        /// Whether the bridge handles rooms shared between agents: only
+        /// then is it given another agent's message, or told that the
+        /// owner has left such a room.
+        #[serde(default, skip_serializing_if = "is_false")]
+        shared: bool,
     },
     Ack {
         event_id: String,
@@ -34,6 +39,15 @@ pub enum FromBridge {
         html: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replaces: Option<String>,
+        /// The other agents that the message addresses, in a room shared
+        /// between agents, by their Matrix ids; the key holder writes the
+        /// message's mentions from them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<String>,
+        /// The owner's message that opened the exchange the message belongs
+        /// to, by its event id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exchange: Option<String>,
     },
     GetStatus {
         request: String,
@@ -78,22 +92,41 @@ pub enum FromKeyholder {
         user_id: String,
         device_id: String,
         owner: String,
+        /// Set in answer to a bridge that handles rooms shared between
+        /// agents: this key holder does too.
+        #[serde(default, skip_serializing_if = "is_false")]
+        shared: bool,
     },
     Message(Message),
+    /// The owner is no longer a joined member of a room shared between
+    /// agents. It comes in the room's order and is acknowledged as a
+    /// message is.
+    OwnerLeft {
+        room: String,
+        event_id: String,
+    },
     Held {
         room: String,
         event_id: String,
         reason: String,
+        /// Who sent the message, when it was another agent and not the
+        /// owner.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<String>,
     },
     Lost {
         room: String,
         event_id: String,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<String>,
     },
     Refused {
         room: String,
         event_id: String,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<String>,
     },
     Sent {
         request: String,
@@ -125,7 +158,8 @@ pub struct PollAnswer {
     pub text: String,
 }
 
-/// A message from the owner, decrypted and checked.
+/// A message from the owner, or in a room shared between agents from
+/// another of the owner's agents, decrypted and checked.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub room: String,
@@ -149,6 +183,20 @@ pub struct Message {
     /// read from inside the encryption; the content is then the vote's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vote: Option<Vec<String>>,
+    /// Set when the message comes from another of the owner's agents, in a
+    /// room shared between agents, and not from the owner. It is given only
+    /// to a bridge that said it handles such rooms.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub peer: bool,
+    /// Set on every message from a room shared between agents, the owner's
+    /// too: a bridge whose own list does not have the room must not take it
+    /// for one of the agent's own.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shared: bool,
+    /// For such a message, the owner's message that opened the exchange it
+    /// belongs to, as the sending agent's bridge named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<String>,
 }
 
 /// A file the key holder has left for the bridge.
@@ -160,6 +208,10 @@ pub struct FileRef {
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// The fields each bridge message must have, for the bad_message error.
@@ -212,6 +264,10 @@ pub struct SendRequest {
     pub poll: Option<(String, Vec<PollAnswer>)>,
     /// The poll this ends; `body` is then the end's text.
     pub ends: Option<String>,
+    /// The other agents a message addresses, and the exchange it belongs
+    /// to, in a room shared between agents.
+    pub mentions: Vec<String>,
+    pub exchange: Option<String>,
 }
 
 /// A request to post a file the bridge has left for the key holder.
@@ -298,6 +354,8 @@ enum Line {
 pub struct Session<W> {
     lines: tokio::sync::mpsc::Receiver<std::io::Result<Line>>,
     writer: W,
+    /// Whether the bridge said that it handles rooms shared between agents.
+    shared: bool,
 }
 
 impl<W: AsyncWrite + Unpin> Session<W> {
@@ -310,7 +368,11 @@ impl<W: AsyncWrite + Unpin> Session<W> {
     {
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         tokio::spawn(read_lines(BufReader::with_capacity(64 * 1024, reader), tx));
-        let mut s = Session { lines: rx, writer };
+        let mut s = Session {
+            lines: rx,
+            writer,
+            shared: false,
+        };
         let line = match s.lines.recv().await {
             None => return Err(Closed::Eof),
             Some(Err(e)) => return Err(Closed::Io(e)),
@@ -324,7 +386,7 @@ impl<W: AsyncWrite + Unpin> Session<W> {
         let hello = serde_json::from_slice::<Value>(&line)
             .ok()
             .and_then(|v| serde_json::from_value::<FromBridge>(v).ok());
-        let Some(FromBridge::Hello { versions }) = hello else {
+        let Some(FromBridge::Hello { versions, shared }) = hello else {
             s.fatal("hello_first", "send hello first").await?;
             return Err(Closed::Refused("hello_first"));
         };
@@ -334,14 +396,23 @@ impl<W: AsyncWrite + Unpin> Session<W> {
             return Err(Closed::Refused("unsupported_version"));
         }
         let id = backend.identity();
+        s.shared = shared;
         s.write(&FromKeyholder::Welcome {
             version: VERSION,
             user_id: id.user_id,
             device_id: id.device_id,
             owner: id.owner,
+            shared,
         })
         .await?;
         Ok(s)
+    }
+
+    /// Whether the bridge handles rooms shared between agents. One that
+    /// does not is never given another agent's message: it would take it
+    /// for the owner's.
+    pub fn shared(&self) -> bool {
+        self.shared
     }
 
     /// Sends a message that needs no acknowledgement.
@@ -358,7 +429,32 @@ impl<W: AsyncWrite + Unpin> Session<W> {
         msg: Message,
     ) -> Result<(), Closed> {
         let id = msg.event_id.clone();
-        self.write(&FromKeyholder::Message(msg)).await?;
+        self.acknowledged(backend, &FromKeyholder::Message(msg), &id)
+            .await
+    }
+
+    /// Tells the bridge that the owner has left a room shared between
+    /// agents, and waits for the acknowledgement as for a message.
+    pub async fn deliver_left<B: Backend>(
+        &mut self,
+        backend: &mut B,
+        room: &str,
+        event_id: &str,
+    ) -> Result<(), Closed> {
+        let left = FromKeyholder::OwnerLeft {
+            room: room.to_string(),
+            event_id: event_id.to_string(),
+        };
+        self.acknowledged(backend, &left, event_id).await
+    }
+
+    async fn acknowledged<B: Backend>(
+        &mut self,
+        backend: &mut B,
+        msg: &FromKeyholder,
+        id: &str,
+    ) -> Result<(), Closed> {
+        self.write(msg).await?;
         loop {
             match self.next_request().await? {
                 Incoming::Ack(acked) if acked == id => return Ok(()),
@@ -521,6 +617,8 @@ fn parse(line: &[u8]) -> Incoming {
             body,
             html,
             replaces,
+            mentions,
+            exchange,
         }) => Incoming::Send(SendRequest {
             request,
             room,
@@ -529,6 +627,8 @@ fn parse(line: &[u8]) -> Incoming {
             replaces,
             poll: None,
             ends: None,
+            mentions,
+            exchange,
         }),
         Ok(FromBridge::SendPoll {
             request,
@@ -544,6 +644,8 @@ fn parse(line: &[u8]) -> Incoming {
             replaces: None,
             poll: Some((question, answers)),
             ends: None,
+            mentions: Vec::new(),
+            exchange: None,
         }),
         Ok(FromBridge::EndPoll {
             request,
@@ -558,6 +660,8 @@ fn parse(line: &[u8]) -> Incoming {
             replaces: None,
             poll: None,
             ends: Some(poll),
+            mentions: Vec::new(),
+            exchange: None,
         }),
         Ok(FromBridge::GetStatus { request }) => Incoming::GetStatus(request),
         Ok(FromBridge::SendFile {

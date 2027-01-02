@@ -277,6 +277,8 @@ type rig struct {
 	now   time.Time
 	dir   string
 	n     int
+	// judge is the socket of the agent's judge, if a test gives it one.
+	judge string
 }
 
 func newRig(t *testing.T) *rig {
@@ -305,7 +307,7 @@ func (r *rig) build(t *testing.T) {
 	r.b = New(Config{Agent: "alice", Command: "tool", Owner: "@o:x", Directory: "/home/o/work", Now: now,
 		FoldersFile: filepath.Join(r.dir, "folders"), InboxDir: filepath.Join(r.dir, "inbox"), InboxBox: "/run/tool/inbox",
 		OutboxDir: filepath.Join(r.dir, "outbox"), OutboxBox: "/run/tool/outbox", SendDir: filepath.Join(r.dir, "files-out"),
-		SecretsFile: filepath.Join(r.dir, "leak-check")},
+		SecretsFile: filepath.Join(r.dir, "leak-check"), JudgeSocket: r.judge, SharedFile: filepath.Join(r.dir, "shared.names")},
 		r.agent, state, OpenRecords(r.dir, now))
 	r.b.SetRoom(r.room)
 }

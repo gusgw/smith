@@ -14,7 +14,7 @@ use std::path::Path;
 use anyhow::Result;
 use matrix_sdk::{
     Client, RoomMemberships,
-    ruma::{RoomId, UserId, api::client::state::get_state_events},
+    ruma::{OwnedUserId, RoomId, UserId, api::client::state::get_state_events},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -26,7 +26,19 @@ use sha2::{Digest, Sha256};
 /// change. The members are also those in the client's copy, because the
 /// client encrypts to them: a homeserver that names a member in one place
 /// and not in the other would otherwise hide a reader from this check.
-pub(crate) async fn snapshot(client: &Client, room: &RoomId, me: &UserId) -> Result<Value> {
+///
+/// `expected` are the agents that share the room with this one, if it is a
+/// room shared between agents, and is empty for every other room. They are
+/// left out of the members as the agent itself is: the owner named them at
+/// the terminal, and the key holder checks each one's identity by itself
+/// before anything is sent where it could read.
+pub(crate) async fn snapshot(
+    client: &Client,
+    room: &RoomId,
+    me: &UserId,
+    expected: &[OwnedUserId],
+) -> Result<Value> {
+    let counts = |who: &str| who != me.as_str() && !expected.iter().any(|e| e.as_str() == who);
     let resp = client
         .send(get_state_events::v3::Request::new(room.to_owned()))
         .await?;
@@ -41,7 +53,7 @@ pub(crate) async fn snapshot(client: &Client, room: &RoomId, me: &UserId) -> Res
             "m.room.member" => {
                 let who = ev["state_key"].as_str().unwrap_or_default();
                 let membership = content["membership"].as_str().unwrap_or_default();
-                if who != me.as_str() && (membership == "join" || membership == "invite") {
+                if counts(who) && (membership == "join" || membership == "invite") {
                     members.push(who.to_string());
                 }
             }
@@ -83,7 +95,7 @@ pub(crate) async fn snapshot(client: &Client, room: &RoomId, me: &UserId) -> Res
     }
     if let Some(r) = client.get_room(room) {
         for m in r.members(RoomMemberships::ACTIVE).await? {
-            if m.user_id() != me {
+            if counts(m.user_id().as_str()) {
                 members.push(m.user_id().to_string());
             }
         }

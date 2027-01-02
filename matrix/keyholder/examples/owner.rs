@@ -12,10 +12,15 @@
 //! standard input as JSON lines and every answer is a JSON line:
 //!
 //!     {"cmd":"dm","user":"@agent:server"}            -> {"room":"!r"}
+//!     {"cmd":"room","invite":["@a:server","@b:server"]} -> {"room":"!r"}, an
+//!                                    encrypted room for several agents
 //!     {"cmd":"wait_joined","room":"!r","user":"@a"}   -> {"joined":true}
+//!     {"cmd":"leave","room":"!r"}                     -> {"left":true}
 //!     {"cmd":"verify","user":"@a"}   -> {"emoji":[...]}, then waits for
 //!     {"cmd":"confirm"} or {"cmd":"cancel"}           -> {"verified":true}
-//!     {"cmd":"send","room":"!r","text":"..."}         -> {"event":"$e"}
+//!     {"cmd":"send","room":"!r","text":"..."}         -> {"event":"$e"};
+//!                                    with "mentions":["@a:server"], it
+//!                                    mentions them as Element does
 //!     {"cmd":"send_file","room":"!r","name":"a.txt","mime":"text/plain",
 //!      "text":"..."} (or "path":"/a/file")            -> {"event":"$e"}
 //!     {"cmd":"wait_message","room":"!r","from":"@a","timeout":120}
@@ -50,14 +55,20 @@ use matrix_sdk::{
     },
     ruma::{
         OwnedRoomId, OwnedUserId,
-        api::client::uiaa,
+        api::client::{room::create_room, uiaa},
         events::{
+            InitialStateEvent, Mentions,
             poll::{
                 unstable_end::OriginalSyncUnstablePollEndEvent,
                 unstable_response::UnstablePollResponseEventContent,
                 unstable_start::OriginalSyncUnstablePollStartEvent,
             },
-            room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
+            room::{
+                encryption::RoomEncryptionEventContent,
+                message::{
+                    MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
+                },
+            },
         },
     },
 };
@@ -351,6 +362,29 @@ async fn handle(
             };
             json!({"room": r.room_id()})
         }
+        // A private, encrypted room with several accounts invited, as the
+        // owner makes one in Element to share between agents.
+        "room" => {
+            let mut req = create_room::v3::Request::new();
+            for user in cmd["invite"].as_array().into_iter().flatten() {
+                let user: OwnedUserId = user
+                    .as_str()
+                    .ok_or_else(|| anyhow!("invite lists Matrix ids"))?
+                    .try_into()?;
+                req.invite.push(user);
+            }
+            req.initial_state = vec![
+                InitialStateEvent::with_empty_state_key(
+                    RoomEncryptionEventContent::with_recommended_defaults(),
+                )
+                .to_raw_any(),
+            ];
+            json!({"room": client.create_room(req).await?.room_id()})
+        }
+        "leave" => {
+            room(client, field(cmd, "room")?).await?.leave().await?;
+            json!({"left": true})
+        }
         "wait_joined" => {
             let r = room(client, field(cmd, "room")?).await?;
             let user: OwnedUserId = field(cmd, "user")?.try_into()?;
@@ -440,13 +474,20 @@ async fn handle(
         }
         "send" => {
             let r = room(client, field(cmd, "room")?).await?;
-            let resp = r
-                .send(
-                    matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(
-                        field(cmd, "text")?,
-                    ),
-                )
-                .await?;
+            let mut content = RoomMessageEventContent::text_plain(field(cmd, "text")?);
+            if let Some(mentions) = cmd["mentions"].as_array() {
+                let users = mentions
+                    .iter()
+                    .map(|u| {
+                        let id = u
+                            .as_str()
+                            .ok_or_else(|| anyhow!("mentions lists Matrix ids"))?;
+                        Ok(OwnedUserId::try_from(id)?)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                content = content.add_mentions(Mentions::with_user_ids(users));
+            }
+            let resp = r.send(content).await?;
             json!({"event": resp.response.event_id})
         }
         // A file as Element sends one: encrypted, uploaded, and named in

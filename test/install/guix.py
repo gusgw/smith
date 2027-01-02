@@ -45,7 +45,7 @@ spec.loader.exec_module(rt)
 check, log = rt.check, rt.log
 
 DISTRO = "ubuntu"
-PARTS = ["", "d", "-bridge", "-matrix", "-supervisor", "-restrict", "-ssh"]
+PARTS = ["", "d", "-bridge", "-judge", "-matrix", "-supervisor", "-restrict", "-ssh"]
 DOCUMENTS = ["GUIDE.md", "SECURITY-MODEL.md", "CONFIGURATION.md", "TROUBLESHOOTING.md", "README.md", "LICENSE"]
 
 

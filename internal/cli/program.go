@@ -32,11 +32,19 @@ import (
 func newProgram(e *Env, agent, folder string, p *rootd.Program) error {
 	n := 0
 	step := func(text string) { n++; fmt.Fprintf(e.Out, "\n%d. %s\n", n, text) }
+	e.margin = "   "
 	changed, err := recordProgram(e, step, agent, folder, "", p)
 	if err != nil {
 		return err
 	}
 	step("Starting the agent.")
+	if e.looking() {
+		_, made, err := known(e, agent)
+		if err != nil {
+			return err
+		}
+		return wouldStart(e, agent, !made, false)
+	}
 	_, err = call(e, rootd.Request{Op: "start", Agent: agent, Display: creds.WaylandSocket()})
 	running := err != nil && strings.Contains(err.Error(), "already running")
 	if err != nil && !running {
@@ -69,7 +77,7 @@ func recordProgram(e *Env, step func(string), agent, folder, owner string, p *ro
 		if err != nil {
 			return false, err
 		}
-		if changed = resp.Changed; changed {
+		if changed = resp.Changed; changed && !e.looking() {
 			fmt.Fprintf(e.Out, "   From its next start it runs %s.\n", resp.Program)
 		}
 	}
@@ -81,6 +89,8 @@ func recordProgram(e *Env, step func(string), agent, folder, owner string, p *ro
 		}
 		if have.Installed {
 			fmt.Fprintf(e.Out, "   %s is here already; carrying on.\n", have.Program)
+		} else if e.looking() {
+			e.would(fmt.Sprintf("fetch %s, about %d MB, and check it against its checksum", have.Program, have.Release.Size>>20))
 		} else {
 			fmt.Fprintf(e.Out, "   Fetching %s, about %d MB, and checking it against its checksum …\n", have.Program, have.Release.Size>>20)
 			if err := fetchClaudeCode(e, *have.Release); err != nil {
@@ -207,7 +217,9 @@ func keepClaudeCode(e *Env, stateDir string, release pin.Release) error {
 		return nil
 	}
 	bin := rootd.ClaudeBinary(stateDir, release)
-	if _, err := os.Stat(bin); err != nil {
+	if _, err := os.Stat(bin); err != nil && e.looking() {
+		e.would(fmt.Sprintf("download Claude Code %s, about %d MB, which this machine's Claude Code agents run", release.Version, release.Size>>20))
+	} else if err != nil {
 		fmt.Fprintf(e.Out, "Downloading Claude Code %s, which this machine's Claude Code agents run …\n", release.Version)
 		ctx, cancel := context.WithTimeout(context.Background(), fetchTime)
 		defer cancel()
@@ -223,7 +235,9 @@ func keepClaudeCode(e *Env, stateDir string, release pin.Release) error {
 	releases := filepath.Dir(filepath.Dir(bin))
 	entries, _ := os.ReadDir(releases)
 	for _, old := range entries {
-		if old.Name() != release.Version {
+		if old.Name() != release.Version && e.looking() {
+			e.would(fmt.Sprintf("remove Claude Code %s, which %s replaces", old.Name(), release.Version))
+		} else if old.Name() != release.Version {
 			if err := os.RemoveAll(filepath.Join(releases, old.Name())); err == nil {
 				fmt.Fprintf(e.Out, "Removed Claude Code %s, which %s replaces.\n", old.Name(), release.Version)
 			}

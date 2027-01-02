@@ -168,6 +168,9 @@ func (s *Server) install(r Request, from io.Reader) Response {
 		_, err := os.Stat(ClaudeBinary(s.StateDir, p))
 		return Response{OK: true, Installed: err == nil, Program: what, Release: &p}
 	}
+	if r.Look != nil {
+		return Response{Error: "what this service would install is asked with the value check; nothing was done"}
+	}
 	if from == nil {
 		return Response{Error: "the program to install follows its request"}
 	}
@@ -280,6 +283,17 @@ func dropClaudeKey(dir string) error {
 	return err
 }
 
+// claudeHere is the path of the pinned release, or an error if this machine
+// has not got it.
+func (s *Server) claudeHere() (string, error) {
+	p := s.claudePin()
+	bin := ClaudeBinary(s.StateDir, p)
+	if fi, err := os.Stat(bin); err != nil || !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("this machine has not got Claude Code %s; run sudo %s setup --keep, which fetches it", p.Version, name.Command())
+	}
+	return bin, nil
+}
+
 // prepareClaude makes a box ready to run Claude Code: the pinned release,
 // read-only; Claude Code's own folder from the agent's record, bound
 // outside the home folder, with a link to it where Claude Code's folder
@@ -288,10 +302,9 @@ func dropClaudeKey(dir string) error {
 // that the restriction is mounted over. Without the grant, a login left in
 // the record is deleted, so that the box starts without one.
 func (s *Server) prepareClaude(a Agent, owner box.Owner, root string, all []grants.Grant, bash string, spec *box.ProgramSpec) ([]box.Bind, error) {
-	p := s.claudePin()
-	bin := ClaudeBinary(s.StateDir, p)
-	if fi, err := os.Stat(bin); err != nil || !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("this machine has not got Claude Code %s; run sudo %s setup --keep, which fetches it", p.Version, name.Command())
+	bin, err := s.claudeHere()
+	if err != nil {
+		return nil, err
 	}
 	state := s.claudeDir(a.Name)
 	if err := s.passable(a.Name); err != nil {
@@ -342,11 +355,16 @@ func (s *Server) prepareClaude(a Agent, owner box.Owner, root string, all []gran
 		"DISABLE_AUTOUPDATER=1",
 		"DISABLE_UPDATES=1",
 	}
+	words, _ := s.ownersWords() // a start warns where they cannot be read
+	if words != "" {
+		pinned = append(pinned, box.ClaudeKeepsWords...)
+		words = standingHeading + words
+	}
 	spec.Env = append(append(spec.Env, pinned[1:]...),
 		// Claude Code then draws its whole screen, and so draws it again
 		// for a terminal that attaches later.
 		"CLAUDE_CODE_NO_FLICKER=1")
-	if err := writeClaudeSettings(root, spec.Secrets, pinned, speaks); err != nil {
+	if err := writeClaudeSettings(root, spec.Secrets, pinned, speaks, words); err != nil {
 		return nil, err
 	}
 	return []box.Bind{{Source: state, Target: box.Claude}, {Source: bin, ReadOnly: true}}, nil
@@ -357,8 +375,8 @@ func (s *Server) prepareClaude(a Agent, owner box.Owner, root string, all []gran
 // and the file are root's. An owner who grants the same folder of the
 // machine's own to the agent has theirs in the box instead, whole.
 // speaks is the program that speaks for a Claude Code that is joined to
-// Matrix, or empty.
-func writeClaudeSettings(root string, secrets, pinned, speaks []string) error {
+// Matrix, or empty; words are the owner's standing instructions, or "".
+func writeClaudeSettings(root string, secrets, pinned, speaks []string, words string) error {
 	settings, err := box.ClaudeSettings(secrets, pinned, speaks)
 	if err != nil {
 		return err
@@ -370,6 +388,9 @@ func writeClaudeSettings(root string, secrets, pinned, speaks []string) error {
 		}
 	}
 	files[box.ClaudeManagedFile] = settings
+	if words != "" {
+		files[box.ClaudeWords] = []byte(words)
+	}
 	for path, b := range files {
 		path = filepath.Join(root, path)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -388,8 +409,12 @@ func writeClaudeSettings(root string, secrets, pinned, speaks []string) error {
 // that the file of a login is gone, but not that a key is gone from its
 // notes, which it may even write again. A start without the grant deletes
 // the login once more, before Claude Code runs.
-func (s *Server) revokeClaudeLogin(ctx context.Context, agent string) (bool, []string) {
-	if err := s.forgetClaudeLogin(agent); err != nil {
+func (s *Server) revokeClaudeLogin(ctx context.Context, d *deeds, agent string) (bool, []string) {
+	if d.looking() {
+		if s.claudeLoggedIn(agent) {
+			d.would = append(d.would, fmt.Sprintf("delete the login that the Claude Code of %s has kept, at once", agent))
+		}
+	} else if err := s.forgetClaudeLogin(agent); err != nil {
 		return false, []string{fmt.Sprintf("the login kept for %s could not be deleted (%v); it is deleted when the agent next starts", agent, err)}
 	}
 	if running, _ := s.Engine.Running(ctx, name.Machine(agent)); running {

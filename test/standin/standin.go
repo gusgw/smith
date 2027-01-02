@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 // ToolCall is one call the scripted reply asks the client to make.
@@ -28,6 +29,13 @@ type Reply struct {
 	// Status, if set, refuses the request with this HTTP status, giving
 	// Text as the reason.
 	Status int `json:"status,omitempty"`
+	// Keep leaves a reply with When in the script, to be used every time
+	// its words come.
+	Keep bool `json:"keep,omitempty"`
+	// DelayMS makes the reply wait so many milliseconds, and Tokens is how
+	// many tokens it reports as used in all, 2 unless set.
+	DelayMS int `json:"delay_ms,omitempty"`
+	Tokens  int `json:"tokens,omitempty"`
 }
 
 // Script is the list of replies the server plays back.
@@ -39,6 +47,10 @@ type Script struct {
 	// client asking for a conversation title, without using up the script.
 	// It defaults to "Test session".
 	Untooled string `json:"untooled,omitempty"`
+	// Plain are replies to requests that offer no tools, such as a judge's:
+	// one with When is used when the last user message contains it, and
+	// the others in order. When none is left or matches, Untooled answers.
+	Plain []Reply `json:"plain,omitempty"`
 }
 
 // Server is the stand-in endpoint. Its zero value is not usable; use New.
@@ -129,6 +141,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply, id := s.pick(raw, lastUser(req), len(req.Tools) > 0)
+	if !wait(r, reply) {
+		return
+	}
 	if reply.Status != 0 {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(reply.Status)
@@ -148,8 +163,30 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{
 		"id": id, "object": "chat.completion", "model": s.model,
 		"choices": []any{map[string]any{"index": 0, "message": msg, "finish_reason": finish}},
-		"usage":   map[string]int{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+		"usage":   map[string]int{"prompt_tokens": used(reply) - 1, "completion_tokens": 1, "total_tokens": used(reply)},
 	})
+}
+
+// wait holds a reply back for as long as it says, and reports whether the
+// one who asked is still there.
+func wait(r *http.Request, reply Reply) bool {
+	if reply.DelayMS <= 0 {
+		return true
+	}
+	select {
+	case <-time.After(time.Duration(reply.DelayMS) * time.Millisecond):
+		return true
+	case <-r.Context().Done():
+		return false
+	}
+}
+
+// used is how many tokens a reply reports.
+func used(reply Reply) int {
+	if reply.Tokens > 1 {
+		return reply.Tokens
+	}
+	return 2
 }
 
 func (s *Server) pick(raw json.RawMessage, last string, tooled bool) (Reply, string) {
@@ -159,6 +196,20 @@ func (s *Server) pick(raw json.RawMessage, last string, tooled bool) (Reply, str
 	s.ids++
 	id := fmt.Sprintf("standin-%d", s.ids)
 	if !tooled {
+		for i, r := range s.scr.Plain {
+			if r.When != "" && strings.Contains(last, r.When) {
+				if !r.Keep {
+					s.scr.Plain = append(s.scr.Plain[:i:i], s.scr.Plain[i+1:]...)
+				}
+				return r, id
+			}
+		}
+		for i, r := range s.scr.Plain {
+			if r.When == "" {
+				s.scr.Plain = append(s.scr.Plain[:i:i], s.scr.Plain[i+1:]...)
+				return r, id
+			}
+		}
 		text := s.scr.Untooled
 		if text == "" {
 			text = "Test session"

@@ -794,7 +794,7 @@ func (c *Claude) permits(r Request) bool {
 func (c *Claude) Status(context.Context) (Status, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	s := Status{LastActivity: c.last}
+	s := Status{LastActivity: c.last, Queued: len(c.r.Waiting)}
 	for i := len(c.r.Turns) - 1; i >= 0; i-- {
 		if t := c.r.Turns[i]; t.End != "" {
 			s.LastOutcome, s.LastReason = t.Outcome, t.Reason
@@ -852,7 +852,9 @@ func (c *Claude) Ended(_ context.Context, since string) ([]Answer, string, error
 			from = i + 1
 		}
 	}
-	if from == 0 {
+	// Before the first look there is no end to go on from, and all that has
+	// ended is new. An end that is not known any more leaves the newest.
+	if from == 0 && since != "" {
 		from = max(0, slices.IndexFunc(c.r.Turns, func(t claudeTurn) bool { return t.End == end }))
 	}
 	var out []Answer

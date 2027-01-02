@@ -2,7 +2,8 @@
 //! their marks, deciding what to deliver, hold or refuse, and sending. It is
 //! the backend of the protocol session (src/protocol.rs).
 
-use crate::{CONFIRMED, Config, audit, files, log, now, watch};
+use crate::shared::{self, Peer, Shared};
+use crate::{CONFIRMED, Config, audit, files, log, now, program_name, watch};
 use anyhow::Result;
 use keyholder::protocol::{
     Backend, Closed, FileRef, FromKeyholder, Identity, Message, SendFileRequest, SendOutcome,
@@ -10,7 +11,7 @@ use keyholder::protocol::{
 };
 use keyholder::store::{Held, Mark, Notice as StoredNotice, Replay, Store};
 use matrix_sdk::{
-    Client, Room, RoomState,
+    Client, Room, RoomMemberships, RoomState,
     attachment::AttachmentConfig,
     deserialized_responses::{
         AlgorithmInfo, DeviceLinkProblem, EncryptionInfo, TimelineEvent, TimelineEventKind,
@@ -18,10 +19,15 @@ use matrix_sdk::{
     },
     encryption::identities::UserIdentity,
     ruma::{
-        OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, UInt,
-        api::client::{message::get_message_events, room::get_room_event},
+        OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, UInt, UserId,
+        api::{
+            client::{
+                message::get_message_events, room::get_room_event, state::get_state_event_for_key,
+            },
+            error::ErrorKind,
+        },
         events::{
-            AnyTimelineEvent,
+            AnyTimelineEvent, StateEventType,
             poll::{
                 unstable_end::UnstablePollEndEventContent,
                 unstable_start::{
@@ -50,6 +56,17 @@ pub(crate) enum Verdict {
         /// The choices, when the message is a vote in a poll.
         vote: Option<Vec<String>>,
     },
+    /// A message from another of the owner's agents, in a room shared
+    /// between agents.
+    DeliverPeer {
+        peer: OwnedUserId,
+        device: String,
+        content: Value,
+        ts: i64,
+    },
+    /// The owner is no longer a joined member of a room shared between
+    /// agents.
+    OwnerLeft,
     Hold(String),
     Refuse(String),
     Skip(String),
@@ -70,6 +87,8 @@ struct Delivery {
     waiting: u64,
     file: Option<FileRef>,
     vote: Option<Vec<String>>,
+    /// The agent that sent it, if it is not the owner's.
+    peer: Option<OwnedUserId>,
 }
 
 pub(crate) struct Holder {
@@ -87,6 +106,9 @@ pub(crate) struct Holder {
     /// it holds up no other. Nothing is kept on disk, since every held
     /// message is tried again when a bridge connects.
     pub held_in: HashMap<String, String>,
+    /// When each agent's identity was last asked of the homeserver because
+    /// it was not the one recorded, so that it is not asked at every turn.
+    pub peers_asked: HashMap<String, i64>,
 }
 
 impl Backend for Holder {
@@ -142,13 +164,22 @@ impl Backend for Holder {
 }
 
 impl Holder {
-    /// The granted rooms, from the list only the root service writes; none
-    /// if it cannot be read.
+    /// The granted rooms, from the lists only the root service writes: the
+    /// agent's own rooms, none if their list cannot be read, and the rooms
+    /// it shares with other agents, none if theirs cannot. Neither list's
+    /// failure takes the other's rooms away.
     pub fn granted(&self) -> Vec<OwnedRoomId> {
-        self.granted_list().unwrap_or_default()
+        let mut rooms = self.own_rooms().unwrap_or_default();
+        for room in self.shared().rooms() {
+            if !rooms.contains(room) {
+                rooms.push(room.clone());
+            }
+        }
+        rooms
     }
 
-    fn granted_list(&self) -> std::io::Result<Vec<OwnedRoomId>> {
+    /// The agent's own rooms, with its owner.
+    fn own_rooms(&self) -> std::io::Result<Vec<OwnedRoomId>> {
         Ok(std::fs::read_to_string(&self.cfg.rooms_file)?
             .lines()
             .map(str::trim)
@@ -157,12 +188,47 @@ impl Holder {
             .collect())
     }
 
+    /// The granted rooms, or an error if either list cannot be read: a list
+    /// that cannot be read says nothing of what was revoked.
+    fn granted_list(&self) -> std::io::Result<Vec<OwnedRoomId>> {
+        let mut rooms = self.own_rooms()?;
+        for room in Shared::read(&self.cfg.shared_file)?.rooms() {
+            if !rooms.contains(room) {
+                rooms.push(room.clone());
+            }
+        }
+        Ok(rooms)
+    }
+
+    /// The rooms shared between agents, from the list only the root service
+    /// writes; none if it cannot be read.
+    pub fn shared(&self) -> Shared {
+        Shared::read(&self.cfg.shared_file).unwrap_or_default()
+    }
+
+    /// The agents that share a room with this one, if the room is shared.
+    fn peers(&self, room: &RoomId) -> Option<Vec<Peer>> {
+        self.shared().peers(room).map(<[Peer]>::to_vec)
+    }
+
     /// Joins granted rooms the owner has invited the agent to, and no other
     ///.
+    ///
+    /// The owner's invitations to rooms that are not granted are written
+    /// down for the terminal (invited.json), so that the owner can grant
+    /// one there without looking for the room's id.
     pub async fn join_granted(&self) {
         let granted = self.granted();
+        let mut waiting: Vec<Value> = Vec::new();
         for room in self.client.invited_rooms() {
             if !granted.iter().any(|g| g == room.room_id()) {
+                if waiting.len() < MAX_INVITED
+                    && let Ok(invite) = room.invite_details().await
+                    && invite.inviter_id == self.owner
+                {
+                    let name: String = room.name().unwrap_or_default().chars().take(200).collect();
+                    waiting.push(json!({"room": room.room_id(), "name": name}));
+                }
                 continue;
             }
             match room.invite_details().await {
@@ -179,6 +245,25 @@ impl Holder {
                 Err(e) => log(format!("reading the invitation to {}: {e}", room.room_id())),
             }
         }
+        waiting.sort_by(|a, b| a["room"].as_str().cmp(&b["room"].as_str()));
+        if let Err(e) = self.set_invited(&waiting) {
+            log(format!("recording the owner's invitations: {e}"));
+        }
+    }
+
+    /// Writes the owner's invitations that wait for a grant where the root
+    /// service reads them, whole or not at all, and only when they change.
+    fn set_invited(&self, waiting: &[Value]) -> Result<()> {
+        let path = self.cfg.state_dir.join("invited.json");
+        let text = serde_json::to_string_pretty(waiting)?;
+        let old = std::fs::read_to_string(&path).ok();
+        if old.as_deref() == Some(&text) || (old.is_none() && waiting.is_empty()) {
+            return Ok(());
+        }
+        let tmp = path.with_extension("new");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
     }
 
     /// Delivers everything after the room's mark, page by page, moving the
@@ -191,7 +276,7 @@ impl Holder {
         let Some(room) = self.client.get_room(room_id) else {
             return Ok(());
         };
-        if room.state() != RoomState::Joined {
+        if room.state() != RoomState::Joined || self.not_for(room_id, session) {
             return Ok(());
         }
         // The room's baseline is taken at first sight; changes are found
@@ -239,6 +324,12 @@ impl Holder {
                     count += 1;
                 }
             }
+            // In a room shared between agents most of the owner's messages
+            // are for another agent, so their number says nothing of a
+            // backlog.
+            if self.peers(room_id).is_some() {
+                behind.fill(0);
+            }
             for ((raw, id), waiting) in resp.chunk.into_iter().zip(ids).zip(behind) {
                 let Some(id) = id else { continue };
                 if skipping {
@@ -279,10 +370,39 @@ impl Holder {
                             waiting,
                             file,
                             vote,
+                            peer: None,
                         };
                         self.earlier_first(room_id, &raw, &id, session).await?;
                         self.deliver(&room, &raw, &id, what, session).await?;
                         "delivered"
+                    }
+                    Verdict::DeliverPeer {
+                        peer,
+                        device,
+                        content,
+                        ts,
+                    } => {
+                        let what = Delivery {
+                            device,
+                            content,
+                            ts,
+                            waiting: 0,
+                            file: None,
+                            vote: None,
+                            peer: Some(peer),
+                        };
+                        self.earlier_first(room_id, &raw, &id, session).await?;
+                        self.deliver(&room, &raw, &id, what, session).await?;
+                        "delivered"
+                    }
+                    Verdict::OwnerLeft => {
+                        log(format!(
+                            "the owner is no longer a member of {room_id}, by {id}"
+                        ));
+                        session
+                            .deliver_left(self, room_id.as_str(), id.as_str())
+                            .await?;
+                        "skipped"
                     }
                     Verdict::Hold(reason) => {
                         log(format!("holding {id}: {reason}"));
@@ -344,10 +464,18 @@ impl Holder {
                 1 => BEFORE_RECOVERY.to_string(),
                 n => format!("{BEFORE_RECOVERY}, as were the {} before it", n - 1),
             };
-            self.tell("refused", room_id.as_str(), newest, &reason, session)
+            self.tell("refused", room_id.as_str(), newest, &reason, None, session)
                 .await?;
         }
         Ok(())
+    }
+
+    /// Whether a room is one that this bridge is given nothing of: a room
+    /// shared between agents, when the bridge has not said that it handles
+    /// such rooms. It would take every message there for one to its own
+    /// agent from the owner. The room waits, with its mark where it is.
+    fn not_for<W: AsyncWrite + Unpin>(&self, room: &RoomId, session: &Session<W>) -> bool {
+        !session.shared() && self.peers(room).is_some()
     }
 
     /// Where delivery starts in a newly granted room: just after the agent's
@@ -394,6 +522,12 @@ impl Holder {
 
     /// Decides what to do with one event from the room's history. Reasons
     /// are logged; message text never is.
+    ///
+    /// Another agent's message is looked at only in a room that the root
+    /// service lists as shared between agents, and then only from an agent
+    /// it lists for that room. Everywhere else, and for the owner's own
+    /// messages in every room, all is as it was before there were such
+    /// rooms.
     async fn examine(
         &self,
         room: &Room,
@@ -403,12 +537,31 @@ impl Holder {
         let sender: Option<OwnedUserId> = raw.get_field("sender")?;
         let kind: Option<String> = raw.get_field("type")?;
         let is_message = matches!(kind.as_deref(), Some("m.room.message" | "m.room.encrypted"));
+        let peers = self.peers(room.room_id());
+        // Whoever made the change, and whatever else it says: the owner has
+        // left, was removed, or was never more than invited.
+        if peers.is_some()
+            && kind.as_deref() == Some("m.room.member")
+            && raw.get_field::<String>("state_key")?.as_deref() == Some(self.owner.as_str())
+            && raw
+                .get_field::<Value>("content")?
+                .is_none_or(|c| c["membership"] != "join")
+        {
+            return Ok(Verdict::OwnerLeft);
+        }
         if sender.as_ref() == Some(&self.me) {
             return Ok(if is_message {
                 Verdict::Skip("the agent's own message".into())
             } else {
                 Verdict::Skip(String::new())
             });
+        }
+        // The owner is the owner, whatever the list says of that account.
+        if let (Some(peers), Some(sender)) = (&peers, &sender)
+            && sender != &self.owner
+            && let Some(peer) = shared::find(peers, sender)
+        {
+            return self.examine_peer(room, raw, kind.as_deref(), peer).await;
         }
         if sender.as_ref() != Some(&self.owner) {
             return Ok(if is_message {
@@ -451,9 +604,7 @@ impl Holder {
         if matches!(verdict, Verdict::Deliver { .. })
             && let Some(changes) = self.room_changed(room).await?
         {
-            return Ok(Verdict::Hold(format!(
-                "the room has changed ({changes}); the owner must accept the change at the terminal"
-            )));
+            return Ok(Verdict::Hold(changed_reason(&changes)));
         }
         // A message that would be delivered and carries a file: the file is
         // fetched and checked first, and the message waits or is refused
@@ -499,25 +650,196 @@ impl Holder {
         )
     }
 
+    /// Decides what to do with a message from another of the owner's
+    /// agents, in a room shared between agents. It is passed on only if it
+    /// is encrypted, comes from a device that the agent's recorded identity
+    /// has signed, and the owner is a joined member of the room as it
+    /// stands; a file, a vote and every other kind of event are passed
+    /// over. Nothing is said in the room of what is passed over.
+    async fn examine_peer(
+        &self,
+        room: &Room,
+        raw: &Raw<AnyTimelineEvent>,
+        kind: Option<&str>,
+        peer: &Peer,
+    ) -> Result<Verdict> {
+        match kind {
+            Some("m.room.encrypted") => {}
+            Some("m.room.message") => {
+                return Ok(Verdict::Refuse(format!(
+                    "the message, in the name of the agent {}, was not encrypted",
+                    peer.user
+                )));
+            }
+            _ => return Ok(Verdict::Skip(String::new())),
+        }
+        let sent: i64 = raw.get_field("origin_server_ts")?.unwrap_or(0);
+        if sent < self.recovered_at_ms {
+            return Ok(Verdict::Skip(format!(
+                "from the agent {}, before this agent was recovered or made again",
+                peer.user
+            )));
+        }
+        let ev: TimelineEvent = room.decrypt_event(raw.cast_ref_unchecked(), None).await?;
+        let verdict = self.judge_peer(&ev, peer).await;
+        if !matches!(verdict, Verdict::DeliverPeer { .. }) {
+            return Ok(verdict);
+        }
+        if let Some(changes) = self.room_changed(room).await? {
+            return Ok(Verdict::Hold(changed_reason(&changes)));
+        }
+        if !self.owner_joined(room.room_id()).await? {
+            return Ok(Verdict::Hold(OWNER_AWAY.into()));
+        }
+        Ok(verdict)
+    }
+
+    /// Whether the owner is a joined member of a room as the homeserver has
+    /// it now. An owner who is only invited, or has left, is not.
+    async fn owner_joined(&self, room: &RoomId) -> Result<bool> {
+        let req = get_state_event_for_key::v3::Request::new(
+            room.to_owned(),
+            StateEventType::RoomMember,
+            self.owner.to_string(),
+        );
+        match self.client.send(req).await {
+            Ok(resp) => {
+                let content: Value = serde_json::from_str(resp.event_or_content.get())?;
+                Ok(content["membership"] == "join")
+            }
+            Err(e) if e.client_api_error_kind() == Some(&ErrorKind::NotFound) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Whether an agent's identity, as the homeserver shows it, is the one
+    /// the root service recorded for it and this agent has signed.
+    async fn peer_identity(&self, peer: &Peer) -> Result<bool> {
+        let identity = self
+            .client
+            .encryption()
+            .get_user_identity(&peer.user)
+            .await?;
+        Ok(identity.is_some_and(|i| i.is_verified() && master(&i).as_deref() == Some(&peer.key)))
+    }
+
+    /// Takes the identity of each agent that shares a room with this one,
+    /// as the root service recorded it on this machine: the identity that
+    /// the homeserver shows is signed if it has that very key, and is
+    /// otherwise left unsigned, so that nothing of that agent's is passed on
+    /// and nothing is sent where it could read. It is the way the owner's
+    /// identity is taken from another agent (settle_identity).
+    pub async fn settle_peers(&mut self) -> Result<()> {
+        let encryption = self.client.encryption();
+        for peer in self.shared().all_peers() {
+            let mut identity = encryption.get_user_identity(&peer.user).await?;
+            let right = |i: &Option<UserIdentity>| {
+                i.as_ref()
+                    .is_some_and(|i| master(i).as_deref() == Some(&peer.key))
+            };
+            if !right(&identity) {
+                // Once signed, an account whose identity is then replaced
+                // has every send refused by the library, in every room that
+                // the account is in, this agent's own rooms among them. The
+                // mark is taken back, as if this agent had never signed it:
+                // the shared rooms are guarded by the listed key (ready).
+                if let Some(i) = &identity
+                    && i.has_verification_violation()
+                {
+                    i.withdraw_verification().await?;
+                }
+                // The copy here may be an old one. The homeserver is asked,
+                // but not at every turn.
+                let asked = self.peers_asked.get(peer.user.as_str()).copied();
+                if asked.is_some_and(|t| now() - t < 60) {
+                    continue;
+                }
+                self.peers_asked.insert(peer.user.to_string(), now());
+                identity = encryption.request_user_identity(&peer.user).await?;
+                if !right(&identity) {
+                    log(format!(
+                        "the identity of the agent {} is not the one recorded on this machine; \
+                         nothing of its is passed on",
+                        peer.user
+                    ));
+                    continue;
+                }
+            }
+            let Some(mut identity) = identity else {
+                continue;
+            };
+            if identity.is_verified() {
+                continue;
+            }
+            if identity.has_verification_violation() {
+                identity.withdraw_verification().await?;
+            }
+            identity.verify().await?;
+            // The signature counts once the homeserver shows it.
+            for _ in 0..20 {
+                if let Some(now) = encryption.request_user_identity(&peer.user).await? {
+                    identity = now;
+                }
+                if identity.is_verified() {
+                    log(format!(
+                        "took the identity of the agent {}, which is recorded on this machine",
+                        peer.user
+                    ));
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Compares a room with its baseline (watch.rs). The first sight of a
     /// room sets its baseline; a change the owner accepted replaces it.
     /// Returns how the room changed, if it did and the change is not
     /// accepted.
+    ///
+    /// In a room shared between agents, the agents that the root service
+    /// lists for it are expected there, and are not counted among its
+    /// members: the owner named them at the terminal. Anyone else is, and
+    /// the first sight of such a room takes as its baseline the room with
+    /// the owner alone, so that whoever else is there already counts as a
+    /// change for the owner to accept.
     pub async fn room_changed(&self, room: &Room) -> Result<Option<String>> {
-        let snap = watch::snapshot(&self.client, room.room_id(), &self.me).await?;
+        let peers = self.peers(room.room_id());
+        let expected: Vec<OwnedUserId> = peers.iter().flatten().map(|p| p.user.clone()).collect();
+        let snap = watch::snapshot(&self.client, room.room_id(), &self.me, &expected).await?;
         let text = serde_json::to_string(&snap)?;
         let key = format!("baseline {}", room.room_id());
         let Some(base) = self.store.get(&key)? else {
-            self.store.set(&key, &text)?;
-            return Ok(None);
+            if peers.is_none() {
+                self.store.set(&key, &text)?;
+                return Ok(None);
+            }
+            let mut alone = snap.clone();
+            alone["members"] = json!([self.owner.as_str()]);
+            let alone = serde_json::to_string(&alone)?;
+            self.store.set(&key, &alone)?;
+            if alone == text {
+                return Ok(None);
+            }
+            let digest = watch::digest(&text);
+            let changes = watch::describe(&serde_json::from_str(&alone)?, &snap);
+            self.set_suspended(room.room_id(), Some((&changes, &digest)))?;
+            return Ok(Some(changes));
         };
-        if base == text {
+        // An agent that is listed now may be in a baseline from before, as
+        // when the owner accepted it there first and shared the room with it
+        // later. Nobody has come or gone.
+        let mut old: Value = serde_json::from_str(&base)?;
+        if let Some(members) = old["members"].as_array_mut() {
+            members.retain(|m| !expected.iter().any(|e| m == e.as_str()));
+        }
+        if old == snap {
             self.set_suspended(room.room_id(), None)?;
             return Ok(None);
         }
         // A baseline written before the creators were recorded is replaced
         // once, quietly; it was taken from the same room.
-        let old: Value = serde_json::from_str(&base)?;
         if old.get("creators").is_none() {
             self.store.set(&key, &text)?;
             log(format!(
@@ -536,7 +858,7 @@ impl Holder {
             self.set_suspended(room.room_id(), None)?;
             return Ok(None);
         }
-        let changes = watch::describe(&serde_json::from_str(&base)?, &snap);
+        let changes = watch::describe(&old, &snap);
         self.set_suspended(room.room_id(), Some((&changes, &digest)))?;
         Ok(Some(changes))
     }
@@ -740,6 +1062,135 @@ impl Holder {
         }
     }
 
+    /// Decides whether a decrypted message is another agent's own. It must
+    /// be an ordinary text message: an agent's file, vote or anything else
+    /// is passed over, so that nothing of an agent's can ever be taken for
+    /// an answer to a request.
+    async fn judge_peer(&self, ev: &TimelineEvent, peer: &Peer) -> Verdict {
+        let info = match &ev.kind {
+            TimelineEventKind::UnableToDecrypt { utd_info, .. } => {
+                return Verdict::Hold(format!("cannot decrypt yet: {:?}", utd_info.reason));
+            }
+            TimelineEventKind::PlainText { .. } => {
+                return Verdict::Refuse(format!(
+                    "the message, in the name of the agent {}, was not encrypted",
+                    peer.user
+                ));
+            }
+            TimelineEventKind::Decrypted(d) => d.encryption_info.clone(),
+        };
+        if info.sender != peer.user {
+            return Verdict::Refuse(format!(
+                "the decrypted sender is not the agent {}",
+                peer.user
+            ));
+        }
+        let raw = ev.raw();
+        let kind = raw.get_field::<String>("type").ok().flatten();
+        if kind.as_deref() != Some("m.room.message") {
+            return Verdict::Skip(format!(
+                "an event of type {} from the agent {}, which is not passed on",
+                kind.unwrap_or_default(),
+                peer.user
+            ));
+        }
+        let content: Value = raw
+            .get_field("content")
+            .ok()
+            .flatten()
+            .unwrap_or(Value::Null);
+        if !matches!(content["msgtype"].as_str(), Some("m.text" | "m.notice")) {
+            return Verdict::Skip(format!(
+                "a message of type {} from the agent {}, which is not passed on",
+                content["msgtype"].as_str().unwrap_or_default(),
+                peer.user
+            ));
+        }
+        let ts: i64 = raw
+            .get_field("origin_server_ts")
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        let not_recorded = || {
+            Verdict::Hold(format!(
+                "the device that sent it is not one that the identity recorded on this machine \
+                 for the agent {} has signed",
+                peer.user
+            ))
+        };
+        match &info.verification_state {
+            VerificationState::Unverified(VerificationLevel::MismatchedSender) => {
+                Verdict::Refuse("the sender does not match".into())
+            }
+            VerificationState::Unverified(VerificationLevel::UnsignedDevice) => Verdict::Hold(
+                format!("the device of the agent {} is not cross-signed", peer.user),
+            ),
+            // As for the owner: a room key from key backup cannot show who
+            // sent the message.
+            VerificationState::Unverified(VerificationLevel::None(
+                DeviceLinkProblem::InsecureSource,
+            )) => Verdict::Hold(format!(
+                "its room key has come only from key backup so far; waiting for the device \
+                 of the agent {} to send it",
+                peer.user
+            )),
+            VerificationState::Unverified(VerificationLevel::None(problem)) => {
+                // Two agents made a moment ago may not know each other's
+                // devices yet: the homeserver is asked, and the message tried
+                // again when the answer comes.
+                if let Err(e) = self
+                    .client
+                    .encryption()
+                    .request_user_identity(&peer.user)
+                    .await
+                {
+                    log(format!("asking for the keys of {}: {e}", peer.user));
+                }
+                Verdict::Hold(format!(
+                    "the device of the agent {} that sent it is not known yet: {problem:?}",
+                    peer.user
+                ))
+            }
+            _ if self.peer_trusted_now(&info, peer).await => Verdict::DeliverPeer {
+                peer: peer.user.clone(),
+                device: info
+                    .sender_device
+                    .as_ref()
+                    .map(|d| d.to_string())
+                    .unwrap_or_default(),
+                content,
+                ts,
+            },
+            _ => not_recorded(),
+        }
+    }
+
+    /// Whether the device that sent a message is one that the agent's
+    /// identity has signed, that identity is the one the root service
+    /// recorded and this agent signed, and the device holds the key that
+    /// encrypted the message. The library answers the first two from one
+    /// view of its records; the recorded key is compared again besides.
+    async fn peer_trusted_now(&self, info: &EncryptionInfo, peer: &Peer) -> bool {
+        let Some(device_id) = &info.sender_device else {
+            return false;
+        };
+        let AlgorithmInfo::MegolmV1AesSha2 { curve25519_key, .. } = &info.algorithm_info else {
+            return false;
+        };
+        let Ok(Some(device)) = self
+            .client
+            .encryption()
+            .get_device(&peer.user, device_id)
+            .await
+        else {
+            return false;
+        };
+        device.is_verified_with_cross_signing()
+            && device.curve25519_key().map(|k| k.to_base64()).as_deref()
+                == Some(curve25519_key.as_str())
+            && self.peer_identity(peer).await.unwrap_or(false)
+    }
+
     /// Whether the device that sent a message is now cross-signed by the
     /// owner, whose identity the agent has verified, and holds the key that
     /// encrypted the message.
@@ -808,10 +1259,19 @@ impl Holder {
                 )
                 .await;
         }
+        // What another agent's bridge wrote of the exchange is inside the
+        // encryption, as the mentions are.
+        let exchange = match &what.peer {
+            Some(_) => what.content[exchange_key()].as_str().map(str::to_string),
+            None => None,
+        };
         let msg = Message {
             room: room.room_id().to_string(),
             event_id: id.to_string(),
-            sender: self.owner.to_string(),
+            sender: match &what.peer {
+                Some(peer) => peer.to_string(),
+                None => self.owner.to_string(),
+            },
             device: what.device,
             trust: "verified".into(),
             ts: what.ts,
@@ -819,6 +1279,9 @@ impl Holder {
             waiting: what.waiting,
             file: what.file,
             vote: what.vote,
+            peer: what.peer.is_some(),
+            shared: self.peers(room.room_id()).is_some(),
+            exchange,
         };
         session.deliver(self, msg).await?;
         Ok(())
@@ -834,8 +1297,25 @@ impl Holder {
     ) -> Result<()> {
         log(format!("refused {id} in {room}: {reason}"));
         self.remember(raw, id)?;
-        self.tell("refused", room.as_str(), id.as_str(), reason, session)
-            .await
+        let sender = self.not_the_owner(raw);
+        self.tell(
+            "refused",
+            room.as_str(),
+            id.as_str(),
+            reason,
+            sender,
+            session,
+        )
+        .await
+    }
+
+    /// Who sent an event, if it was not the owner: another agent, in a room
+    /// shared between agents.
+    fn not_the_owner(&self, raw: &Raw<AnyTimelineEvent>) -> Option<String> {
+        raw.get_field::<String>("sender")
+            .ok()
+            .flatten()
+            .filter(|s| s != self.owner.as_str())
     }
 
     /// Records a message that will not be delivered in the replay table, as
@@ -858,6 +1338,7 @@ impl Holder {
         room: &str,
         event_id: &str,
         reason: &str,
+        sender: Option<String>,
         session: &mut Session<W>,
     ) -> Result<()> {
         let n = StoredNotice {
@@ -865,6 +1346,7 @@ impl Holder {
             room: room.into(),
             event_id: event_id.into(),
             reason: reason.into(),
+            sender,
         };
         self.store.add_notice(&n)?;
         session.notify(&report(n)).await?;
@@ -919,14 +1401,7 @@ impl Holder {
         };
         match self.room_changed(&room).await {
             Ok(None) => {}
-            Ok(Some(changes)) => {
-                return fail(
-                    &format!(
-                        "the room has changed ({changes}); the owner must accept the change at the terminal"
-                    ),
-                    false,
-                );
-            }
+            Ok(Some(changes)) => return fail(&changed_reason(&changes), false),
             Err(e) => return fail(&format!("the room could not be checked: {e}"), true),
         }
         // The library sends in the clear to a room that is not encrypted,
@@ -968,6 +1443,63 @@ impl Holder {
                     &format!("the owner's identity could not be checked: {e}"),
                     true,
                 );
+            }
+        }
+        // In a room shared between agents, nothing is said without the
+        // owner there to read it, nor where an account that is not the
+        // agent the root service recorded could read it.
+        if let Some(peers) = self.peers(&room_id) {
+            match self.owner_joined(&room_id).await {
+                Ok(true) => {}
+                Ok(false) => return fail(OWNER_AWAY, false),
+                Err(e) => {
+                    return fail(
+                        &format!("whether the owner is in the room could not be checked: {e}"),
+                        true,
+                    );
+                }
+            }
+            let members = match room.members(RoomMemberships::ACTIVE).await {
+                Ok(m) => m,
+                Err(e) => {
+                    return fail(
+                        &format!("the room's members could not be checked: {e}"),
+                        true,
+                    );
+                }
+            };
+            for peer in peers
+                .iter()
+                .filter(|p| members.iter().any(|m| m.user_id() == p.user))
+            {
+                // The list may have named this agent a moment ago.
+                if !self.peer_identity(peer).await.unwrap_or(false)
+                    && let Err(e) = self.settle_peers().await
+                {
+                    log(format!("looking at the other agents' identities: {e}"));
+                }
+                match self.peer_identity(peer).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return fail(
+                            &format!(
+                                "the identity of the agent {} is not the one recorded on this \
+                                 machine, and nothing is sent where it could read",
+                                peer.user
+                            ),
+                            true,
+                        );
+                    }
+                    Err(e) => {
+                        return fail(
+                            &format!(
+                                "the identity of the agent {} could not be checked: {e}",
+                                peer.user
+                            ),
+                            true,
+                        );
+                    }
+                }
             }
         }
         Ok(Ready::Room(room))
@@ -1067,6 +1599,66 @@ impl Holder {
             room.send(UnstablePollEndEventContent::new(&r.body, poll))
                 .with_transaction_id(txn)
                 .await
+        } else if !r.mentions.is_empty() || r.exchange.is_some() {
+            // A message to other agents, in a room shared between agents.
+            // The mentions are the bridge's, never read from the text, and
+            // each must name an agent that shares the room.
+            let Some(peers) = self.peers(room.room_id()) else {
+                return fail(
+                    "the room is not one shared between agents, so no agent is addressed there",
+                    false,
+                );
+            };
+            if r.html.is_some() || r.replaces.is_some() {
+                return fail(
+                    "a message to another agent is plain text, and not an edit",
+                    false,
+                );
+            }
+            let mut to: Vec<OwnedUserId> = Vec::new();
+            for m in &r.mentions {
+                match UserId::parse(m.as_str()) {
+                    Ok(user) if shared::find(&peers, &user).is_some() => to.push(user),
+                    _ => {
+                        return fail(&format!("{m} is not an agent that shares this room"), false);
+                    }
+                }
+            }
+            // An agent reads from its own joining on, so a message sent before
+            // that would never reach it.
+            let joined = match room.members(RoomMemberships::JOIN).await {
+                Ok(m) => m,
+                Err(e) => {
+                    return fail(
+                        &format!("the room's members could not be checked: {e}"),
+                        true,
+                    );
+                }
+            };
+            if let Some(away) = to
+                .iter()
+                .find(|u| !joined.iter().any(|m| m.user_id() == *u))
+            {
+                return fail(
+                    &format!(
+                        "the agent {away} has not joined the room yet, and would never read it; \
+                         an agent that runs joins within a minute"
+                    ),
+                    false,
+                );
+            }
+            let mut content =
+                match serde_json::to_value(RoomMessageEventContent::text_plain(&r.body)) {
+                    Ok(c) => c,
+                    Err(e) => return fail(&format!("writing the message: {e}"), false),
+                };
+            content["m.mentions"] = json!({ "user_ids": to });
+            if let Some(exchange) = &r.exchange {
+                content[exchange_key()] = json!(exchange);
+            }
+            room.send_raw("m.room.message", content)
+                .with_transaction_id(&txn)
+                .await
         } else {
             let mut content = match &r.html {
                 Some(html) => RoomMessageEventContent::text_html(&r.body, html),
@@ -1165,6 +1757,7 @@ impl Holder {
                 room: room.to_string(),
                 event_id: event_id.to_string(),
                 reason: audit::MISSING.to_string(),
+                sender: None,
             })
             .await?;
         self.store.set(&key, "1")
@@ -1192,6 +1785,9 @@ impl Holder {
         let Some(room) = self.client.get_room(&room_id) else {
             return Ok(());
         };
+        if self.not_for(&room_id, session) {
+            return Ok(());
+        }
         let raw = match self
             .client
             .send(get_room_event::v3::Request::new(
@@ -1206,6 +1802,7 @@ impl Holder {
                 return Ok(());
             }
         };
+        let sender = self.not_the_owner(&raw);
         match self.examine(&room, &raw, &id).await? {
             Verdict::Deliver {
                 device,
@@ -1221,6 +1818,7 @@ impl Holder {
                     waiting: 0,
                     file,
                     vote,
+                    peer: None,
                 };
                 self.earlier_first(&room_id, &raw, &id, session).await?;
                 self.deliver(&room, &raw, &id, what, session).await?;
@@ -1228,16 +1826,41 @@ impl Holder {
                     .set_examined(&h.room, &h.event_id, "delivered", now())?;
                 self.let_go(&h.event_id)
             }
+            Verdict::DeliverPeer {
+                peer,
+                device,
+                content,
+                ts,
+            } => {
+                let what = Delivery {
+                    device,
+                    content,
+                    ts,
+                    waiting: 0,
+                    file: None,
+                    vote: None,
+                    peer: Some(peer),
+                };
+                self.earlier_first(&room_id, &raw, &id, session).await?;
+                self.deliver(&room, &raw, &id, what, session).await?;
+                self.let_go(&h.event_id)
+            }
+            // A held event is a message, and never a change of membership.
+            Verdict::OwnerLeft => self.let_go(&h.event_id),
             Verdict::Refuse(reason) => {
                 self.refuse(&room_id, &raw, &id, &reason, session).await?;
-                self.store
-                    .set_examined(&h.room, &h.event_id, "refused", now())?;
+                if sender.is_none() {
+                    self.store
+                        .set_examined(&h.room, &h.event_id, "refused", now())?;
+                }
                 self.let_go(&h.event_id)
             }
             Verdict::Skip(reason) => {
                 log(format!("skipped {id}: {reason}"));
-                self.store
-                    .set_examined(&h.room, &h.event_id, "skipped", now())?;
+                if sender.is_none() {
+                    self.store
+                        .set_examined(&h.room, &h.event_id, "skipped", now())?;
+                }
                 self.let_go(&h.event_id)
             }
             Verdict::Hold(reason) => {
@@ -1245,11 +1868,13 @@ impl Holder {
                 if age > self.cfg.give_up {
                     log(format!("lost {id}: {reason}"));
                     self.remember(&raw, &id)?;
-                    self.store
-                        .set_examined(&h.room, &h.event_id, "lost", now())?;
+                    if sender.is_none() {
+                        self.store
+                            .set_examined(&h.room, &h.event_id, "lost", now())?;
+                    }
                     self.let_go(&h.event_id)?;
                     return self
-                        .tell("lost", &h.room, &h.event_id, &reason, session)
+                        .tell("lost", &h.room, &h.event_id, &reason, sender, session)
                         .await;
                 }
                 if reason != h.reason {
@@ -1261,7 +1886,7 @@ impl Holder {
                 if age >= self.cfg.hold_alert && !h.told {
                     self.store.set_told(&h.event_id)?;
                     return self
-                        .tell("held", &h.room, &h.event_id, &reason, session)
+                        .tell("held", &h.room, &h.event_id, &reason, sender, session)
                         .await;
                 }
                 Ok(())
@@ -1304,24 +1929,47 @@ fn place_in_session(raw: &Raw<AnyTimelineEvent>) -> Option<(String, u32)> {
 
 /// A notice as the bridge is given it.
 fn report(n: StoredNotice) -> FromKeyholder {
-    let (room, event_id, reason) = (n.room, n.event_id, n.reason);
+    let (room, event_id, reason, sender) = (n.room, n.event_id, n.reason, n.sender);
     match n.kind.as_str() {
         "held" => FromKeyholder::Held {
             room,
             event_id,
             reason,
+            sender,
         },
         "lost" => FromKeyholder::Lost {
             room,
             event_id,
             reason,
+            sender,
         },
         _ => FromKeyholder::Refused {
             room,
             event_id,
             reason,
+            sender,
         },
     }
+}
+
+/// The most invitations that are written down for the terminal.
+const MAX_INVITED: usize = 50;
+
+/// Why nothing passes in a room that has changed.
+fn changed_reason(changes: &str) -> String {
+    format!("the room has changed ({changes}); the owner must accept the change at the terminal")
+}
+
+/// Why nothing passes between agents, and nothing is said, in a room shared
+/// between agents that the owner is not in.
+const OWNER_AWAY: &str = "the owner is not a member of the room, and agents say nothing to each \
+                          other without the owner there";
+
+/// Where a message to other agents names the owner's message that opened
+/// its exchange, inside the encryption. Every key holder on a machine has
+/// the same name, which the service unit gives it.
+fn exchange_key() -> String {
+    format!("{}.exchange", program_name())
 }
 
 /// Whether a send first tried at `first_tried` may be sent now: the

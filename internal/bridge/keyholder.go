@@ -18,7 +18,8 @@ type KeyHolder struct {
 	conn    *khproto.Conn
 	raw     net.Conn
 	Welcome *khproto.Welcome
-	// Events carries messages and held, lost and refused reports.
+	// Events carries messages, word that the owner has left a shared room,
+	// and held, lost and refused reports.
 	Events chan any
 
 	mu      sync.Mutex
@@ -124,7 +125,7 @@ func (k *KeyHolder) read() {
 			continue
 		}
 		switch m := msg.(type) {
-		case *khproto.Message, *khproto.Held, *khproto.Lost, *khproto.Refused:
+		case *khproto.Message, *khproto.OwnerLeft, *khproto.Held, *khproto.Lost, *khproto.Refused:
 			k.mu.Lock()
 			k.queue = append(k.queue, m)
 			k.mu.Unlock()

@@ -27,6 +27,10 @@ type (
 	Hello struct {
 		Type     string `json:"type"`
 		Versions []int  `json:"versions"`
+		// Shared says that the bridge handles rooms shared between agents.
+		// Only such a bridge is given another agent's message, or anything
+		// of such a room.
+		Shared bool `json:"shared,omitempty"`
 	}
 	Ack struct {
 		Type    string `json:"type"`
@@ -39,6 +43,13 @@ type (
 		Body     string `json:"body"`
 		HTML     string `json:"html,omitempty"`
 		Replaces string `json:"replaces,omitempty"`
+		// Mentions are the other agents the message addresses, by their
+		// Matrix ids, in a room shared between agents, and Exchange the
+		// owner's message that opened the exchange it belongs to. The key
+		// holder writes the message's mentions from them; none are ever
+		// read from the text.
+		Mentions []string `json:"mentions,omitempty"`
+		Exchange string   `json:"exchange,omitempty"`
 	}
 	GetStatus struct {
 		Type    string `json:"type"`
@@ -90,6 +101,9 @@ type (
 		UserID   string `json:"user_id"`
 		DeviceID string `json:"device_id"`
 		Owner    string `json:"owner"`
+		// Shared is set in answer to a bridge that handles rooms shared
+		// between agents: the key holder does too.
+		Shared bool `json:"shared,omitempty"`
 	}
 	Message struct {
 		Type    string          `json:"type"`
@@ -112,6 +126,24 @@ type (
 		// choices made, read from inside the encryption. The content is
 		// then the vote's.
 		Vote []string `json:"vote,omitempty"`
+		// Peer is set when the message comes from another of the owner's
+		// agents, in a room shared between agents, and not from the owner:
+		// it is never a command or an answer. Exchange is then the owner's
+		// message that opened the exchange it belongs to, as the sending
+		// agent's bridge named it.
+		Peer bool `json:"peer,omitempty"`
+		// Shared is set on every message from a room that the agent shares
+		// with others, by the key holder's own list: a bridge whose list
+		// does not have the room must not take it for the agent's own.
+		Shared   bool   `json:"shared,omitempty"`
+		Exchange string `json:"exchange,omitempty"`
+	}
+	// OwnerLeft says that the owner is no longer a joined member of a room
+	// shared between agents. It is acknowledged as a message is.
+	OwnerLeft struct {
+		Type    string `json:"type"`
+		Room    string `json:"room"`
+		EventID string `json:"event_id"`
 	}
 	// File is a file the key holder has left for the bridge.
 	File struct {
@@ -123,18 +155,27 @@ type (
 		Room    string `json:"room"`
 		EventID string `json:"event_id"`
 		Reason  string `json:"reason"`
+		// Sender is who sent the message, when it was another agent and
+		// not the owner.
+		Sender string `json:"sender,omitempty"`
 	}
 	Lost struct {
 		Type    string `json:"type"`
 		Room    string `json:"room"`
 		EventID string `json:"event_id"`
 		Reason  string `json:"reason"`
+		// Sender is who sent the message, when it was another agent and
+		// not the owner.
+		Sender string `json:"sender,omitempty"`
 	}
 	Refused struct {
 		Type    string `json:"type"`
 		Room    string `json:"room"`
 		EventID string `json:"event_id"`
 		Reason  string `json:"reason"`
+		// Sender is who sent the message, when it was another agent and
+		// not the owner.
+		Sender string `json:"sender,omitempty"`
 	}
 	Sent struct {
 		Type    string `json:"type"`
@@ -182,7 +223,8 @@ var Types = map[string]reflect.Type{
 	"send_file": reflect.TypeFor[SendFile](), "send_poll": reflect.TypeFor[SendPoll](),
 	"end_poll": reflect.TypeFor[EndPoll](),
 	"welcome":  reflect.TypeFor[Welcome](), "message": reflect.TypeFor[Message](),
-	"held": reflect.TypeFor[Held](), "lost": reflect.TypeFor[Lost](),
+	"owner_left": reflect.TypeFor[OwnerLeft](),
+	"held":       reflect.TypeFor[Held](), "lost": reflect.TypeFor[Lost](),
 	"refused": reflect.TypeFor[Refused](), "sent": reflect.TypeFor[Sent](),
 	"send_failed": reflect.TypeFor[SendFailed](), "status": reflect.TypeFor[Status](),
 	"error": reflect.TypeFor[Error](),
@@ -317,8 +359,9 @@ func withType(msg any) any {
 }
 
 // Handshake sends hello and returns the key holder's welcome, or its error.
+// The hello says that this bridge handles rooms shared between agents.
 func Handshake(c *Conn) (*Welcome, error) {
-	if err := c.Write(Hello{Versions: []int{Version}}); err != nil {
+	if err := c.Write(Hello{Versions: []int{Version}, Shared: true}); err != nil {
 		return nil, err
 	}
 	msg, err := c.Read()

@@ -105,10 +105,18 @@ func (l *limitedWriter) Write(p []byte) (int, error) {
 // shellQuote quotes a value for a POSIX shell.
 func shellQuote(v string) string { return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'" }
 
-// writeSecrets writes the box's granted variables and logins into its
-// secrets folder, dir, and returns a warning for each grant it could not
-// give. Nothing it returns or logs contains a value.
-func writeSecrets(dir string, o box.Owner, all []grants.Grant) ([]string, error) {
+// boxSecretFiles are what a box's secrets folder holds of its grants: the
+// lines of the file of variables, and the files in its folders aws and gcp.
+// A warning is there for each grant that could not be given, and has no
+// value in it.
+type boxSecretFiles struct {
+	env      []string
+	files    map[string]map[string][]byte
+	warnings []string
+}
+
+// readSecrets reads the granted variables and logins. It writes nothing.
+func readSecrets(o box.Owner, all []grants.Grant) boxSecretFiles {
 	var warnings []string
 	env := []string{"# Written by " + name.Command() + " from the agent's grants; loaded by its shells."}
 	var awsConfig, awsCreds []string
@@ -163,6 +171,15 @@ func writeSecrets(dir string, o box.Owner, all []grants.Grant) ([]string, error)
 	if len(awsConfig)+len(awsCreds) == 0 {
 		files["aws"] = nil
 	}
+	return boxSecretFiles{env, files, warnings}
+}
+
+// writeSecrets writes the box's granted variables and logins into its
+// secrets folder, dir, and returns a warning for each grant it could not
+// give. Nothing it returns or logs contains a value.
+func writeSecrets(dir string, o box.Owner, all []grants.Grant) ([]string, error) {
+	read := readSecrets(o, all)
+	env, files, warnings := read.env, read.files, read.warnings
 	// Replace the files in the folders, never the folders, which a running
 	// box has bound.
 	for sub, contents := range files {
@@ -284,6 +301,19 @@ func (s *Server) grantBinds(agent string, o box.Owner, all []grants.Grant) ([]bo
 // grantBind is what one such grant binds into an agent's box, or why it
 // cannot; ok is false for a grant of another kind.
 func (s *Server) grantBind(agent string, o box.Owner, g grants.Grant) (b box.Bind, ok bool, err error) {
+	if b, ok, err = s.grantSource(o, g); !ok || err != nil {
+		return b, ok, err
+	}
+	if g.Kind == "glab" {
+		b.Source, b.ReadOnly = s.glabCopy(agent), false
+		err = s.copyGlab(b.Source, o)
+	}
+	return b, true, err
+}
+
+// grantSource is what of the owner's such a grant names, which grantBind
+// binds, or for glab copies. It writes nothing.
+func (s *Server) grantSource(o box.Owner, g grants.Grant) (b box.Bind, ok bool, err error) {
 	switch g.Kind {
 	case "token":
 		b.Source, b.ReadOnly = tokenPath(o.Home, g.Value), true
@@ -296,11 +326,7 @@ func (s *Server) grantBind(agent string, o box.Owner, g grants.Grant) (b box.Bin
 	if _, err := os.Stat(b.Source); err != nil {
 		return b, true, fmt.Errorf("%s does not exist", b.Source)
 	}
-	if g.Kind == "glab" {
-		b.Source, b.ReadOnly = s.glabCopy(agent), false
-		err = s.copyGlab(b.Source, o)
-	}
-	return b, true, err
+	return b, true, nil
 }
 
 // glabCopy is the folder of an agent's own copy of glab's settings. glab
@@ -361,11 +387,8 @@ func homeFolders(root string, o box.Owner) error {
 
 // applySecretsLive rewrites a running box's granted variables, or binds or
 // unbinds a granted file, and reports whether the change is live.
-func (s *Server) applySecretsLive(ctx context.Context, agent string, g grants.Grant, add bool) (bool, []string) {
+func (s *Server) applySecretsLive(ctx context.Context, d *deeds, agent string, all []grants.Grant, g grants.Grant, add bool) (bool, []string) {
 	machine := name.Machine(agent)
-	if running, _ := s.Engine.Running(ctx, machine); !running {
-		return false, nil
-	}
 	a, err := s.readAgent(agent)
 	if err != nil {
 		return false, nil
@@ -380,15 +403,24 @@ func (s *Server) applySecretsLive(ctx context.Context, agent string, g grants.Gr
 		if dir, ok := toolDirs[g.Kind]; ok {
 			target = filepath.Join(o.Home, dir)
 		}
+		if d.looking() {
+			return true, nil
+		}
 		if err := s.Engine.Unbind(ctx, machine, target); err != nil {
 			log.Printf("removing %s from the running box of %s: %v", g, agent, err)
 			return false, nil
 		}
 		return true, nil
 	}
-	if b, ok, err := s.grantBind(agent, o, g); ok {
+	if b, ok, err := s.grantSource(o, g); ok {
+		if err == nil && !d.looking() {
+			b, _, err = s.grantBind(agent, o, g)
+		}
 		if err != nil {
 			return false, []string{fmt.Sprintf("%v; put that right, then restart the agent", err)}
+		}
+		if d.looking() {
+			return true, nil
 		}
 		if err := s.Engine.Bind(ctx, machine, b.Source, b.Target, b.ReadOnly); err != nil {
 			log.Printf("applying %s to the running box of %s: %v", g, agent, err)
@@ -396,12 +428,10 @@ func (s *Server) applySecretsLive(ctx context.Context, agent string, g grants.Gr
 		}
 		return true, nil
 	}
-	all, err := s.record(agent).Read()
-	if err != nil {
-		return false, nil
-	}
-	warnings, err := writeSecrets(filepath.Join(s.RunDir, "boxes", agent, "secrets"), o, all)
-	if err == nil {
+	var warnings []string
+	if d.looking() {
+		warnings = readSecrets(o, all).warnings
+	} else if warnings, err = writeSecrets(filepath.Join(s.RunDir, "boxes", agent, "secrets"), o, all); err == nil {
 		err = s.writeLeakCheck(agent, o, all)
 	}
 	if err != nil {
@@ -487,13 +517,37 @@ func writeSSHDir(dir string, o box.Owner, all []grants.Grant, signingPub string)
 	for _, e := range old {
 		os.RemoveAll(filepath.Join(dir, e.Name()))
 	}
-	home := filepath.Join(o.Home, ".ssh")
-	if b, err := readAsOwner(o, filepath.Join(home, "known_hosts")); err == nil {
-		if err := replaceFor(filepath.Join(dir, "known_hosts"), b, o.GID); err != nil {
+	files, warnings := readSSH(o, all)
+	for rel, b := range files {
+		if sub := filepath.Dir(rel); sub != "." {
+			if err := os.MkdirAll(filepath.Join(dir, sub), 0o750); err != nil {
+				return nil, err
+			}
+			ownedBy(filepath.Join(dir, sub), 0, o.GID, 0o750)
+		}
+		if err := replaceFor(filepath.Join(dir, rel), b, o.GID); err != nil {
 			return nil, err
 		}
 	}
-	var warnings []string
+	// The agent's own signing key's public half, which git is told to sign
+	// with; its ssh filter holds the private half.
+	if signingPub != "" {
+		if err := replaceFor(filepath.Join(dir, signingPubName), []byte(signingPub), o.GID); err != nil {
+			return nil, err
+		}
+	}
+	return warnings, nil
+}
+
+// readSSH reads what the box's ~/.ssh holds of the owner's, by each file's
+// path there, with a warning for each granted key not found. It writes
+// nothing.
+func readSSH(o box.Owner, all []grants.Grant) (files map[string][]byte, warnings []string) {
+	files = map[string][]byte{}
+	home := filepath.Join(o.Home, ".ssh")
+	if b, err := readAsOwner(o, filepath.Join(home, "known_hosts")); err == nil {
+		files["known_hosts"] = b
+	}
 	keep := map[string]bool{}
 	for _, g := range all {
 		if g.Kind != "ssh-key" {
@@ -510,30 +564,13 @@ func writeSSHDir(dir string, o box.Owner, all []grants.Grant, signingPub string)
 			warnings = append(warnings, fmt.Sprintf("the ssh key %s: %v", g.Value, err))
 			continue
 		}
-		if sub := filepath.Dir(rel); sub != "." {
-			if err := os.MkdirAll(filepath.Join(dir, sub), 0o750); err != nil {
-				return nil, err
-			}
-			ownedBy(filepath.Join(dir, sub), 0, o.GID, 0o750)
-		}
-		if err := replaceFor(filepath.Join(dir, rel), b, o.GID); err != nil {
-			return nil, err
-		}
+		files[rel] = b
 		keep[strings.TrimSuffix(filepath.Base(pub), ".pub")] = true
 	}
 	if b, err := readAsOwner(o, filepath.Join(home, "config")); err == nil {
-		if err := replaceFor(filepath.Join(dir, "config"), []byte(filterSSHConfig(string(b), keep)), o.GID); err != nil {
-			return nil, err
-		}
+		files["config"] = []byte(filterSSHConfig(string(b), keep))
 	}
-	// The agent's own signing key's public half, which git is told to sign
-	// with; its ssh filter holds the private half.
-	if signingPub != "" {
-		if err := replaceFor(filepath.Join(dir, signingPubName), []byte(signingPub), o.GID); err != nil {
-			return nil, err
-		}
-	}
-	return warnings, nil
+	return files, warnings
 }
 
 // signingPubName is the agent's own signing key's public half in the box's

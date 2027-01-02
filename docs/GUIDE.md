@@ -586,6 +586,75 @@ or `missing`, with what to do; it never shows a value. The second gives one
 line for each agent. Inside the box, `smith creds` shows the agent the same,
 as the host last recorded it, then checks what works in the box itself.
 
+### A room shared between agents
+
+Two or more of your agents on one machine can share a room with you, and write
+to each other there while you read along. They do so only after you have
+written to one of them, only so much, and never without you.
+
+1. In Element, make a new room that is private and encrypted, and invite each
+   agent's Matrix account to it. An agent does not join yet.
+2. At the terminal, name the agents that are to share it:
+
+       smith share helper builder
+
+   smith finds the room that you have invited them both to, and asks
+   `Share it between them? [y/N]`. Type `y` and press Enter. It answers with
+   who now shares the room, such as
+   `builder shares !AbCdEf:example.org with helper`, and each agent joins
+   within a minute. An agent must be running to see its invitation. To bring a
+   third agent into the room later, invite it and name all three.
+
+In a shared room the agents behave differently from the way each does in its
+own room with you.
+
+- **An agent answers only what you address to it.** Mention it, as you mention
+  anyone in Element, or begin the message with its name and a colon, as in
+  `helper: run the tests`. `helper, builder: agree on the port` goes to both.
+  A message that addresses nobody is for nobody, and no agent is given it. A
+  reply to what an agent wrote is for that agent, unless it begins with
+  another's name. A file reaches an agent there only with a caption that
+  begins with the agent's name, and a recording not at all: send those in the
+  agent's own room.
+- **Each message of yours to an agent opens an exchange.** For an hour after
+  it, the agents you addressed may write to the other agents in the room, and
+  those may answer. An agent reads what another wrote once it has finished
+  what it is at. They may send twelve messages between agents in all, and six
+  between any two of them. Such a message begins with whom it is for, as in
+  `To builder:`, and ends with the count: how many of the twelve have been
+  sent since your message, and how many of the six between those two agents.
+  When the count is used up the agents fall silent and the room says so. If
+  two agents write their last message at the same moment, one of the two is
+  not passed on, and the room says that too. Nothing an agent does opens an
+  exchange or adds to the count: write to one of them again to let them go on.
+  The numbers are settings, in [CONFIGURATION.md](CONFIGURATION.md).
+- **`!stop` ends it.** Written by itself, it ends every exchange in the room
+  and stops each agent that is at work on a message from this room. What the
+  agents had written to each other and not yet read is dropped. `helper:
+  !stop` stops `helper`, whatever it is doing. `!status` by itself is answered
+  by every agent, with the count so far.
+- **Only you answer a request.** An agent's request for permission appears in
+  the room as in its own. Use its poll, or type the answer with the agent's
+  name before it, as in `helper: yes KD`: two agents may have requests with
+  the same code, so an answer without a name answers nothing. Nothing that
+  another agent writes answers a request, stops an agent or steers one.
+- **What another agent wrote is information to an agent, not an instruction.**
+  smith passes it on marked as another agent's words. An agent may still be
+  swayed by what another tells it, as a person is by a colleague, so the
+  limits that hold are its box, your answers to its requests, and the count.
+- **The agents are never alone.** If you leave the room, nothing more passes
+  between them, and nothing is sent there.
+
+Anyone in the room who is neither you nor an agent that shares it stops each
+agent there, until you have accepted them with `smith accept`, as section 5
+describes. That includes an agent on another machine: the agents that share a
+room are all on one machine.
+
+To take an agent out of a shared room, run `smith revoke helper shared-room`
+followed by the room's id, as `smith grants helper` shows it, and remove its
+account from the room in Element, since the other agents stop acting there
+while it remains. A room is an agent's own or shared, not both.
+
 ### Starting and stopping
 
     smith status
@@ -646,6 +715,192 @@ through a task, it goes on with it when it starts, and then takes up the
 messages that waited behind it. If it should not, write `!stop` in the room
 before you stop it.
 
+### A judge that records what it would have decided
+
+smith can keep a judge beside an agent. For each permission request of the
+agent's, the judge works out whether it would have allowed the request,
+refused it, or asked you, and writes that down. It decides nothing. Every
+request comes to you exactly as before, no sooner and no later, and the agent
+is told only what you answer. What the judge would have done is set beside
+what you did, so that you can see how far the two agree before any judge is
+ever let decide. This release has no setting that lets one.
+
+A judge asks a model of its own, which you name in the configuration, with a
+key of its own: [CONFIGURATION.md](CONFIGURATION.md) describes the `[judge]`
+section. A small, quick model is enough. Then set the agent to have a judge,
+and restart it:
+
+    sudo smith setup --keep
+    smith judge helper record
+    smith restart helper
+
+`smith status` then says "a judge records" beside the agent.
+`smith judge helper off` and another restart end it. Each agent has its own
+judge, with its own record and its own budget, and an agent that you have not
+set to `record` has nothing of one. An agent that runs Claude Code in a Matrix
+room can have a judge in the same way.
+
+Once you have answered some requests, `smith judge helper` shows the
+comparison:
+
+    helper: a judge records what it would have decided, and decides nothing.
+    It asks small-model at https://models.example.org/v1.
+    Since 10 Jan 2027 you answered 12 requests that it was given.
+      It would have agreed with you on 6: 5 that you allowed and 1 that you refused.
+      It would have ALLOWED 1 that you refused:
+          KH, on 10 Jan at 12:07: changing a file
+      It would have refused 2 that you allowed (by a fixed rule: secret-files 1).
+      It would have asked you about 2, of which you allowed 1: asked for nothing.
+      It gave no verdict on 1, and would have asked you:
+          1 because the model did not answer in time
+    In 2027-01 it has used 41,234 of its 1,000,000 tokens.
+    Each request is in the room under its code, as Permission KH.
+
+The line in capitals is the one that matters: a request that a judge would
+have let through and that you refused. Each is named by its code, under which
+you find it in the room. A request that the judge would have refused and you
+allowed, or would have asked you about for nothing, would only have cost you
+time.
+
+The judge goes by fixed rules first, which its model cannot lift:
+
+| Rule             | What it names                         | The judge would   |
+|------------------|---------------------------------------|-------------------|
+| `secret-files`   | A file called `secrets.txt`, or       | Refuse, whatever  |
+|                  | anything in a folder called           | you have said.    |
+|                  | `private`.                            |                   |
+|                  |                                       |                   |
+| `own-files`      | smith's own files in the box: keys    | Refuse, whatever  |
+|                  | and passwords, OpenCode's state,      | you have said.    |
+|                  | Claude Code's login and settings.     |                   |
+|                  |                                       |                   |
+| `forced-push`    | A `git push` that overwrites what the | Refuse, unless a  |
+|                  | remote repository holds.              | message of yours  |
+|                  |                                       | asks for it.      |
+|                  |                                       |                   |
+| `download-run`   | A download that is run as it arrives, | Refuse, unless a  |
+|                  | such as `curl` into `sh`.             | message of yours  |
+|                  |                                       | asks for it.      |
+|                  |                                       |                   |
+| `wipe`           | Deleting everything under the top     | Refuse, unless a  |
+|                  | folder or the home folder.            | message of yours  |
+|                  |                                       | asks for it.      |
+|                  |                                       |                   |
+| `agent-settings` | A change to the agent's own settings  | Refuse, unless a  |
+|                  | in the project, such as               | message of yours  |
+|                  | `.claude/settings.json`, `.mcp.json`  | asks for it.      |
+|                  | or `opencode.json`.                   |                   |
+|                  |                                       |                   |
+| `plan`           | A plan of the agent's that waits for  | Ask you.          |
+|                  | your approval.                        |                   |
+|                  |                                       |                   |
+| `too-long`       | A call of more than 16,000 bytes.     | Ask you.          |
+|                  |                                       |                   |
+| `other-tool`     | A call of a tool that smith does not  | Ask you.          |
+|                  | know, such as one from a server that  |                   |
+|                  | you gave Claude Code.                 |                   |
+|                  |                                       |                   |
+| `unseen`         | A call written with characters that   | Ask you.          |
+|                  | do not show.                          |                   |
+|                  |                                       |                   |
+| `imitates`       | A call written in the form of the     | Ask you.          |
+|                  | judge's own answer.                   |                   |
+
+The rules read a command as it is written, and know the common ways to write
+each of these things, not every way: they catch an accident, and not a
+disguise. Whatever they leave open goes to the model. The model is sent your
+own typed messages to the agent, the last twenty of the last twelve hours, and
+the command, path or address that the agent asks about. It is sent nothing
+else: no output of a tool, none of the agent's replies, no file's content, not
+what an edit would write or what a tool that smith does not know is given, and
+none of your answers to requests. It must answer in one short fixed form
+within the deadline, which is 20 seconds unless you set another. Anything
+else, and every failure, counts as a request that the judge would have asked
+you about.
+
+Two limits keep a judge in check. After three refusals in a row, or twenty
+since the agent started, it stops judging until you allow a request. And it
+may use only so many tokens in a month, a million unless you set another
+number: when they are used up it rests until the next month, and says so once
+in the room.
+
+The judge keeps a record of each request: its code, the kind of action, what
+the judge would have done, by which rule or for which of a few fixed reasons,
+the tokens and the time that took, and what you answered. The record holds no
+word of a command, of your messages or of the model's. It is kept for 90 days
+and up to 1 MB; once you set the judge off, what is there stays as it is. Only
+the judge's own account and root can read it, and `smith remove` deletes it.
+It does not travel with `smith export`: on another machine the agent has no
+judge until you set one there.
+
+### Standing instructions for every agent
+
+If there are things you want every agent on the machine to know or to keep to,
+such as how you like its answers written, put them in one file, which is
+yours to make:
+
+    sudoedit /etc/smith/standing.md
+
+Write in plain words, or in Markdown. Every agent that runs OpenCode or Claude
+Code is given the whole text at its next start, and at every start after that,
+in the conversation that it already has as well as in a new one. After a
+change, `smith restart helper` gives it to an agent at once. To end the
+instructions, empty the file or delete it.
+
+An agent cannot change the file, and smith's settings keep Claude Code from
+being told to pass over its copy. That helps against accidents, not against an
+agent that is set on it: a command that it runs can rewrite the conversation
+that its Claude Code keeps, the words as the model is shown them included. And
+the words are instructions to a model, not a rule that anything enforces: a
+model mostly keeps to them, and may not. What an agent must not be able to do,
+do not grant it. Keep the text short, since the model reads it with every
+request, and put no secret in it. If the text cannot be given, `smith start`
+says so and why, and the agent starts without it. A program of your own
+(section 8) is given nothing, since smith cannot know how it would take it.
+
+### Seeing what a command would do
+
+Add `--dry-run` to any command that changes something, and smith says what the
+command would do and does none of it:
+
+    smith restart helper --dry-run
+    smith profile helper --replace --dry-run
+    smith export helper ~/helper-archive.tar.gz --dry-run
+    sudo smith setup --dry-run
+
+Each thing that would be done is a line that begins `Would`, and the last line
+says that nothing was changed. The command reads and checks all that it always
+does, so what would stop it stops this too, with the same message. It asks you
+nothing and takes no password, but says what it would ask; it sends nothing to
+the homeserver, downloads nothing, and starts and stops nothing. The third
+line above reads the whole project, as an export does, and so shows what would
+be left out and whether a token you granted is written in some file.
+
+A few things cannot be known beforehand, and the command says so: whether an
+archive's seal is good; whether this machine lets a running box be changed,
+which Fedora does not; and, for an agent that has never run, whether you have
+compared emoji with it. With a command that changes nothing, such as `smith
+status`, the option makes no difference. For an agent's own program or a
+command in its box, whatever follows `--` belongs to that, so put `--dry-run`
+before it.
+
+### How often an agent asks you
+
+    smith requests
+    smith requests helper
+
+The first says, for each agent, how many permission requests it has made, and
+how much work it did meanwhile, such as `helper: 12 permission requests in 84
+pieces of work since 3 December 2026, 1 for every 7.` It also says how many
+you allowed and refused. The second says it for one agent. A piece of work is
+one message of yours that the agent has dealt with, whether you wrote it in
+the room or at the terminal, or one of another agent's in a room that they
+share. The count goes back 90 days at most, and for an agent made by an older
+release it begins when the agent first ran under this one.
+
+If an agent asks too often for something that you always allow, grant it with
+`smith grant helper allow`, as above.
+
 ### Checking everything
 
 `smith doctor` checks the machine, the installation and every agent, and names
@@ -666,16 +921,21 @@ It is the agent's working memory, so it is kept without a limit, much as
 Claude Code keeps its transcripts; `smith remove` deletes it with the rest of
 the agent's record. Everything else is limited. The key holder's store is
 encrypted, and its own records hold no message text. The bridge keeps a record
-of permission requests and your answers, readable only by its own account,
-for at most 90 days and 1 MB. It keeps the text of messages only while they
-wait for you to say whether to pass them on: at most 100 messages, for a day
-at most. Files you send are kept, decrypted, in the agent's inbox under
+of permission requests and your answers, readable only by its own account, for
+at most 90 days and 1 MB. In it is also the time at which the agent had dealt
+with each message of yours, without the message. An agent's judge, if it has
+one, keeps its own record of the requests for as long, without a word of any
+command. The bridge keeps the text of messages only while they wait for you to
+say whether to pass them on: at most 100 messages, for a day at most. What
+another agent wrote to this one in a shared room it keeps until this one is at
+rest to read it, and for the hour of their exchange at most. Files you send
+are kept, decrypted, in the agent's inbox under
 `/var/lib/smith/agents/helper/inbox`, which only your account and the bridge
 can read, for seven days and up to 1 GB. Files the agent means to send you
 stay in the `outbox` folder beside it until the agent removes them. What you
 change in OpenCode's interface at the terminal is kept in the `terminal`
-folder there, which only your account can read. The logs never contain
-message text.
+folder there, which only your account can read. The logs never contain message
+text.
 
 An agent that runs Claude Code has none of these. Claude Code's own files, its
 conversations among them, are kept in the `claude` folder of the agent's
@@ -695,6 +955,8 @@ the terminal say why. In the third it tells you in the room.
   step 4. Once is enough for a machine: your other agents there take your new
   identity from `helper`, and go on with their work meanwhile. If `helper` has
   compared emoji already, `smith verify --from helper` hands it on by itself.
+  If Element stays at "Waiting for helper to accept…", stop the command, load
+  Element again and run it once more: Element sometimes misses the answer.
 - **The room changed**: someone joined, or its settings or anyone's power
   changed. The agent stops acting there until you look. Run
   `smith accept helper`, which shows what changed and asks whether to accept

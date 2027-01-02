@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,6 +71,8 @@ type serverOptions struct {
 	workFiles          map[string]string  // files to create in the work folder
 	settings           *opencode.Settings // a real endpoint instead of the stand-in
 	env                []string           // more of OpenCode's environment
+	root               string             // its folders, if not new ones
+	instructions       []string           // files of instructions
 }
 
 func startServer(t *testing.T, cleanup func(func()), opts serverOptions) *server {
@@ -79,11 +82,14 @@ func startServer(t *testing.T, cleanup func(func()), opts serverOptions) *server
 	ms := httptest.NewServer(model)
 	cleanup(ms.Close)
 
-	root, err := os.MkdirTemp("", "opencode-contract-")
-	if err != nil {
-		t.Fatal(err)
+	root := opts.root
+	if root == "" {
+		var err error
+		if root, err = os.MkdirTemp("", "opencode-contract-"); err != nil {
+			t.Fatal(err)
+		}
+		cleanup(func() { os.RemoveAll(root) })
 	}
-	cleanup(func() { os.RemoveAll(root) })
 	dir := func(parts ...string) string {
 		p := filepath.Join(append([]string{root}, parts...)...)
 		if err := os.MkdirAll(p, 0o755); err != nil {
@@ -92,7 +98,7 @@ func startServer(t *testing.T, cleanup func(func()), opts serverOptions) *server
 		return p
 	}
 	confDir := dir("config", "opencode")
-	use := opencode.Settings{BaseURL: ms.URL + "/v1", APIKey: "none", Model: "test-model"}
+	use := opencode.Settings{BaseURL: ms.URL + "/v1", APIKey: "none", Model: "test-model", Instructions: opts.instructions}
 	if opts.settings != nil {
 		use = *opts.settings
 	}
@@ -100,6 +106,7 @@ func startServer(t *testing.T, cleanup func(func()), opts serverOptions) *server
 	if err != nil {
 		t.Fatal(err)
 	}
+	os.Remove(filepath.Join(confDir, "opencode.jsonc")) // an earlier start's
 	if err := os.WriteFile(filepath.Join(confDir, "opencode.jsonc"), settings, 0o444); err != nil {
 		t.Fatal(err)
 	}
@@ -801,6 +808,48 @@ func TestProjectConfigInTheWorkFolderIsIgnored(t *testing.T) {
 				t.Fatalf("reply %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+// The owner's standing instructions are a file that OpenCode is told of in
+// its settings. The real OpenCode gives its model the whole file with every
+// request. A conversation that goes on after a restart is told that the
+// instructions have changed, and is given the file as it then is: release
+// 2.2.6 keeps what it began with, and puts the change after it.
+func TestStandingInstructionsReachTheModelAtEveryStart(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "standing.md")
+	sid := ""
+	for i, words := range []string{"Always mention heliotrope.", "Always mention vermilion."} {
+		if err := os.WriteFile(file, []byte("# The owner's standing instructions\n\n"+words+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var stop []func()
+		s := startServer(t, func(f func()) { stop = append(stop, f) }, serverOptions{root: root, instructions: []string{file}})
+		func() {
+			defer func() {
+				for _, f := range slices.Backward(stop) {
+					f()
+				}
+			}()
+			s.model.SetScript(standin.Script{Fallback: "Done."})
+			if sid == "" {
+				sid = newSession(t, s, nil)
+			}
+			if err := s.c.Prompt(ctxFor(t), sid, opencode.Prompt{ID: newID(t, "msg"), Text: "hello"}); err != nil {
+				t.Fatal(err)
+			}
+			waitTurns(t, s, sid, i+1)
+			requests := s.model.Requests()
+			if len(requests) == 0 {
+				t.Fatal("the model was asked nothing")
+			}
+			last := string(requests[len(requests)-1])
+			was, now := strings.LastIndex(last, "heliotrope"), strings.LastIndex(last, "vermilion")
+			if i == 0 && (was < 0 || now >= 0) || i == 1 && (now < was || !strings.Contains(last, "The instructions changed")) {
+				t.Errorf("start %d, with the words %q: the model was sent\n%s", i+1, words, last)
+			}
+		}()
 	}
 }
 

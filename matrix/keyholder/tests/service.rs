@@ -30,7 +30,7 @@ async fn a_second_copy_is_refused_and_a_second_bridge_told_busy() -> anyhow::Res
     };
     let (s, mut kh) = setup(&url, &url, &[]).await?;
     assert_eq!(s.kh.run_expecting_exit().await?, 75);
-    let second = Bridge::connect(&s.kh.socket()).await;
+    let second = Bridge::connect(&s.kh.socket(), false).await;
     let err = second
         .err()
         .expect("a second bridge was accepted")

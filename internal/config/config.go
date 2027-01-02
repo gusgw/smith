@@ -15,6 +15,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"smith/internal/name"
 	"smith/internal/restrict"
 )
 
@@ -27,8 +28,37 @@ type Config struct {
 	Model      Model    `toml:"model"`
 	OpenCode   OpenCode `toml:"opencode"`
 	Backlog    Backlog  `toml:"backlog"`
+	Shared     Shared   `toml:"shared"`
 	Files      Files    `toml:"files"`
 	Speech     Speech   `toml:"speech"`
+	Judge      Judge    `toml:"judge"`
+}
+
+// Judge is the model that an agent's judge asks. A judge records what it
+// would have decided about each of the agent's permission requests, and
+// decides none; an agent has one only once its owner sets it to record.
+// The endpoint is of the common OpenAI-compatible kind, or Anthropic's own.
+type Judge struct {
+	Endpoint string `toml:"endpoint"` // an address ending in /v1; empty means model.endpoint
+	API      string `toml:"api"`      // "openai", which empty means too, or "anthropic"
+	Model    string `toml:"model"`    // the model's name at the endpoint
+	// TokenFile holds the judge's own key, which is never an agent's;
+	// empty if the endpoint needs none.
+	TokenFile string `toml:"token_file"`
+	// BudgetTokens is how many tokens each agent's judge may use in a
+	// month, and DeadlineSeconds how long the model has to answer. Zero
+	// means the judge's own default: a million tokens, and 20 seconds.
+	BudgetTokens    int `toml:"budget_tokens"`
+	DeadlineSeconds int `toml:"deadline_seconds"`
+}
+
+// JudgeEndpoint is the endpoint that the judge asks: its own, or the
+// agents'.
+func (c *Config) JudgeEndpoint() string {
+	if c.Judge.Endpoint != "" {
+		return c.Judge.Endpoint
+	}
+	return c.Model.Endpoint
 }
 
 // Speech is the speech-to-text endpoint that turns the owner's voice
@@ -62,6 +92,17 @@ func (f Files) MaxBytes() int {
 // bridge's own default, five messages and an hour.
 type Backlog struct {
 	Messages int `toml:"messages"`
+	Minutes  int `toml:"minutes"`
+}
+
+// Shared limits what agents say to each other in a room that they share.
+// Each message of the owner's to an agent there opens an exchange, in which
+// the agents may send each other Messages messages in all, and any two of
+// them Pair between them, for Minutes minutes. Zero means the bridge's own
+// default: twelve messages, six, and an hour.
+type Shared struct {
+	Messages int `toml:"messages"`
+	Pair     int `toml:"pair"`
 	Minutes  int `toml:"minutes"`
 }
 
@@ -100,19 +141,69 @@ func Read(path string) *Config {
 // Load reads and checks the file. On any problem it returns Problems listing
 // them all.
 func Load(path string) (*Config, error) {
-	var c Config
-	md, err := toml.DecodeFile(path, &c)
+	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, Problems{fmt.Sprintf("%s does not exist; run setup to write it", path)}
 	}
 	if err != nil {
 		return nil, Problems{fmt.Sprintf("%s cannot be read: %v", path, err)}
 	}
+	return parse(path, string(b), false)
+}
+
+// foundValue is how the reader of the file repeats a value that it could
+// not read.
+var foundValue = regexp.MustCompile(`found ".*" instead`)
+
+// Shown is an address as it may be shown: without the name and the
+// password that it may hold.
+func Shown(address string) string {
+	u, err := url.Parse(address)
+	if err != nil {
+		address, _, _ = strings.Cut(address, "?")
+		scheme, rest, ok := strings.Cut(address, "://")
+		if !ok || !strings.Contains(rest, "@") {
+			return address
+		}
+		return scheme + "://…" + rest[strings.LastIndex(rest, "@"):]
+	}
+	if u.User == nil && u.RawQuery == "" && u.Fragment == "" {
+		return address
+	}
+	if u.User != nil {
+		u.User = url.User("hidden")
+	}
+	// What follows a question mark can be a key.
+	if u.RawQuery != "" {
+		u.RawQuery = "hidden"
+	}
+	u.Fragment, u.RawFragment = "", ""
+	return u.String()
+}
+
+// CheckText checks what is to be written at path, as Load would once it is
+// there. fetched says that OpenCode, which may not be here yet, will be.
+func CheckText(path, text string, fetched bool) error {
+	_, err := parse(path, text, fetched)
+	return err
+}
+
+func parse(path, text string, fetched bool) (*Config, error) {
+	var c Config
+	md, err := toml.Decode(text, &c)
+	if err != nil {
+		// A value written without its quotes may be a secret.
+		return nil, Problems{fmt.Sprintf("%s cannot be read: %s", path, foundValue.ReplaceAllString(err.Error(), "found something else; write it in quotes"))}
+	}
 	var p Problems
 	for _, k := range md.Undecoded() {
 		p = append(p, fmt.Sprintf("%s: unknown setting %q; remove it or check its spelling", path, k.String()))
 	}
-	p = append(p, c.Check()...)
+	checked := c
+	if fetched {
+		checked.OpenCode.Binary = "/" // there, whatever else is not
+	}
+	p = append(p, checked.Check()...)
 	if len(p) > 0 {
 		return nil, p
 	}
@@ -126,15 +217,15 @@ func (c *Config) Check() Problems {
 		p = append(p, fmt.Sprintf("owner %q is not a Matrix id; write it as @name:server", c.Owner))
 	}
 	if !httpURL(c.Homeserver) {
-		p = append(p, fmt.Sprintf("homeserver %q is not an http or https address", c.Homeserver))
+		p = append(p, fmt.Sprintf("homeserver %q is not an http or https address", Shown(c.Homeserver)))
 	}
 	if !httpURL(c.Model.Endpoint) {
-		p = append(p, fmt.Sprintf("model.endpoint %q is not an http or https address", c.Model.Endpoint))
+		p = append(p, fmt.Sprintf("model.endpoint %q is not an http or https address", Shown(c.Model.Endpoint)))
 	} else if !strings.HasSuffix(strings.TrimRight(c.Model.Endpoint, "/"), "/v1") {
-		p = append(p, fmt.Sprintf("model.endpoint %q should end in /v1, the OpenAI-compatible base", c.Model.Endpoint))
+		p = append(p, fmt.Sprintf("model.endpoint %q should end in /v1, the OpenAI-compatible base", Shown(c.Model.Endpoint)))
 	} else if port := agentsPort(c.Model.Endpoint); port != 0 {
 		p = append(p, fmt.Sprintf("model.endpoint %q is on port %d, which no agent can reach: ports %d to %d are kept for the agents themselves; "+
-			"have the endpoint listen on another port", c.Model.Endpoint, port, restrict.FirstPort, restrict.LastPort))
+			"have the endpoint listen on another port", Shown(c.Model.Endpoint), port, restrict.FirstPort, restrict.LastPort))
 	}
 	p = append(p, tokenFile("model.token_file", c.Model.TokenFile)...)
 	if c.OpenCode.Version == "" {
@@ -151,6 +242,15 @@ func (c *Config) Check() Problems {
 	if c.Backlog.Minutes < 0 {
 		p = append(p, fmt.Sprintf("backlog.minutes is %d; give a number of minutes, or leave it out for an hour", c.Backlog.Minutes))
 	}
+	if c.Shared.Messages < 0 {
+		p = append(p, fmt.Sprintf("shared.messages is %d; give a number of messages, or leave it out for twelve", c.Shared.Messages))
+	}
+	if c.Shared.Pair < 0 {
+		p = append(p, fmt.Sprintf("shared.pair is %d; give a number of messages, or leave it out for six", c.Shared.Pair))
+	}
+	if c.Shared.Minutes < 0 {
+		p = append(p, fmt.Sprintf("shared.minutes is %d; give a number of minutes, or leave it out for an hour", c.Shared.Minutes))
+	}
 	if c.Files.MaxMB < 0 || c.Files.MaxMB > 1024 {
 		p = append(p, fmt.Sprintf("files.max_mb is %d; give a size from 1 to 1024, or leave it out for 25", c.Files.MaxMB))
 	}
@@ -159,26 +259,63 @@ func (c *Config) Check() Problems {
 	}
 	if c.Speech != (Speech{}) {
 		if !httpURL(c.Speech.Endpoint) {
-			p = append(p, fmt.Sprintf("speech.endpoint %q is not an http or https address", c.Speech.Endpoint))
+			p = append(p, fmt.Sprintf("speech.endpoint %q is not an http or https address", Shown(c.Speech.Endpoint)))
 		} else if !strings.HasSuffix(strings.TrimRight(c.Speech.Endpoint, "/"), "/v1") {
-			p = append(p, fmt.Sprintf("speech.endpoint %q should end in /v1, the OpenAI-compatible base", c.Speech.Endpoint))
+			p = append(p, fmt.Sprintf("speech.endpoint %q should end in /v1, the OpenAI-compatible base", Shown(c.Speech.Endpoint)))
 		}
 		if c.Speech.Model == "" {
 			p = append(p, "speech.model is empty; give the speech-to-text model's name at the endpoint")
 		}
 		p = append(p, tokenFile("speech.token_file", c.Speech.TokenFile)...)
 	}
+	if c.Judge != (Judge{}) {
+		if c.Judge.Endpoint != "" && !httpURL(c.Judge.Endpoint) {
+			p = append(p, fmt.Sprintf("judge.endpoint %q is not an http or https address", Shown(c.Judge.Endpoint)))
+		} else if c.Judge.Endpoint != "" && !strings.HasSuffix(strings.TrimRight(c.Judge.Endpoint, "/"), "/v1") {
+			p = append(p, fmt.Sprintf("judge.endpoint %q should end in /v1, as model.endpoint does", Shown(c.Judge.Endpoint)))
+		}
+		if c.Judge.API != "" && c.Judge.API != "openai" && c.Judge.API != "anthropic" {
+			p = append(p, fmt.Sprintf("judge.api is %q; give openai, for the common form of endpoint, or anthropic, or leave it out for openai", c.Judge.API))
+		}
+		if c.Judge.Model == "" {
+			p = append(p, "judge.model is empty; give the name, at the endpoint, of the model that the judge asks")
+		}
+		p = append(p, tokenFile("judge.token_file", c.Judge.TokenFile)...)
+		// The judge's key is its own file: an agent can come to read its
+		// own model key, and must not come by the judge's that way.
+		if t := c.Judge.TokenFile; t != "" && (filepath.Clean(t) == filepath.Clean(c.Model.TokenFile) || inside(t, filepath.Join(name.ConfigDir(), "tokens"))) {
+			p = append(p, fmt.Sprintf("judge.token_file %s is a key of the agents'; give the judge a key of its own, in a file of its own", t))
+		}
+		if c.Judge.BudgetTokens < 0 {
+			p = append(p, fmt.Sprintf("judge.budget_tokens is %d; give a number of tokens for a month, or leave it out for a million", c.Judge.BudgetTokens))
+		}
+		if c.Judge.DeadlineSeconds < 0 || c.Judge.DeadlineSeconds > 300 {
+			p = append(p, fmt.Sprintf("judge.deadline_seconds is %d; give a number of seconds from 1 to 300, or leave it out for 20", c.Judge.DeadlineSeconds))
+		}
+	}
 	return p
 }
 
+// inside reports whether a path lies in a folder.
+func inside(path, dir string) bool {
+	rel, err := filepath.Rel(dir, filepath.Clean(path))
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
+}
+
 // tokenFile checks a setting that names a file holding a key: if set, it
-// must be a whole path to a file that only its owner can read.
+// must be a whole path to a file that only its owner can read. What is not
+// a whole path may be the key itself, written there by a slip, and is not
+// repeated unless it is too short to be one.
 func tokenFile(setting, path string) Problems {
+	given := ""
+	if len(path) < 8 {
+		given = fmt.Sprintf(" %q", path)
+	}
 	switch fi, err := os.Stat(path); {
 	case path == "":
 		return nil
 	case !filepath.IsAbs(path):
-		return Problems{fmt.Sprintf("%s %q is not an absolute path", setting, path)}
+		return Problems{fmt.Sprintf("%s%s is not an absolute path; it names the file that holds the key, and is never the key itself", setting, given)}
 	case err != nil:
 		return Problems{fmt.Sprintf("%s %s cannot be read: %v", setting, path, err)}
 	case fi.Mode().Perm()&0o077 != 0:
@@ -200,6 +337,18 @@ func (c *Config) Optional() string {
 			fmt.Fprintf(&t, "minutes = %d\n", c.Backlog.Minutes)
 		}
 	}
+	if c.Shared != (Shared{}) {
+		t.WriteString("\n[shared]\n")
+		if c.Shared.Messages != 0 {
+			fmt.Fprintf(&t, "messages = %d\n", c.Shared.Messages)
+		}
+		if c.Shared.Pair != 0 {
+			fmt.Fprintf(&t, "pair = %d\n", c.Shared.Pair)
+		}
+		if c.Shared.Minutes != 0 {
+			fmt.Fprintf(&t, "minutes = %d\n", c.Shared.Minutes)
+		}
+	}
 	if c.Files != (Files{}) {
 		t.WriteString("\n[files]\n")
 		if c.Files.MaxMB != 0 {
@@ -211,6 +360,20 @@ func (c *Config) Optional() string {
 	}
 	if c.Speech != (Speech{}) {
 		fmt.Fprintf(&t, "\n[speech]\nendpoint = %q\nmodel = %q\ntoken_file = %q\n", c.Speech.Endpoint, c.Speech.Model, c.Speech.TokenFile)
+	}
+	if c.Judge != (Judge{}) {
+		t.WriteString("\n[judge]\n")
+		for _, s := range []struct{ key, value string }{{"endpoint", c.Judge.Endpoint}, {"api", c.Judge.API}, {"model", c.Judge.Model}, {"token_file", c.Judge.TokenFile}} {
+			if s.value != "" {
+				fmt.Fprintf(&t, "%s = %q\n", s.key, s.value)
+			}
+		}
+		if c.Judge.BudgetTokens != 0 {
+			fmt.Fprintf(&t, "budget_tokens = %d\n", c.Judge.BudgetTokens)
+		}
+		if c.Judge.DeadlineSeconds != 0 {
+			fmt.Fprintf(&t, "deadline_seconds = %d\n", c.Judge.DeadlineSeconds)
+		}
 	}
 	return t.String()
 }

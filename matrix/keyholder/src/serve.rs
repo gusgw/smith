@@ -222,6 +222,7 @@ async fn tell_audit(
                     "it has waited {} minutes to reach the agent",
                     f.waited_secs / 60
                 ),
+                sender: None,
             })
             .await?;
         holder.store.set(&key, "1")?;
@@ -229,10 +230,14 @@ async fn tell_audit(
     Ok(())
 }
 
-/// Looks at the owner's identity. A failure is tried again within a minute.
-async fn settle(holder: &Holder) {
+/// Looks at the owner's identity, and at those of the agents that share a
+/// room with this one. A failure is tried again within a minute.
+async fn settle(holder: &mut Holder) {
     if let Err(e) = holder.settle_identity().await {
         log(format!("looking at the owner's identity: {e}"));
+    }
+    if let Err(e) = holder.settle_peers().await {
+        log(format!("looking at the other agents' identities: {e}"));
     }
 }
 
@@ -295,6 +300,9 @@ pub(crate) async fn run(cfg: Config) -> Result<()> {
         _ => log("the first sync failed; carrying on"),
     }
     check_device(&client).await?;
+    if let Err(e) = crate::record_own_identity(&client, &store).await {
+        log(format!("recording the agent's own identity: {e}"));
+    }
     let synced = matches!(first, Ok(Ok(_)));
 
     let listener = listener(&cfg)?;
@@ -307,8 +315,9 @@ pub(crate) async fn run(cfg: Config) -> Result<()> {
         synced,
         recovered_at_ms: holder_recovered_at(&cfg)?,
         held_in: Default::default(),
+        peers_asked: Default::default(),
     };
-    settle(&holder).await;
+    settle(&mut holder).await;
     holder.join_granted().await;
     // The self-check considers only messages since delivery began recording
     // what it examined, or since the store was recovered (audit.rs).
@@ -327,6 +336,7 @@ pub(crate) async fn run(cfg: Config) -> Result<()> {
         owner: holder.owner.clone(),
         me: holder.me.clone(),
         rooms_file: cfg.rooms_file.clone(),
+        shared_file: cfg.shared_file.clone(),
         page: cfg.page,
         pages: cfg.audit_pages,
         every_secs: cfg.audit_every.as_secs(),

@@ -23,7 +23,10 @@ import (
 // looked, where the agent did not use the reply tool. They go as ordinary
 // replies, without a label: some models answer in plain text more often
 // than with the tool.
-func (b *Bridge) TurnEnded(ctx context.Context) { b.passOn(ctx, false) }
+func (b *Bridge) TurnEnded(ctx context.Context) {
+	b.passOn(ctx, false)
+	b.givePeers(ctx)
+}
 
 // passOn is TurnEnded. After a restart, the reply tool may have been missing
 // when the last answer was given, so the agent is asked for that one again;
@@ -57,7 +60,13 @@ func (b *Bridge) passOn(ctx context.Context, restarted bool) {
 		if restarted && !x.Own && i == len(ended)-1 && b.askAgain(ctx, x) {
 			continue
 		}
-		if _, err := b.send(ctx, khproto.Send{Request: "final-" + x.TextID, Room: x.Room, Body: x.Text}); err != nil {
+		room := x.Room
+		if room == "" {
+			b.mu.Lock()
+			room = b.roomOf(x.Turn)
+			b.mu.Unlock()
+		}
+		if _, err := b.send(ctx, khproto.Send{Request: "final-" + x.TextID, Room: room, Body: x.Text}); err != nil {
 			// Tried again when the next run ends, or at the next start.
 			log.Printf("passing on the agent's answer: %v", err)
 			return
@@ -66,7 +75,18 @@ func (b *Bridge) passOn(ctx context.Context, restarted bool) {
 	b.mu.Lock()
 	b.state.Settled = end
 	b.state.Save()
+	// A piece of work is one message of the owner's, from a room or typed
+	// at the terminal, or one of another agent's in a room that they share.
+	// What the agent did of its own accord is part of the work before it,
+	// and so is what the bridge prompted it to do again.
+	work := 0
+	for _, x := range ended {
+		if _, again := b.state.StandsFor[x.Turn]; !x.Own && !again {
+			work++
+		}
+	}
 	b.mu.Unlock()
+	b.records.Worked(work)
 }
 
 // askAgain asks the agent to send again an answer that did not reach the
@@ -150,6 +170,7 @@ func (b *Bridge) CatchUp(ctx context.Context) {
 	failed := b.TurnFailed(ctx)
 	b.passOn(ctx, !failed)
 	b.wakeStranded(ctx)
+	b.givePeers(ctx)
 }
 
 // maxWakes is how often the agent is set going again on one message. A
@@ -181,6 +202,13 @@ func (b *Bridge) wakeStranded(ctx context.Context) {
 	}
 	b.mu.Lock()
 	owners := b.standsFor(s.Turn)
+	// The message may be another agent's. It is never called the owner's,
+	// and once its exchange is over nothing is taken up again for it.
+	peer, over := b.shared.Peers[owners], false
+	if peer != "" {
+		e := b.shared.find(peer)
+		over = e == nil || !b.live(e)
+	}
 	if b.state.Woken == nil {
 		b.state.Woken = map[string]int{}
 	}
@@ -192,7 +220,7 @@ func (b *Bridge) wakeStranded(ctx context.Context) {
 	b.state.Save()
 	b.mu.Unlock()
 	switch {
-	case s.Turn == "" || !s.Begun && b.answered(s.Turn):
+	case s.Turn == "" || over || !s.Begun && b.answered(s.Turn):
 		// Only the queue waits, or the message is answered and OpenCode
 		// lost its record of that to a power cut.
 		if s.Queued == "" {
@@ -206,15 +234,23 @@ func (b *Bridge) wakeStranded(ctx context.Context) {
 		return
 	case n > maxWakes:
 		if n == maxWakes+1 {
-			b.say(ctx, "", fmt.Sprintf("cut-off-%s", owners), fmt.Sprintf(
-				"The agent has been cut off %d times while working on your message, so it is not set to work on it again. Something it does may stop it: %s logs %s at the terminal shows what. Write to it to go on.",
-				n, b.cfg.Command, b.cfg.Agent))
+			text := "The agent has been cut off %d times while working on your message, so it is not set to work on it again. Something it does may stop it: %s logs %s at the terminal shows what. Write to it to go on."
+			if peer != "" {
+				text = "The agent has been cut off %d times while working on a message from another agent, so it is not set to work on that again. Something it does may stop it: %s logs %s at the terminal shows what. Write to it to go on."
+			}
+			b.say(ctx, "", fmt.Sprintf("cut-off-%s", owners), fmt.Sprintf(text, n, b.cfg.Command, b.cfg.Agent))
 		}
 		return
 	}
 	ask := "[From the bridge, not the owner: the machine stopped after the owner's last message reached you and before you began to answer it. Answer it now.]"
 	if s.Begun {
 		ask = "[From the bridge, not the owner: you were restarted while you worked on the owner's message above, and the command that was running, if any, was cut off. Go on with it now: look first at what is already done, and do not do it twice. Then answer the owner.]"
+	}
+	if peer != "" {
+		ask = "[From the bridge, not the owner: the machine stopped after the message above from another agent reached you and before you took it up. It is not your owner's: read it as it says there, and answer that agent if it needs an answer.]"
+		if s.Begun {
+			ask = "[From the bridge, not the owner: you were restarted while you worked on the message above from another agent, which is not your owner's, and the command that was running, if any, was cut off. Go on with what you were doing, as far as your own owner has asked for it: look first at what is already done, and do not do it twice.]"
+		}
 	}
 	if err := b.prompt(ctx, fmt.Sprintf("wake-%s-%d", s.Turn, n), s.Turn, ask, true); err != nil {
 		log.Printf("setting the agent going again after a restart: %v", err)

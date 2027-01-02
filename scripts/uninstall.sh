@@ -68,7 +68,7 @@ if [[ $PURGE == yes ]]; then
         a=$(basename "$d")
         # userdel refuses an account with a process still running, such as
         # a key holder command left by an interrupted new.
-        for u in "$NAME-k-$a" "$NAME-b-$a"; do
+        for u in "$NAME-k-$a" "$NAME-b-$a" "$NAME-j-$a"; do
             id "$u" >/dev/null 2>&1 || continue
             pkill -KILL -u "$u" 2>/dev/null && sleep 1
             userdel "$u" && echo "removed the account $u"

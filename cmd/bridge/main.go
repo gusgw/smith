@@ -23,12 +23,20 @@
 //	BRIDGE_FOLDERS_FILE       the folders the owner has granted (optional)
 //	BRIDGE_BACKLOG_MESSAGES   how many waiting messages make a backlog, and
 //	BRIDGE_BACKLOG_MINUTES    how long a wait does; 0 or unset for the defaults
+//	BRIDGE_SHARED_FILE        the rooms shared with other agents, and those
+//	                          agents (optional)
+//	BRIDGE_SHARED_MESSAGES    how many messages agents may send each other
+//	BRIDGE_SHARED_PAIR        after one message of the owner's in such a room,
+//	BRIDGE_SHARED_MINUTES     how many any two of them, and for how long; 0 or
+//	                          unset for the defaults
 //	BRIDGE_INBOX_DIR          where to put the owner's files for the box (optional)
 //	BRIDGE_INBOX_DAYS         how long one is kept; 0 or unset for the default
 //	BRIDGE_OUTBOX_DIR         where the agent puts files for the owner, and
 //	BRIDGE_SEND_DIR           where to leave them for the key holder (optional)
 //	BRIDGE_MAX_FILE_BYTES     the largest file sent; 0 or unset for the default
 //	BRIDGE_SECRETS_FILE       the granted secrets, which no file sent may hold
+//	BRIDGE_JUDGE_SOCKET       the socket of the agent's judge, which records what
+//	                          it would have decided about each request (optional)
 //	BRIDGE_SPEECH_ENDPOINT    the speech-to-text endpoint for voice messages,
 //	BRIDGE_SPEECH_MODEL       its model and, if it needs one, the file holding
 //	BRIDGE_SPEECH_TOKEN_FILE  its key; without an endpoint, none is transcribed
@@ -127,6 +135,9 @@ func run(ctx context.Context) error {
 	// A setting that is not a number is as if unset.
 	messages, _ := strconv.Atoi(os.Getenv("BRIDGE_BACKLOG_MESSAGES"))
 	minutes, _ := strconv.Atoi(os.Getenv("BRIDGE_BACKLOG_MINUTES"))
+	sharedMessages, _ := strconv.Atoi(os.Getenv("BRIDGE_SHARED_MESSAGES"))
+	sharedPair, _ := strconv.Atoi(os.Getenv("BRIDGE_SHARED_PAIR"))
+	sharedMinutes, _ := strconv.Atoi(os.Getenv("BRIDGE_SHARED_MINUTES"))
 	days, _ := strconv.Atoi(os.Getenv("BRIDGE_INBOX_DAYS"))
 	maxFile, _ := strconv.ParseInt(os.Getenv("BRIDGE_MAX_FILE_BYTES"), 10, 64)
 	var speech *bridge.Speech
@@ -137,11 +148,17 @@ func run(ctx context.Context) error {
 	b := bridge.New(bridge.Config{Agent: cfg.agent, Command: name.Command(), Directory: cfg.dir, Pin: os.Getenv("BRIDGE_PIN"), Program: program,
 		AllowsFile: os.Getenv("BRIDGE_ALLOWS_FILE"), FoldersFile: os.Getenv("BRIDGE_FOLDERS_FILE"),
 		BacklogMessages: messages, BacklogAge: time.Duration(minutes) * time.Minute,
-		InboxDir: os.Getenv("BRIDGE_INBOX_DIR"), InboxBox: box.Inbox, InboxDays: days, Speech: speech,
+		SharedFile: os.Getenv("BRIDGE_SHARED_FILE"), SharedMessages: sharedMessages, SharedPair: sharedPair,
+		SharedLife: time.Duration(sharedMinutes) * time.Minute,
+		InboxDir:   os.Getenv("BRIDGE_INBOX_DIR"), InboxBox: box.Inbox, InboxDays: days, Speech: speech,
 		OutboxDir: os.Getenv("BRIDGE_OUTBOX_DIR"), OutboxBox: box.Outbox, SendDir: os.Getenv("BRIDGE_SEND_DIR"),
 		MaxFileBytes: maxFile, SecretsFile: os.Getenv("BRIDGE_SECRETS_FILE"),
-		Durable: durable}, agent, state,
+		JudgeSocket: os.Getenv("BRIDGE_JUDGE_SOCKET"),
+		Durable:     durable}, agent, state,
 		bridge.OpenRecords(cfg.state, time.Now))
+	if os.Getenv("BRIDGE_JUDGE_SOCKET") != "" {
+		log.Print("each request is also given to the judge, which records what it would have decided and decides nothing")
+	}
 	b.Tick(ctx) // gives the session its standing permissions and current "run" allowances
 
 	tools := []opencode.Tool{b.ReplyTool()}
@@ -166,6 +183,7 @@ func run(ctx context.Context) error {
 		}
 		log.Printf("connected to the key holder for %s", kh.Welcome.UserID)
 		b.SetOwner(kh.Welcome.Owner)
+		b.SetKeyHolder(kh.Welcome.UserID, kh.Welcome.Shared)
 		b.SetRoom(kh)
 		b.Serve(ctx, kh, events)
 		b.SetRoom(nil)

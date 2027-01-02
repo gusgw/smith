@@ -34,6 +34,9 @@ func shellIn(args []string, e *Env) error {
 		if args[1] != "--" || len(args) < 3 {
 			return fail("a command for the box comes after --", "run "+name.Command()+" shell AGENT -- COMMAND [ARGS...]")
 		}
+		if e.looking() {
+			return wouldOpen(args[0], "shell", args[2:], e)
+		}
 		return runIn(args[0], args[2:], e)
 	}
 	return terminalIn(args, "shell", "shell", e)
@@ -48,13 +51,12 @@ func (s ExitStatus) Error() string { return fmt.Sprintf("exit status %d", int(s)
 // terminalService connects to the agent's terminal service, checking that
 // the other end is the agent's box.
 func terminalService(agent, verb string, e *Env) (*net.UnixConn, error) {
-	if e.Root() {
-		return nil, fail(verb+" as the owner, not as root", "run "+name.Command()+" "+verb+" "+agent+" without sudo")
+	if err := ownersTerminal(agent, verb, e); err != nil {
+		return nil, err
 	}
 	conn, err := net.Dial("unix", e.attachSocket(agent))
 	if err != nil {
-		return nil, fail(fmt.Sprintf("%s is not running, or its box has no terminal service (%v)", agent, err),
-			"start it with "+name.Command()+" start "+agent)
+		return nil, notRunning(agent, err)
 	}
 	c := conn.(*net.UnixConn)
 	// The folder is shared with the box, so check, before sending anything,
@@ -64,6 +66,20 @@ func terminalService(agent, verb string, e *Env) (*net.UnixConn, error) {
 		return nil, fail("refused to "+verb+": "+err.Error(), "restart the agent: "+name.Command()+" stop "+agent+", then start")
 	}
 	return c, nil
+}
+
+// ownersTerminal refuses root, whose terminal is not the owner's.
+func ownersTerminal(agent, verb string, e *Env) error {
+	if e.Root() {
+		return fail(verb+" as the owner, not as root", "run "+name.Command()+" "+verb+" "+agent+" without sudo")
+	}
+	return nil
+}
+
+// notRunning says that an agent's terminal service does not answer.
+func notRunning(agent string, err error) error {
+	return fail(fmt.Sprintf("%s is not running, or its box has no terminal service (%v)", agent, err),
+		"start it with "+name.Command()+" start "+agent)
 }
 
 // runIn runs one command in an agent's box without a terminal: this
@@ -129,6 +145,9 @@ func terminalIn(args []string, verb, program string, e *Env) error {
 		return err
 	}
 	agent := args[0]
+	if e.looking() {
+		return wouldOpen(agent, verb, nil, e)
+	}
 	// Whether the agent runs is said before whether there is a terminal.
 	c, err := terminalService(agent, verb, e)
 	if err != nil {

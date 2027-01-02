@@ -543,8 +543,9 @@ func (o *OpenCode) untilUser(ctx context.Context) ([]opencode.Message, error) {
 }
 
 // roomLine finds the room in the line that the bridge puts above each
-// message (Bridge.header).
-var roomLine = regexp.MustCompile(`^\[Matrix message from \S+ in room (\S+), event `)
+// message (Bridge.header), or above another agent's in a shared room
+// (Bridge.peerText).
+var roomLine = regexp.MustCompile(`^\[(?:Matrix message from \S+|Message from another agent, [^\n]*?,) in room (\S+), event `)
 
 func (o *OpenCode) Ended(ctx context.Context, since string) ([]Answer, string, error) {
 	// Back to the end that is known, or without one to the end before the

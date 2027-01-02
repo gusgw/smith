@@ -1,0 +1,5 @@
+# The Element Web release that the tests in this folder drive. To move to a
+# newer one, see README.md.
+VERSION=1.12.38
+URL=https://github.com/element-hq/element-web/releases/download/v1.12.38/element-v1.12.38.tar.gz
+SHA256=ecd24924da6c39a4d2bd73ec8855f710306435bb578705976fb8e8c8071e133c

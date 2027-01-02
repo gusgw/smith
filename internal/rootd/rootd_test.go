@@ -862,6 +862,10 @@ type fakeUnits struct {
 	// journal is what a box's log holds.
 	journal string
 	calls   []string
+	// addresses is what the judge's program finds for a host's name, and
+	// failJudge makes a judge's service fail to start.
+	addresses string
+	failJudge bool
 }
 
 func (f *fakeUnits) Run(_ context.Context, argv ...string) ([]byte, error) {
@@ -878,6 +882,15 @@ func (f *fakeUnits) Run(_ context.Context, argv ...string) ([]byte, error) {
 	}
 	if argv[0] == "journalctl" {
 		return []byte(f.journal), nil
+	}
+	if len(argv) > 2 && argv[len(argv)-2] == "addresses" {
+		if f.addresses == "" {
+			return []byte("looking up the host: no such host"), errors.New("exit status 1")
+		}
+		return []byte(f.addresses), nil
+	}
+	if f.failJudge && argv[0] == "systemd-run" && argv[len(argv)-1] == filepath.Join("/lib", name.Judge()) {
+		return []byte("Failed to start transient service unit"), errors.New("exit status 1")
 	}
 	if f.failSetProperty && len(argv) > 1 && argv[1] == "set-property" {
 		return []byte("Access denied"), errors.New("exit status 1")

@@ -53,6 +53,9 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	reply, id := s.pick(raw, last, len(req.Tools) > 0)
+	if !wait(r, reply) {
+		return
+	}
 	if reply.Status != 0 {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(reply.Status)
@@ -74,7 +77,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 			"name": c.Name, "input": input})
 		stop = "tool_use"
 	}
-	usage := map[string]int{"input_tokens": 1, "output_tokens": 1}
+	usage := map[string]int{"input_tokens": used(reply) - 1, "output_tokens": 1}
 	message := map[string]any{"id": "msg_" + id, "type": "message", "role": "assistant", "model": req.Model,
 		"content": blocks, "stop_reason": stop, "stop_sequence": nil, "usage": usage}
 	if !req.Stream {

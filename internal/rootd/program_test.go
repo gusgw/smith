@@ -242,6 +242,7 @@ func TestAnAgentWithAProgramHasNoMatrixOrModel(t *testing.T) {
 		{Op: "pin", Agent: "job"}, {Op: "pin", Agent: "job", Kind: "openrouter", Value: "coreweave"},
 		{Op: "account", Agent: "job", Kind: "check", Value: "@job:example.org"},
 		{Op: "grant", Agent: "job", Kind: "room", Value: "!abc:example.org"},
+		{Op: "grant", Agent: "job", Kind: "shared-room", Value: "!abc:example.org"},
 		{Op: "grant", Agent: "job", Kind: "allow", Value: "shell:make *"},
 	} {
 		if resp := r.do(t, req); resp.OK || !strings.Contains(resp.Error, "job runs a program of its own") {

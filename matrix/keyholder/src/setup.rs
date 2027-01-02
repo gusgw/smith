@@ -361,7 +361,7 @@ async fn join_owner_rooms(client: &Client, cfg: &Config, owner: &UserId) -> bool
         // own copy of the room's settings may not have arrived (found on
         // the real homeserver).
         if let Some(me) = client.user_id()
-            && let Ok(state) = crate::watch::snapshot(client, room.room_id(), me).await
+            && let Ok(state) = crate::watch::snapshot(client, room.room_id(), me, &[]).await
         {
             let power = &state["power"];
             let creator = state["creators"]

@@ -65,6 +65,8 @@ type Request struct {
 	// Move is what the ops "export" and "import" carry, whose Kind is
 	// "begin", "finish" or, for an export, "undo".
 	Move *Move `json:"move,omitempty"`
+	// Look, if set, asks only what the request would do (look.go).
+	Look *Look `json:"look,omitempty"`
 }
 
 // Response answers it.
@@ -87,6 +89,12 @@ type Response struct {
 	// to another agent too, or a granted token file that does not exist.
 	Warnings []string      `json:"warnings,omitempty"`
 	Agents   []AgentStatus `json:"agents,omitempty"`
+	// Notes say what a change came to, where that is more than the change
+	// itself: which agents now share a room.
+	Notes []string `json:"notes,omitempty"`
+	// Invited are the owner's invitations that an agent has not been
+	// granted, for the op "invited".
+	Invited []Invitation `json:"invited,omitempty"`
 	// Program is what an agent runs in place of OpenCode, in words, for
 	// the op "program", and what was asked after for the op "install",
 	// which also says whether it is Installed.
@@ -96,6 +104,15 @@ type Response struct {
 	Release *pin.Release `json:"release,omitempty"`
 	// Export is what the beginning of the op "export" gives.
 	Export *Export `json:"export,omitempty"`
+	// Judge is how an agent's judge is set and what it has recorded, for
+	// the op "judge".
+	Judge *JudgeStatus `json:"judge,omitempty"`
+	// Requests is how often each agent asked its owner, for the op
+	// "requests".
+	Requests []RequestCount `json:"requests,omitempty"`
+	// Would is what a request that carries a Look would have done, in
+	// order, each in words that go after "Would".
+	Would []string `json:"would,omitempty"`
 }
 
 // AgentStatus is one agent in a status answer.
@@ -135,6 +152,10 @@ type AgentStatus struct {
 	// here was not finished. Neither can be started.
 	Moved     *Moved `json:"moved,omitempty"`
 	Importing string `json:"importing,omitempty"`
+	// Judge is "record" for one whose requests a judge records what it
+	// would have decided about, and JudgeRunning its service's state.
+	Judge        string `json:"judge,omitempty"`
+	JudgeRunning string `json:"judge_running,omitempty"`
 }
 
 // SelfCheck is the key holder's last self-check, from audit.json beside its
@@ -186,6 +207,9 @@ type Agent struct {
 	// not finished (move.go). Neither is started.
 	Moved     *Moved `json:"moved,omitempty"`
 	Importing string `json:"importing,omitempty"`
+	// Judge is JudgeRecord for an agent whose permission requests a judge
+	// records what it would have decided about; empty for none.
+	Judge string `json:"judge,omitempty"`
 }
 
 // OwnerOf is the agent's owner: its own, or the installation's.
@@ -237,6 +261,9 @@ type Server struct {
 	// Accounts makes each agent's system accounts; nil in tests of the box
 	// alone.
 	Accounts Accounts
+	// Standing is the file of the owner's standing instructions; empty is
+	// its place in the configuration folder.
+	Standing string
 	// DevDir is where the host's device files are; empty is /dev.
 	DevDir string
 	// Units starts and stops the agent's key holder and bridge, and runs
@@ -257,6 +284,9 @@ type Server struct {
 	// atKeys holds the agents whose keys a key holder command is using,
 	// with the command.
 	atKeys sync.Map
+	// judgeTrouble holds, for an agent whose judge could not be set up,
+	// why.
+	judgeTrouble sync.Map
 	// Users looks up an account; tests replace it.
 	Users func(uid uint32) (*user.User, error)
 	// OwnerAccount looks up the account an agent runs as; nil means
@@ -377,16 +407,31 @@ func (s *Server) readAgent(a string) (*Agent, error) {
 
 // Handle answers one request from a caller already checked.
 func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
+	if r.Look != nil && !slices.Contains(looked, r.Op) {
+		return Response{Error: fmt.Sprintf("the request %q cannot be asked only what it would do; nothing was done", r.Op)}
+	}
 	// What is passed with this request is read from its connection
 	// (serve), and holds up no other request.
 	if r.Op == "install" {
 		return s.install(r, nil)
 	}
+	d := &deeds{look: r.Look}
+	resp := s.handle(ctx, c, r, d)
+	if resp.OK {
+		resp.Would = d.would
+	}
+	return resp
+}
+
+// handle is Handle for every request but the installing of a program. What
+// it does to the machine, it does through d.
+func (s *Server) handle(ctx context.Context, c Caller, r Request, d *deeds) Response {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fail := func(f string, a ...any) Response { return Response{Error: fmt.Sprintf(f, a...)} }
-	switch r.Op {
-	case "start", "grant", "revoke":
+	switch {
+	case d.looking():
+	case r.Op == "start", r.Op == "grant", r.Op == "revoke":
 		defer func() {
 			select {
 			case s.CoversChanged <- struct{}{}:
@@ -402,7 +447,8 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		if p := nameProblem(r.Agent); p != "" {
 			return fail("%s", p)
 		}
-		if err := s.dropUnfinished(r.Agent); err != nil {
+		dropped, err := s.dropUnfinished(d, r.Agent)
+		if err != nil {
 			return fail("%v", err)
 		}
 		// An agent that has moved away, or has not finished arriving, is
@@ -410,7 +456,7 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		if a, err := s.readAgent(r.Agent); err == nil && held(a) != "" {
 			return fail("%s", held(a))
 		}
-		if _, err := os.Stat(s.agentDir(r.Agent)); err == nil {
+		if _, err := os.Stat(s.agentDir(r.Agent)); err == nil && !dropped {
 			return fail("there is already an agent called %s", r.Agent)
 		}
 		u, err := s.Users(c.UID)
@@ -436,11 +482,13 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 			if err := r.Program.check(); err != nil {
 				return fail("%v", err)
 			}
-			if err := s.passable(r.Agent); err != nil {
-				return fail("%v", err)
-			}
 			made := Agent{Name: r.Agent, User: u.Username, Folder: folder, Owner: r.Owner, Program: r.Program}
-			if err := s.writeAgent(made); err != nil {
+			if err := d.do(fmt.Sprintf("make the record of %s, whose box runs %s in %s", r.Agent, s.described(r.Program), folder), func() error {
+				if err := s.passable(r.Agent); err != nil {
+					return err
+				}
+				return s.writeAgent(made)
+			}); err != nil {
 				return fail("%v", err)
 			}
 			g, _ := grants.Parse("bind", folder)
@@ -451,12 +499,15 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 				given = append(given, grants.Grant{Kind: "claude-login", Value: "true"})
 			}
 			for _, x := range given {
-				if _, err := s.record(r.Agent).Change(true, x, fmt.Sprintf("new by uid %d", c.UID)); err != nil {
+				if err := d.do(fmt.Sprintf("grant %s %s", r.Agent, x), func() error {
+					_, err := s.record(r.Agent).Change(true, x, fmt.Sprintf("new by uid %d", c.UID))
+					return err
+				}); err != nil {
 					return fail("%v", err)
 				}
 			}
 			if made.inMatrix() {
-				if err := s.setUpServices(ctx, made); err != nil {
+				if err := d.do(newAccounts(r.Agent), func() error { return s.setUpServices(ctx, made) }); err != nil {
 					return fail("%v", err)
 				}
 			}
@@ -476,27 +527,30 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 				return fail("%v", err)
 			}
 			if _, err := os.Stat(filepath.Join(s.TokensDir, r.Token)); err != nil {
-				return fail("there is no model token %s in %s; put it there first, as root", r.Token, s.TokensDir)
+				return fail("there is no model token of the name given in %s; put it there first, as root", s.TokensDir)
 			}
 		}
-		if err := os.MkdirAll(s.agentDir(r.Agent), 0o700); err != nil {
-			return fail("%v", err)
-		}
-		port, err := s.allocatePort()
-		if err != nil {
-			return fail("%v", err)
-		}
-		b, _ := json.MarshalIndent(Agent{Name: r.Agent, User: u.Username, Folder: folder, Port: port,
-			Owner: r.Owner, ModelToken: r.Token, Model: r.Model}, "", "  ")
-		if err := os.WriteFile(filepath.Join(s.agentDir(r.Agent), "agent.json"), b, 0o600); err != nil {
+		made := Agent{Name: r.Agent, User: u.Username, Folder: folder, Owner: r.Owner, ModelToken: r.Token, Model: r.Model}
+		if err := d.do(fmt.Sprintf("make the record of %s, which works in %s with the model %s", r.Agent, folder, s.ModelOf(made)), func() error {
+			if err := os.MkdirAll(s.agentDir(r.Agent), 0o700); err != nil {
+				return err
+			}
+			if made.Port, err = s.allocatePort(); err != nil {
+				return err
+			}
+			b, _ := json.MarshalIndent(made, "", "  ")
+			return os.WriteFile(filepath.Join(s.agentDir(r.Agent), "agent.json"), b, 0o600)
+		}); err != nil {
 			return fail("%v", err)
 		}
 		g, _ := grants.Parse("bind", folder)
-		if _, err := s.record(r.Agent).Change(true, g, fmt.Sprintf("new by uid %d", c.UID)); err != nil {
+		if err := d.do(fmt.Sprintf("grant %s %s", r.Agent, g), func() error {
+			_, err := s.record(r.Agent).Change(true, g, fmt.Sprintf("new by uid %d", c.UID))
+			return err
+		}); err != nil {
 			return fail("%v", err)
 		}
-		a, _ := s.readAgent(r.Agent)
-		if err := s.setUpServices(ctx, *a); err != nil {
+		if err := d.do(newAccounts(r.Agent), func() error { return s.setUpServices(ctx, made) }); err != nil {
 			return fail("%v", err)
 		}
 		return Response{OK: true, Changed: true, Warnings: s.sharedFolders(r.Agent, g)}
@@ -508,7 +562,7 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		}
 		// Check before building anything: building the root replaces the
 		// folder a running box uses.
-		if running, _ := s.Engine.Running(ctx, name.Machine(a.Name)); running {
+		if running, _ := s.Engine.Running(ctx, name.Machine(a.Name)); running && !d.stopped() {
 			return fail("%s is already running", r.Agent)
 		}
 		// An agent that has moved to another machine is not started here,
@@ -524,51 +578,93 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 			}
 			return fail("another command is at work on the keys of %s; let it finish first", a.Name)
 		}
-		os.Remove(s.passFile(a.Name))
+		if _, err := os.Lstat(s.passFile(a.Name)); err == nil {
+			d.do(fmt.Sprintf("end an export of %s that is under way", a.Name), func() error { return os.Remove(s.passFile(a.Name)) })
+		}
 		// The port is an OpenCode agent's, and the accounts and the two
 		// services beside the box those of one that is in Matrix.
 		moved := ""
 		matrix := s.Units != nil && a.inMatrix()
 		if a.Program == nil {
-			if moved, err = s.movePort(a); err != nil {
+			if moved, err = s.movePort(d, a); err != nil {
 				return fail("%v", err)
 			}
 		}
 		if a.inMatrix() {
-			if err := s.setUpServices(ctx, *a); err != nil {
+			if err := d.do(fmt.Sprintf("write the settings of the key holder and the bridge of %s afresh, from the configuration", a.Name),
+				func() error { return s.setUpServices(ctx, *a) }); err != nil {
 				return fail("%v", err)
 			}
 		}
+		doubt := ""
 		if matrix {
-			if why := s.notReady(ctx, a.Name); why != "" {
+			why := ""
+			if d.looking() {
+				why, doubt = s.readyByRecord(d, a)
+			} else {
+				why = s.notReady(ctx, a.Name)
+			}
+			if why != "" {
 				return fail("%s is not ready: %s; run %s new %s to finish setting it up", a.Name, why, name.Command(), a.Name)
 			}
 		}
-		spec, warnings, err := s.spec(*a, r.Display)
+		var spec box.Spec
+		var warnings []string
+		if d.looking() {
+			warnings, err = s.lookAtSpec(d, *a, r.Display)
+		} else {
+			spec, warnings, err = s.spec(*a, r.Display)
+		}
 		if err != nil {
 			return fail("%v", err)
 		}
-		if moved != "" {
-			warnings = append(warnings, moved)
+		for _, w := range []string{moved, doubt} {
+			if w != "" {
+				warnings = append(warnings, w)
+			}
 		}
-		for _, w := range warnings {
-			log.Printf("starting %s: %s", a.Name, w)
-		}
-		s.writeView(a.Name)
-		// The last run's socket would pass for this one's.
-		os.Remove(s.provedSign(a.Name))
+		// The agents it shares a room with may have changed since it last
+		// ran, or their identities.
+		shares := s.sharedOf(a.Name)
 		began := time.Now()
-		if err := s.Engine.Start(ctx, spec); err != nil {
+		if err := d.do(fmt.Sprintf("start the box of %s, made afresh with what it is granted", a.Name), func() error {
+			for _, w := range warnings {
+				log.Printf("starting %s: %s", a.Name, w)
+			}
+			s.writeView(a.Name)
+			if matrix && len(shares) > 0 {
+				s.writeShared(ctx, shares)
+			}
+			// The last run's socket would pass for this one's.
+			os.Remove(s.provedSign(a.Name))
+			began = time.Now()
+			return s.Engine.Start(ctx, spec)
+		}); err != nil {
 			if errors.Is(err, engine.ErrRunning) {
 				return fail("%s is already running", r.Agent)
 			}
 			return fail("%v", err)
 		}
 		if matrix {
-			if out, err := s.Units.Run(ctx, "systemctl", "start", name.KeyHolder()+"@"+r.Agent+".socket",
-				name.KeyHolder()+"@"+r.Agent+".service", name.Bridge()+"@"+r.Agent+".service"); err != nil {
-				return fail("the box started, but its key holder or bridge did not: %v: %s", err, strings.TrimSpace(string(out)))
+			// The judge, if the agent has one, before the bridge that
+			// tells it of requests.
+			for _, w := range s.startJudge(ctx, d, *a) {
+				log.Printf("starting %s: %s", a.Name, w)
+				warnings = append(warnings, w)
 			}
+			if err := d.do(fmt.Sprintf("start the key holder and the bridge of %s", a.Name), func() error {
+				out, err := s.Units.Run(ctx, "systemctl", "start", name.KeyHolder()+"@"+r.Agent+".socket",
+					name.KeyHolder()+"@"+r.Agent+".service", name.Bridge()+"@"+r.Agent+".service")
+				if err != nil {
+					return fmt.Errorf("the box started, but its key holder or bridge did not: %v: %s", err, strings.TrimSpace(string(out)))
+				}
+				return nil
+			}); err != nil {
+				return fail("%v", err)
+			}
+		}
+		if d.looking() {
+			return Response{OK: true, Changed: true, Warnings: warnings}
 		}
 		// A box that cannot run its agent safely stops within a moment of
 		// starting, as when the kernel lacks what the restriction needs.
@@ -578,9 +674,16 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 			if matrix {
 				s.Units.Run(ctx, "systemctl", "stop", name.Bridge()+"@"+r.Agent+".service",
 					name.KeyHolder()+"@"+r.Agent+".service", name.KeyHolder()+"@"+r.Agent+".socket")
+				s.stopJudge(ctx, d, *a)
 			}
 			return fail("%s stopped as soon as it started: %s; %s logs %s shows more, and %s doctor checks the machine",
 				r.Agent, why, name.Command(), r.Agent, name.Command())
+		}
+		// A key holder from before there were shared rooms records its own
+		// identity only now that it runs, and the others need it.
+		if matrix && len(shares) > 0 {
+			_, more := s.writeShared(ctx, shares)
+			warnings = append(warnings, more...)
 		}
 		return Response{OK: true, Changed: true, Warnings: warnings}
 
@@ -589,18 +692,29 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		if err != nil {
 			return fail("%v", err)
 		}
+		if s.Units != nil && a.inMatrix() && (!d.looking() || s.servicesUp(ctx, a.Name)) {
+			d.do(fmt.Sprintf("stop the key holder and the bridge of %s", r.Agent), func() error {
+				s.Units.Run(ctx, "systemctl", "stop", name.Bridge()+"@"+r.Agent+".service",
+					name.KeyHolder()+"@"+r.Agent+".service", name.KeyHolder()+"@"+r.Agent+".socket")
+				return nil
+			})
+		}
 		if s.Units != nil && a.inMatrix() {
-			s.Units.Run(ctx, "systemctl", "stop", name.Bridge()+"@"+r.Agent+".service",
-				name.KeyHolder()+"@"+r.Agent+".service", name.KeyHolder()+"@"+r.Agent+".socket")
+			s.stopJudge(ctx, d, *a)
 		}
 		running, _ := s.Engine.Running(ctx, name.Machine(r.Agent))
 		if !running {
 			return Response{OK: true}
 		}
-		if err := s.Engine.Stop(ctx, name.BoxUnit(r.Agent)); err != nil {
+		if err := d.do(fmt.Sprintf("stop the box of %s, and every process in it", r.Agent), func() error {
+			if err := s.Engine.Stop(ctx, name.BoxUnit(r.Agent)); err != nil {
+				return err
+			}
+			os.RemoveAll(filepath.Join(s.RunDir, "boxes", r.Agent))
+			return nil
+		}); err != nil {
 			return fail("%v", err)
 		}
-		os.RemoveAll(filepath.Join(s.RunDir, "boxes", r.Agent))
 		return Response{OK: true, Changed: true}
 
 	case "model":
@@ -618,11 +732,22 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		if !modelName.MatchString(r.Value) {
 			return fail("%q is not a model's name, such as team-a/devstral", r.Value)
 		}
+		was := s.ModelOf(*a)
 		a.Model = r.Value
-		if err := s.writeAgent(*a); err != nil {
+		if err := d.do(fmt.Sprintf("have %s use the model %s from its next start, where it uses %s now", a.Name, a.Model, orNone(was)),
+			func() error { return s.writeAgent(*a) }); err != nil {
 			return fail("%v", err)
 		}
 		return Response{OK: true, Changed: true, Model: a.Model}
+
+	case "judge":
+		// How the agent's judge is set, from its next start; no Value asks
+		// only, and says what the judge has recorded.
+		a, err := s.readAgent(r.Agent)
+		if err != nil {
+			return fail("%v", err)
+		}
+		return s.judgeOp(ctx, d, a, r.Value)
 
 	case "pin":
 		// The agent's pin, from its next start; no Kind asks only.
@@ -647,7 +772,11 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 			return Response{OK: true, Pin: a.Pin}
 		}
 		a.Pin = p
-		if err := s.writeAgent(*a); err != nil {
+		words := fmt.Sprintf("end the pin of the model of %s from its next start", a.Name)
+		if p != nil {
+			words = fmt.Sprintf("pin the model of %s to %s, from its next start", a.Name, p)
+		}
+		if err := d.do(words, func() error { return s.writeAgent(*a) }); err != nil {
 			return fail("%v", err)
 		}
 		return Response{OK: true, Changed: true, Pin: a.Pin}
@@ -659,7 +788,7 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		if err != nil {
 			return fail("%v", err)
 		}
-		return s.setProgram(a, r.Program)
+		return s.setProgram(d, a, r.Program)
 
 	case "enable", "disable":
 		if _, err := s.readAgent(r.Agent); err != nil {
@@ -668,47 +797,81 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		if s.Units == nil {
 			return fail("units are not managed here")
 		}
-		if out, err := s.Units.Run(ctx, "systemctl", r.Op, units.AgentUnit(r.Agent)); err != nil {
-			return fail("%s %s: %v: %s", r.Op, r.Agent, err, strings.TrimSpace(string(out)))
+		words := map[string]string{"enable": "have %s start when this machine does", "disable": "no longer have %s start when this machine does"}[r.Op]
+		if err := d.do(fmt.Sprintf(words, r.Agent), func() error {
+			if out, err := s.Units.Run(ctx, "systemctl", r.Op, units.AgentUnit(r.Agent)); err != nil {
+				return fmt.Errorf("%s %s: %v: %s", r.Op, r.Agent, err, strings.TrimSpace(string(out)))
+			}
+			return nil
+		}); err != nil {
+			return fail("%v", err)
 		}
 		return Response{OK: true, Changed: true}
 
 	case "remove":
-		if _, err := s.readAgent(r.Agent); err != nil {
+		a, err := s.readAgent(r.Agent)
+		if err != nil {
 			return fail("%v", err)
 		}
 		if running, _ := s.Engine.Running(ctx, name.Machine(r.Agent)); running {
 			return fail("%s is running; stop it first", r.Agent)
 		}
+		// A judge left running would keep its account from being removed.
+		s.stopJudge(ctx, d, *a)
 		// Left enabled, it would fail at every boot, and a new agent of the
 		// same name would start at boot unasked.
 		if s.Units != nil {
-			if out, err := s.Units.Run(ctx, "systemctl", "disable", units.AgentUnit(r.Agent)); err != nil {
-				log.Printf("ending %s's start at boot: %v: %s", r.Agent, err, strings.TrimSpace(string(out)))
-			}
+			d.do(fmt.Sprintf("no longer have %s start when this machine does, if it did", r.Agent), func() error {
+				if out, err := s.Units.Run(ctx, "systemctl", "disable", units.AgentUnit(r.Agent)); err != nil {
+					log.Printf("ending %s's start at boot: %v: %s", r.Agent, err, strings.TrimSpace(string(out)))
+				}
+				return nil
+			})
 		}
+		shares := s.sharedOf(r.Agent)
 		// The command line has signed the agent's device out of Matrix.
-		if err := os.RemoveAll(s.agentDir(r.Agent)); err != nil {
+		if err := d.do(fmt.Sprintf("delete the record of %s, %s, with %s", r.Agent, s.agentDir(r.Agent), kept(a)),
+			func() error { return os.RemoveAll(s.agentDir(r.Agent)) }); err != nil {
 			return fail("%v", err)
 		}
-		if s.Accounts != nil {
-			for _, u := range []string{units.KeyHolderUser(r.Agent), units.BridgeUser(r.Agent)} {
-				if err := s.Accounts.Remove(ctx, u); err != nil {
-					return fail("%v", err)
+		// The agents it shared a room with no longer take it for one of
+		// the owner's.
+		if len(shares) > 0 {
+			d.do(fmt.Sprintf("take %s off the lists of the agents that it shares a room with", r.Agent), func() error {
+				s.writeShared(ctx, shares)
+				return nil
+			})
+		}
+		accounts := fmt.Sprintf("remove the accounts on this machine that the key holder and the bridge of %s run as", r.Agent)
+		if _, err := os.Lstat(s.judgeDir(r.Agent)); err == nil {
+			accounts = fmt.Sprintf("remove the accounts on this machine that the key holder, the bridge and the judge of %s run as", r.Agent)
+		}
+		if s.Accounts != nil && (!d.looking() || a.inMatrix()) {
+			if err := d.do(accounts, func() error {
+				for _, u := range []string{units.KeyHolderUser(r.Agent), units.BridgeUser(r.Agent), units.JudgeUser(r.Agent)} {
+					if err := s.Accounts.Remove(ctx, u); err != nil {
+						return err
+					}
 				}
+				return nil
+			}); err != nil {
+				return fail("%v", err)
 			}
 		}
-		os.RemoveAll(filepath.Join(s.RunDir, "boxes", r.Agent))
-		os.RemoveAll(s.sshDir(r.Agent))
-		os.RemoveAll(s.attachDir(r.Agent))
-		os.RemoveAll(s.serverDir(r.Agent))
+		if !d.looking() {
+			os.RemoveAll(filepath.Join(s.RunDir, "boxes", r.Agent))
+			os.RemoveAll(s.judgeRunDir(r.Agent))
+			os.RemoveAll(s.sshDir(r.Agent))
+			os.RemoveAll(s.attachDir(r.Agent))
+			os.RemoveAll(s.serverDir(r.Agent))
+		}
 		return Response{OK: true, Changed: true}
 
 	case "export":
-		return s.export(ctx, r)
+		return s.export(ctx, d, r)
 
 	case "import":
-		return s.importAgent(ctx, c, r)
+		return s.importAgent(ctx, d, c, r)
 
 	case "status":
 		entries, _ := os.ReadDir(filepath.Join(s.StateDir, "agents"))
@@ -721,7 +884,7 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 			running, _ := s.Engine.Running(ctx, name.Machine(a.Name))
 			st := AgentStatus{Name: a.Name, Running: running, Folder: a.Folder, Owner: s.OwnerOf(*a),
 				Model: s.ModelOf(*a), Stopped: len(s.roomChanges(a.Name)), Versions: map[string]string{},
-				Moved: a.Moved, Importing: a.Importing}
+				Moved: a.Moved, Importing: a.Importing, Judge: a.Judge}
 			if a.Pin != nil {
 				st.Pin = a.Pin.String()
 			}
@@ -742,6 +905,9 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 					st.KeyHolder = state(name.KeyHolder() + "@" + a.Name + ".service")
 					st.Bridge = state(name.Bridge() + "@" + a.Name + ".service")
 				}
+				if a.Judge != "" {
+					st.JudgeRunning = state(units.JudgeUnit(a.Name))
+				}
 				o, _ := s.Units.Run(ctx, "systemctl", "is-enabled", units.AgentUnit(a.Name))
 				st.Enabled = strings.TrimSpace(string(o)) == "enabled"
 			}
@@ -759,10 +925,16 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 		return Response{OK: true, Agents: out}
 
+	case "requests":
+		return s.countRequests(r.Agent)
+
 	case "account":
 		// Kind "check" asks, before a login, whether another agent uses the
 		// account; "set" records the id the homeserver reported after it.
 		a, err := s.readAgent(r.Agent)
+		if d.looking() && r.Kind == "check" && nameProblem(r.Agent) == "" {
+			a, err = &Agent{Name: r.Agent}, nil // it would have been made, or joined to Matrix, by now
+		}
 		if err != nil {
 			return fail("%v", err)
 		}
@@ -776,8 +948,11 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 			if !matrixID.MatchString(r.Value) {
 				return fail("%q is not a Matrix id such as @agent:example.org", r.Value)
 			}
+			if d.looking() && a.Account == r.Value {
+				return Response{OK: true}
+			}
 			a.Account = r.Value
-			if err := s.writeAgent(*a); err != nil {
+			if err := d.do(fmt.Sprintf("record that the Matrix account of %s is %s", a.Name, a.Account), func() error { return s.writeAgent(*a) }); err != nil {
 				return fail("%v", err)
 			}
 			return Response{OK: true, Changed: true}
@@ -790,6 +965,12 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		}
 		return Response{OK: true, Changes: s.roomChanges(r.Agent)}
 
+	case "invited":
+		if _, err := s.readAgent(r.Agent); err != nil {
+			return fail("%v", err)
+		}
+		return Response{OK: true, Invited: s.invited(r.Agent)}
+
 	case "accept":
 		// Value is the digest of the state the owner was shown; only that
 		// state is accepted.
@@ -798,7 +979,8 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		}
 		for _, c := range s.roomChanges(r.Agent) {
 			if c.Digest == r.Value {
-				if err := s.accept(r.Agent, c); err != nil {
+				if err := d.do(fmt.Sprintf("accept the change to the room %s, so that %s acts there again", strconv.QuoteToGraphic(c.Room), r.Agent),
+					func() error { return s.accept(r.Agent, c) }); err != nil {
 					return fail("%v", err)
 				}
 				return Response{OK: true, Changed: true}
@@ -808,7 +990,7 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 
 	case "pass-on":
 		// Value is the agent that confirmed the owner's identity.
-		changed, err := s.passOn(ctx, r.Value, r.Agent)
+		changed, err := s.passOn(ctx, d, r.Value, r.Agent)
 		if err != nil {
 			return fail("%v", err)
 		}
@@ -818,7 +1000,7 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		if _, err := s.readAgent(r.Agent); err != nil {
 			return fail("%v", err)
 		}
-		all, err := s.record(r.Agent).Read()
+		all, err := s.grantsOf(d, r.Agent)
 		if err != nil {
 			return fail("%v", err)
 		}
@@ -837,6 +1019,9 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 		if err != nil {
 			return fail("%v", err)
 		}
+		if r.Op == "grant" && s.misplaced(r.Kind, r.Value) {
+			return fail("what was given looks like a token itself, and not the name of the file in %s that holds it; nothing was recorded", s.TokensDir)
+		}
 		if why := programGrant(a, g); why != "" && r.Op == "grant" {
 			return fail("%s", why)
 		}
@@ -852,7 +1037,10 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 			}
 		}
 		add := r.Op == "grant"
-		before, _ := s.record(r.Agent).Read()
+		before, _ := s.grantsOf(d, r.Agent)
+		if why := otherRoomGrant(a.Name, before, g); why != "" && add {
+			return fail("%s", why)
+		}
 		if g.Kind == "hide" && add {
 			if why := hideable(*a, before, g.Value); why != "" {
 				return fail("%s", why)
@@ -867,28 +1055,53 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 			// One of these to an agent: the new value replaces the old.
 			for _, old := range before {
 				if old.Kind == g.Kind && old != g {
-					if _, err := s.record(r.Agent).Change(false, old, fmt.Sprintf("replaced by %s, by uid %d", g, c.UID)); err != nil {
+					if err := d.do(fmt.Sprintf("take %s from %s, which %s replaces", old, r.Agent, g), func() error {
+						_, err := s.record(r.Agent).Change(false, old, fmt.Sprintf("replaced by %s, by uid %d", g, c.UID))
+						return err
+					}); err != nil {
 						return fail("%v", err)
 					}
 				}
 			}
 		}
-		changed, err := s.record(r.Agent).Change(add, g, fmt.Sprintf("%s by uid %d", r.Op, c.UID))
-		if err != nil {
-			return fail("%v", err)
+		after, changed := grants.With(before, add, g)
+		if !d.looking() {
+			if changed, err = s.record(r.Agent).Change(add, g, fmt.Sprintf("%s by uid %d", r.Op, c.UID)); err != nil {
+				return fail("%v", err)
+			}
 		}
 		replaced := add && slices.ContainsFunc(before, func(x grants.Grant) bool { return grants.SameFolder(x, g) })
-		live, warnings := s.applyLive(ctx, r.Agent, g, add, changed, replaced)
+		live, warnings := s.applyLive(ctx, d, r.Agent, after, g, add, changed, replaced)
 		if add && changed && g.Kind == "bind" {
 			warnings = append(warnings, s.sharedFolders(r.Agent, g)...)
 		}
-		if changed {
+		if changed && d.looking() {
+			d.would = append(d.would, grantWords(r.Agent, g, add, live))
+		} else if changed {
 			s.writeView(r.Agent)
 		}
+		// The lists are written again even if the grant was there already,
+		// so that granting a room again brings them up to date.
+		var notes []string
+		if g.Kind == sharedKind && !d.looking() {
+			var more []string
+			notes, more = s.writeShared(ctx, []string{g.Value}, r.Agent)
+			warnings = append(warnings, more...)
+		}
 
-		return Response{OK: true, Changed: changed, Live: live, Warnings: warnings}
+		return Response{OK: true, Changed: changed, Live: live, Warnings: warnings, Notes: notes}
 	}
 	return fail("unknown request %q", r.Op)
+}
+
+// misplaced reports whether a grant gives a secret itself where the name of
+// its file belongs, as far as its form shows, and no file has that name.
+func (s *Server) misplaced(kind, value string) bool {
+	if !grants.Secret(kind, value) {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(s.TokensDir, strings.TrimPrefix(value[strings.Index(value, "=")+1:], "token:")))
+	return err != nil
 }
 
 // applyLive applies a grant to a running box where the system allows:
@@ -896,13 +1109,17 @@ func (s *Server) Handle(ctx context.Context, c Caller, r Request) Response {
 // the key holder next reads its list, standing permissions when the bridge
 // next reads them, within seconds. Others wait for the next start. replaced
 // says that a granted folder had the other mode until now.
-func (s *Server) applyLive(ctx context.Context, agent string, g grants.Grant, add, changed, replaced bool) (bool, []string) {
+//
+// all are the agent's grants with the change made. In a look, each kind
+// stops short of its deed, and answers as if that had succeeded.
+func (s *Server) applyLive(ctx context.Context, d *deeds, agent string, all []grants.Grant, g grants.Grant, add, changed, replaced bool) (bool, []string) {
 	if !changed {
 		return false, nil
 	}
 	running, _ := s.Engine.Running(ctx, name.Machine(agent))
+	running = running && !d.stopped()
 	switch g.Kind {
-	case "room":
+	case "room", sharedKind:
 		return true, nil
 	case "allow":
 		// The bridge reads them within seconds.
@@ -913,9 +1130,15 @@ func (s *Server) applyLive(ctx context.Context, agent string, g grants.Grant, ad
 		if !running {
 			return false, nil
 		}
+		if d.looking() {
+			return true, nil
+		}
 		return s.applySSHLive(agent)
 	case "token", "env", "aws", "gcp", "gh", "glab":
-		live, warnings := s.applySecretsLive(ctx, agent, g, add)
+		if !running {
+			return false, nil
+		}
+		live, warnings := s.applySecretsLive(ctx, d, agent, all, g, add)
 		if a, err := s.readAgent(agent); err == nil && a.Program != nil && live && slices.Contains([]string{"env", "aws", "gcp"}, g.Kind) {
 			// These are given as variables. OpenCode's commands load them
 			// afresh, each as it starts; a program of the owner's got them
@@ -928,6 +1151,9 @@ func (s *Server) applyLive(ctx context.Context, agent string, g grants.Grant, ad
 		// systemd changes a running service's limits at once.
 		if !running || s.Units == nil {
 			return false, nil
+		}
+		if d.looking() {
+			return true, nil
 		}
 		if out, err := s.Units.Run(ctx, "systemctl", "set-property", "--runtime", name.BoxUnit(agent), limitProperty(g, add)); err != nil {
 			log.Printf("applying %s to the running box of %s: %v: %s", g, agent, err, strings.TrimSpace(string(out)))
@@ -942,10 +1168,9 @@ func (s *Server) applyLive(ctx context.Context, agent string, g grants.Grant, ad
 		if err != nil {
 			return false, nil
 		}
-		all, err := s.record(agent).Read()
-		if err == nil && g.Kind == "bind" {
-			err = s.applyFolderLive(ctx, *a, all, g, add, replaced)
-		} else if err == nil {
+		if g.Kind == "bind" {
+			err = s.applyFolderLive(ctx, d, *a, all, g, add, replaced)
+		} else if !d.looking() {
 			err = s.applyHideLive(ctx, *a, all, g, add)
 		}
 		if err != nil {
@@ -957,7 +1182,7 @@ func (s *Server) applyLive(ctx context.Context, agent string, g grants.Grant, ad
 		if !running {
 			return false, nil
 		}
-		return s.applyGPULive(ctx, agent, add)
+		return s.applyGPULive(ctx, d, agent, add)
 	case "claude-login":
 		// Granted, there is nothing to change in a running box: a login
 		// made there from now on is kept. Revoked, the login kept is
@@ -965,7 +1190,7 @@ func (s *Server) applyLive(ctx context.Context, agent string, g grants.Grant, ad
 		if add {
 			return running, nil
 		}
-		return s.revokeClaudeLogin(ctx, agent)
+		return s.revokeClaudeLogin(ctx, d, agent)
 	}
 	return false, nil
 }
@@ -1005,10 +1230,13 @@ func (s *Server) devDir() string {
 // (umount answers "No such file or directory", found in testing), and a later
 // grant binds the node over the cover. The allowance stays until the box
 // stops, and opens nothing, because the box cannot make a device node.
-func (s *Server) applyGPULive(ctx context.Context, agent string, add bool) (bool, []string) {
+func (s *Server) applyGPULive(ctx context.Context, d *deeds, agent string, add bool) (bool, []string) {
 	nodes := gpuNodes(s.devDir())
 	if len(nodes) == 0 {
 		return false, []string{"this machine has no NVIDIA device files; the box gets no card"}
+	}
+	if d.looking() {
+		return true, nil
 	}
 	if !add {
 		for _, n := range nodes {
@@ -1206,85 +1434,24 @@ func (s *Server) spec(a Agent, display string) (box.Spec, []string, error) {
 	if err != nil {
 		return box.Spec{}, nil, err
 	}
-	var warnings []string
-	for _, g := range all {
-		if g.Kind != "bind" {
-			continue
-		}
-		path, mode, _ := strings.Cut(g.Value, ":")
-		real, err := s.realPath(path)
-		switch {
-		case err != nil && path == a.Folder:
-			return box.Spec{}, nil, fmt.Errorf("the folder of %s cannot be given to it: %w", a.Name, err)
-		case err != nil:
-			warnings = append(warnings, fmt.Sprintf("%s is not given: %v", path, err))
-			continue
-		}
-		binds = append(binds, box.Bind{Source: real, Target: claudePlace(a, owner, all, path), ReadOnly: mode == "ro"})
+	given, hidden, warnings, err := s.folderBinds(a, owner, all)
+	if err != nil {
+		return box.Spec{}, nil, err
 	}
+	binds = append(binds, given...)
 	extra, missing := s.grantBinds(a.Name, owner, all)
 	binds = append(binds, extra...)
 	warnings = append(warnings, missing...)
-	// What the owner hides inside the granted folders, covered at the start.
-	// A path that is not where it was may lie elsewhere in the folder, where
-	// the agent could read it, so the agent does not start without it.
-	var hidden []string
-	for _, g := range all {
-		if g.Kind != "hide" {
-			continue
-		}
-		why := hideable(a, all, g.Value)
-		if _, ok := holder(a, all, g.Value); !ok || slices.ContainsFunc(folders(a, all), func(f folder) bool { return f.path == g.Value }) {
-			warnings = append(warnings, "not hidden: "+why)
-			continue
-		}
-		if _, err := s.realPath(g.Value); why == "" && err != nil {
-			why = err.Error()
-		}
-		if why != "" {
-			return box.Spec{}, nil, fmt.Errorf("%s does not start: %s is hidden from it, and may have been moved to where it can be read (%s). Hide it where it is now, or, if it is gone, run %s revoke %s hide %s",
-				a.Name, g.Value, why, name.Command(), a.Name, g.Value)
-		}
-		hidden = append(hidden, claudePlace(a, owner, all, g.Value))
-	}
-	for _, d := range anchors(a, all, all) {
-		real, err := s.realPath(d)
-		if err != nil {
-			return box.Spec{}, nil, err
-		}
-		binds = append(binds, box.Bind{Source: real, Target: claudePlace(a, owner, all, d)})
-	}
 	var props []string
 	for _, g := range all {
 		if p := limitProperty(g, true); p != "" {
 			props = append(props, p)
 		}
 	}
-	// The graphics card, the display and perf, each off until granted.
-	var calls, devEnv []string
-	for _, g := range all {
-		switch g.Kind {
-		case "gpu":
-			nodes := gpuNodes(s.devDir())
-			if len(nodes) == 0 {
-				warnings = append(warnings, "gpu is granted, but this machine has no NVIDIA device files; the box gets no card")
-			}
-			for _, n := range nodes {
-				binds = append(binds, box.Bind{Source: n, Target: n})
-				props = append(props, "DeviceAllow="+n+" rw")
-			}
-		case "perf":
-			calls = append(calls, "perf_event_open")
-		case "wayland":
-			if why := ownersSocket(display, owner); why != "" {
-				warnings = append(warnings, "wayland is granted, but "+why+"; start the agent from your desktop session to give it the display")
-				continue
-			}
-			target := filepath.Join(owner.Home, ".wayland-host")
-			binds = append(binds, box.Bind{Source: display, Target: target})
-			devEnv = append(devEnv, "WAYLAND_DISPLAY="+target)
-		}
-	}
+	devs := s.devices(owner, all, display)
+	binds = append(binds, devs.binds...)
+	props = append(props, devs.props...)
+	warnings = append(warnings, devs.warnings...)
 	// The box's ~/.ssh and ~/.gitconfig, and the agent's own signing key.
 	signingPub, err := s.signingKey(a.Name, owner, all)
 	if err != nil {
@@ -1319,7 +1486,10 @@ func (s *Server) spec(a Agent, display string) (box.Spec, []string, error) {
 	}
 	spec := box.Spec{
 		Machine: name.Machine(a.Name), Unit: name.BoxUnit(a.Name), Root: root, Owner: owner,
-		Workdir: a.Folder, Binds: binds, Hidden: hidden, SystemCalls: calls, Properties: props, Env: devEnv,
+		Workdir: a.Folder, Binds: binds, Hidden: hidden, SystemCalls: devs.calls, Properties: props, Env: devs.env,
+	}
+	if w := s.wordsNotGiven(a, all); w != "" {
+		warnings = append(warnings, w)
 	}
 	if s.Command != nil {
 		spec.Command = s.Command(a)
@@ -1346,6 +1516,92 @@ func (s *Server) spec(a Agent, display string) (box.Spec, []string, error) {
 	spec.Env = append(append(env, gitSettings(owner.Home, signGrant(all))...), spec.Env...)
 	spec.Command = []string{s.Supervisor}
 	return spec, append(warnings, more...), nil
+}
+
+// folderBinds are the folders a box is given, and the paths covered in it,
+// with a warning for each folder that is not given. It fails where the
+// agent is not to start: without its own folder, or with a hidden path that
+// it might read. It only looks, and changes nothing.
+func (s *Server) folderBinds(a Agent, owner box.Owner, all []grants.Grant) (binds []box.Bind, hidden, warnings []string, err error) {
+	for _, g := range all {
+		if g.Kind != "bind" {
+			continue
+		}
+		path, mode, _ := strings.Cut(g.Value, ":")
+		real, err := s.realPath(path)
+		switch {
+		case err != nil && path == a.Folder:
+			return nil, nil, nil, fmt.Errorf("the folder of %s cannot be given to it: %w", a.Name, err)
+		case err != nil:
+			warnings = append(warnings, fmt.Sprintf("%s is not given: %v", path, err))
+			continue
+		}
+		binds = append(binds, box.Bind{Source: real, Target: claudePlace(a, owner, all, path), ReadOnly: mode == "ro"})
+	}
+	// What the owner hides inside the granted folders, covered at the start.
+	// A path that is not where it was may lie elsewhere in the folder, where
+	// the agent could read it, so the agent does not start without it.
+	for _, g := range all {
+		if g.Kind != "hide" {
+			continue
+		}
+		why := hideable(a, all, g.Value)
+		if _, ok := holder(a, all, g.Value); !ok || slices.ContainsFunc(folders(a, all), func(f folder) bool { return f.path == g.Value }) {
+			warnings = append(warnings, "not hidden: "+why)
+			continue
+		}
+		if _, err := s.realPath(g.Value); why == "" && err != nil {
+			why = err.Error()
+		}
+		if why != "" {
+			return nil, nil, nil, fmt.Errorf("%s does not start: %s is hidden from it, and may have been moved to where it can be read (%s). Hide it where it is now, or, if it is gone, run %s revoke %s hide %s",
+				a.Name, g.Value, why, name.Command(), a.Name, g.Value)
+		}
+		hidden = append(hidden, claudePlace(a, owner, all, g.Value))
+	}
+	for _, d := range anchors(a, all, all) {
+		real, err := s.realPath(d)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		binds = append(binds, box.Bind{Source: real, Target: claudePlace(a, owner, all, d)})
+	}
+	return binds, hidden, warnings, nil
+}
+
+// grantedDevices are the graphics card, the display and perf, each off
+// until granted.
+type grantedDevices struct {
+	binds                       []box.Bind
+	props, calls, env, warnings []string
+}
+
+// devices are what a box is given of them. It only looks.
+func (s *Server) devices(owner box.Owner, all []grants.Grant, display string) (v grantedDevices) {
+	for _, g := range all {
+		switch g.Kind {
+		case "gpu":
+			nodes := gpuNodes(s.devDir())
+			if len(nodes) == 0 {
+				v.warnings = append(v.warnings, "gpu is granted, but this machine has no NVIDIA device files; the box gets no card")
+			}
+			for _, n := range nodes {
+				v.binds = append(v.binds, box.Bind{Source: n, Target: n})
+				v.props = append(v.props, "DeviceAllow="+n+" rw")
+			}
+		case "perf":
+			v.calls = append(v.calls, "perf_event_open")
+		case "wayland":
+			if why := ownersSocket(display, owner); why != "" {
+				v.warnings = append(v.warnings, "wayland is granted, but "+why+"; start the agent from your desktop session to give it the display")
+				continue
+			}
+			target := filepath.Join(owner.Home, ".wayland-host")
+			v.binds = append(v.binds, box.Bind{Source: display, Target: target})
+			v.env = append(v.env, "WAYLAND_DISPLAY="+target)
+		}
+	}
+	return v
 }
 
 // DefaultStartCheck is how long a real box is watched after it starts. A
@@ -1511,12 +1767,12 @@ func (s *Server) serveConn(ctx context.Context, conn *net.UnixConn) {
 		if len(r.Args) > 0 {
 			verb = r.Args[0]
 		}
-		log.Printf("keyholder %s %s by uid %d", r.Agent, verb, c.UID)
+		log.Printf("%skeyholder %s %s by uid %d", onlyLooked(r), r.Agent, verb, c.UID)
 		s.streamKeyholder(ctx, conn, rd, r)
 		return
 	}
 	var resp Response
-	if r.Op == "install" && r.Value == "" {
+	if r.Op == "install" && r.Value == "" && r.Look == nil {
 		resp = s.install(r, patient{conn, rd})
 	} else {
 		resp = s.Handle(ctx, c, r)
@@ -1527,7 +1783,14 @@ func (s *Server) serveConn(ctx context.Context, conn *net.UnixConn) {
 	} else if !resp.Changed && (r.Op == "grant" || r.Op == "revoke") {
 		result = "nothing to change"
 	}
-	log.Printf("%s %s %s %s by uid %d: %s", r.Op, r.Agent, r.Kind, r.Value, c.UID, result)
+	what := r.Kind + " " + r.Value
+	if r.Op == "grant" || r.Op == "revoke" {
+		// What is no grant may be a secret, written where its name belongs.
+		if _, err := grants.Parse(r.Kind, r.Value); err != nil || s.misplaced(r.Kind, r.Value) {
+			what = "(not a grant)"
+		}
+	}
+	log.Printf("%s%s %s %s by uid %d: %s", onlyLooked(r), r.Op, r.Agent, what, c.UID, result)
 	reply(resp)
 }
 

@@ -137,6 +137,11 @@ Each of these lines starts with the agent's name.
   runs; for an agent that runs a program of its own, it names the box's
   supervisor. The agent still runs the programs from before the upgrade.
   `smith restart helper`.
+- **"its judge is not running, so nothing is recorded of what it would have
+  decided"**: the agent is set to have a judge, and the judge's service has
+  stopped or did not start. Nothing else is affected: every request comes to
+  you, as always. `smith logs helper` shows the judge's last lines; then
+  `smith restart helper`.
 - **"has no model, and there is no default"**: give it one with
   `smith model helper NAME`.
 - **A grant, then `is missing` or `is locked`**: what the grant names is not
@@ -169,10 +174,23 @@ it:`. These are the failures that need more than that line.
   options you gave before; it says "carrying on" at each step already done.
 - **"the command is version … but the root service is version …"**: as in
   section 3, `sudo systemctl restart smithd.service`.
+- **"… takes no option …; nothing was done"** or **"… is not an option;
+  nothing was done"**: the command was given a word that begins with a dash
+  and that it does not know. To see what a command would do before it does
+  it, the option is `--dry-run`, written in full.
+- **A command with `--dry-run` warns "… has never run, and only its key
+  holder, which is not asked here, knows whether it has compared emoji with
+  you"**: smith cannot tell without starting something, which `--dry-run`
+  never does. `smith start helper` itself finds out, and says what to do if
+  the comparison is still to be made.
 - **`smith new` answers "logging in failed"**: the account's password is
-  wrong, or the homeserver's address is. **"no room was granted"**: invite
-  the agent to a direct chat from Element, then run `smith new` again.
-  **"the emoji comparison did not finish"**: run `smith verify helper`.
+  wrong, or the homeserver's address is. **"no room was granted"**: invite the
+  agent to a direct chat from Element, then run `smith new` again. **"the
+  emoji comparison did not finish"**: run `smith verify helper`. If Element
+  stays at "Waiting for helper to accept…", press Ctrl-C at the terminal, load
+  Element again, and run the command once more: Element 1.12.38 sometimes
+  misses the agent's answer, mostly when you have compared emoji with that
+  agent before.
 - **`smith new` waits for an invitation although you have sent one**: the
   chat may be with a name that does not exist. Element can invite such a
   name, and capital and small letters make different names, so start the
@@ -185,6 +203,14 @@ it:`. These are the failures that need more than that line.
   **"downloading OpenCode failed"**: check the network and run it again.
   **"the OpenCode download's checksum does not match the pinned one"**: do
   not go round this; report it, as section 9 says.
+  **"there is no file where the endpoint's token was said to be"**: set-up
+  wants the path of a file that holds the token. It does not repeat what you
+  gave, in case that was the token itself, and has written nothing.
+- **A bundle or a profile answers "… line …: a bad line"**: the line of that
+  number is not a grant, for the reason that follows. The line is not
+  repeated, since a secret may have been written there by a slip: a grant
+  such as `env` or `token` names the file that holds the secret, as
+  [CONFIGURATION.md](CONFIGURATION.md) says, and never holds the secret.
 - **`smith attach helper` or `smith shell helper` answers "… as the owner,
   not as root"**: run it without `sudo`. **"is not running, or its box has
   no terminal service"**: start the agent first. **"helper's box was started
@@ -200,6 +226,14 @@ it:`. These are the failures that need more than that line.
   container manager out of home folders, so a folder or a hidden file never
   reaches a running box; elsewhere the reason is in the brackets. Restart
   the agent when it suits you: `smith restart helper`.
+- **`smith start helper` warns "your standing instructions, …, are not given
+  to helper: …"**: the agent has started without them, for the reason at the
+  end. "the file is a link, and only a plain file is read": copy the text into
+  `/etc/smith/standing.md` itself. "they are longer than … KiB" or "they are
+  not plain text in UTF-8": shorten the file, or save it as plain text. "is
+  there in their place": you granted the agent the machine's own
+  `/etc/claude-code`; write the instructions in the `CLAUDE.md` there. Then
+  `smith restart helper`.
 - **The turns of an agent whose model is pinned keep failing**: none of the
   hosts in the pin serves the model, or every one is busy, and OpenRouter
   refuses the request because the pin allows no others. Check the model's offers in OpenRouter's list, change the pin with
@@ -324,6 +358,57 @@ it:`. These are the failures that need more than that line.
 - **"the archive's conversation was kept by OpenCode …, and this installation
   has the older …"**: upgrade smith on this machine, which brings a newer
   OpenCode, then import the file again.
+- **`smith judge helper record` answers "the configuration names no model for
+  the judge"**: add a `[judge]` section to `/etc/smith/smith.toml`, as
+  [CONFIGURATION.md](CONFIGURATION.md) describes, then run
+  `sudo smith setup --keep` and the command again.
+- **`smith start helper` warns "the judge of helper is not started: …"** or
+  **"the judge of helper did not start: …"**: the agent has started and works
+  as always. Only its judge is missing, so nothing is recorded. The reason
+  follows. "the address of the judge's endpoint, …, could not be looked up"
+  means that the endpoint's name could not be turned into addresses when the
+  agent started: the judge may reach those addresses and nothing else, so it
+  is not started without them. Check the name and this machine's network, or
+  give the endpoint by its address. "reading the judge's key" means that
+  `judge.token_file` names a file that is not there. Then
+  `smith restart helper`.
+- **`smith judge helper` says "It gave no verdict on …"**: for those requests
+  the judge would have asked you, which is what it does whenever it cannot
+  judge. The reason follows each number.
+  - "the model did not answer in time": the model took longer than
+    `judge.deadline_seconds`.
+  - "the endpoint could not be reached": the judge may connect only to the
+    addresses that its endpoint had when the agent started. If the endpoint
+    has moved, `smith restart helper` looks them up again.
+  - "the endpoint answered with an error": the key or the model's name may be
+    wrong.
+  - "the model's answer was not in the form": the model wrote something other
+    than the one short answer that the judge takes. Another model may do
+    better.
+  - "the month's tokens are used up" and "the judge has stopped until a
+    request is allowed": the judge's own limits, which section 4 of
+    [GUIDE.md](GUIDE.md) describes.
+- **`smith share` answers "no room has an invitation of yours waiting for
+  every one of …"**: it offers only a room that you have invited every agent
+  you named to. Invite each agent's Matrix account to the room in Element. An
+  agent sees its invitation within a minute, and only while it runs: start it
+  if `smith status` shows it stopped. An agent that shares the room already
+  needs no invitation. An agent that has not been restarted since smith was
+  upgraded to a release with shared rooms does not write its invitations down:
+  run `smith restart` with its name.
+- **`smith grant` answers "… already has that room as …; revoke it first"**: a
+  room is an agent's own, with you, or one that it shares with other agents,
+  and not both. Revoke it as the one, with the command the message gives,
+  before you grant it as the other.
+- **A grant of a shared room, or `smith share`, warns "… does not yet take …
+  for one of your agents: …"**: the two agents hold the same shared room, but
+  the first will not be given what the second says there, for the reason that
+  follows. "is not logged in to Matrix": finish making that agent with
+  `smith new`. "belongs to another owner": agents share a room only with
+  agents of the same owner. "has not recorded its own identity": that agent
+  has not run since smith was upgraded to a release with shared rooms; restart
+  it with `smith restart`. Then run the grant or `smith share` again, which
+  changes no grant and brings each agent's list of the others up to date.
 
 ## 6. What the agent says in the room
 
@@ -411,6 +496,57 @@ are about.
 - **"The agent asked to send you the file …, which holds … It was not
   sent."** The file held a token or key you granted that agent. Ask the
   agent to take the secret out.
+
+**The judge**
+
+- **"The judge has used up its tokens for this month, and rests until the
+  next."** The agent has a judge, which records what it would have decided
+  about each request and decides none. It has used the tokens that
+  `judge.budget_tokens` gives it for a month, so it asks its model nothing
+  more until the next. Nothing changes for you. The notice comes once a
+  month at most.
+
+**Rooms shared between agents**
+
+- **Nobody answers a message in a shared room**: an agent there is given only
+  what you address to it. Mention the agent, or begin the message with its
+  name and a colon, as in `helper: are you there?`. `!status` by itself is
+  answered by every agent in the room.
+- **"A message from … to … was not sent: …"**: one agent tried to write to
+  another beyond what one message of yours allows. The reason says which limit
+  was reached: "which is all that one message of yours allows", for all the
+  agents together, or "which is all that two agents may between them". Write
+  to one of the agents again to let them go on. Each agent's bridge says this
+  once for an exchange.
+- **"That names a request of …'s, and this room is shared between agents"**:
+  you answered a request without saying whose it is, and two agents may have
+  requests with the same code. Begin the answer with the agent's name, as the
+  message shows, or use the request's poll.
+- **"The agents' exchange here is ended: …"**: your `!stop` ended what the
+  agents were saying to each other. They begin again only when you write to
+  one of them.
+- **"A message from … is held, and not passed on to this agent: …"**: what
+  another agent wrote could not be shown to be that agent's own, or cannot be
+  passed on now. "the device of the agent … is not cross-signed", or "the
+  device that sent it is not one that the identity recorded on this machine
+  for the agent … has signed": someone or something other than smith has
+  logged in to that agent's Matrix account, or the agent was made again since
+  the room was shared. If you made it again, run `smith share` with the
+  agents' names once more. If you did not, change the account's password and
+  sign out its other sessions. "the owner is not a member of the room, and
+  agents say nothing to each other without the owner there": you left the
+  room, or were removed from it.
+- **An agent says that its message was not sent because "the identity of the
+  agent … is not the one recorded on this machine"**: as above for a held
+  message, but for what this agent sends: nothing is sent to a shared room
+  while an account in it is not the agent that smith recorded.
+  `smith logs helper` shows the same line.
+- **An agent in a shared room stops answering after another agent, or anyone
+  else, is invited**: the room changed, as in section 5 of
+  [GUIDE.md](GUIDE.md). An agent that you have not yet granted the room, and
+  an agent on another machine, are strangers to the agents there. Run
+  `smith share` with all the agents' names, or `smith accept helper` to accept
+  someone who is to read along.
 
 **The agent says nothing at all**
 

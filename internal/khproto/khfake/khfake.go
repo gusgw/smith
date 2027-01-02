@@ -188,7 +188,11 @@ func (f *Fake) serve(c net.Conn, gen int) {
 		conn.Write(khproto.Error{Code: khproto.CodeUnsupportedVersion, Message: "this key holder speaks version 1"})
 		return
 	}
-	if conn.Write(f.Welcome) != nil {
+	// As the key holder does, it says that it handles rooms shared between
+	// agents to a bridge that said so.
+	welcome := f.Welcome
+	welcome.Shared = hello.Shared
+	if conn.Write(welcome) != nil {
 		return
 	}
 	f.mu.Lock()

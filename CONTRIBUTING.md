@@ -20,6 +20,8 @@ Some tests need more:
   `test/homeserver/start.sh` installs with `uv` and starts on a local port.
 - **The installation tests** (`test/install`, `test/packages`) make fresh
   virtual machines with QEMU and KVM.
+- **The Element tests** (`make test-element`) drive a real Element in a
+  headless browser; [test/element/README.md](test/element/README.md) says how.
 
 Tests that change the system, such as starting boxes, run as root on a test
 machine, never on one you rely on.

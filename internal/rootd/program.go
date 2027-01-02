@@ -279,7 +279,7 @@ func (s *Server) prepareChannel(a Agent, owner box.Owner) ([]box.Bind, []string,
 // that depend on what the agent runs, or returns "".
 func programGrant(a *Agent, g grants.Grant) string {
 	switch {
-	case !a.inMatrix() && g.Kind == "room":
+	case !a.inMatrix() && (g.Kind == "room" || g.Kind == sharedKind):
 		return noMatrix(a, "a room cannot be granted to it")
 	case !a.inMatrix() && g.Kind == "allow":
 		return noMatrix(a, "it has no standing permissions to give")
@@ -294,7 +294,7 @@ func programGrant(a *Agent, g grants.Grant) string {
 // kind: one that runs OpenCode cannot be given a program, nor Claude Code
 // exchanged for another program, since each keeps different things in the
 // agent's record.
-func (s *Server) setProgram(a *Agent, p *Program) Response {
+func (s *Server) setProgram(d *deeds, a *Agent, p *Program) Response {
 	fail := func(f string, args ...any) Response { return Response{Error: fmt.Sprintf(f, args...)} }
 	if a.Program == nil {
 		return fail("%s runs OpenCode, and an agent keeps the kind it was made with; make another agent for a program of your own", a.Name)
@@ -313,8 +313,12 @@ func (s *Server) setProgram(a *Agent, p *Program) Response {
 	if p.Path == a.Program.Path && slices.Equal(p.Args, a.Program.Args) && p.Matrix == a.Program.Matrix {
 		return Response{OK: true, Program: s.described(a.Program)}
 	}
+	words := fmt.Sprintf("have the box of %s run %s from its next start", a.Name, s.described(p))
+	if p.Matrix && !a.Program.Matrix {
+		words += ", joined to Matrix"
+	}
 	a.Program = p
-	if err := s.writeAgent(*a); err != nil {
+	if err := d.do(words, func() error { return s.writeAgent(*a) }); err != nil {
 		return fail("%v", err)
 	}
 	return Response{OK: true, Changed: true, Program: s.described(a.Program)}

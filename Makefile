@@ -20,7 +20,7 @@ KH_OUT   := matrix/target/$(KH_TARGET)/release/keyholder
 KH_CHECK := file bin/$(NAME)-matrix | grep -q 'statically linked' || { echo 'key holder is not static'; exit 1; }
 endif
 
-.PHONY: build test test-homeserver test-matrix lint check oldest-rust clean install uninstall release packages
+.PHONY: build test test-homeserver test-matrix test-element lint check oldest-rust clean install uninstall release packages
 
 # Targets of your own, if you have any.
 -include dev.mk
@@ -30,6 +30,7 @@ build:
 	$(GOBUILD) -o bin/$(NAME) ./cmd/cli
 	$(GOBUILD) -o bin/$(NAME)d ./cmd/rootd
 	$(GOBUILD) -o bin/$(NAME)-bridge ./cmd/bridge
+	$(GOBUILD) -o bin/$(NAME)-judge ./cmd/judge
 	$(GOBUILD) -o bin/$(NAME)-ssh ./cmd/sshfilter
 	$(GOBUILD) -o bin/$(NAME)-supervisor ./cmd/supervisor
 	$(GOBUILD) -o bin/$(NAME)-restrict ./cmd/restrict
@@ -56,6 +57,10 @@ test-matrix: build
 	set -e; eval "$$(test/homeserver/start.sh)"; \
 	trap '$(CURDIR)/test/homeserver/stop.sh "$$TEST_HOMESERVER_DIR"' EXIT; \
 	cd matrix && KEYHOLDER_BIN="$(CURDIR)/bin/$(NAME)-matrix" cargo test --test delivery --test service --test setup -- --test-threads=1 --nocapture
+
+# The tests that drive a real Element with a script (test/element/README.md).
+test-element:
+	test/element/run.sh
 
 # staticcheck: go install honnef.co/go/tools/cmd/staticcheck@latest
 # cargo audit: cargo install --locked cargo-audit (it fetches the RustSec
@@ -88,7 +93,7 @@ RELEASE := $(NAME)-$(VERSION)-linux-x86_64
 
 release: build
 	rm -rf dist/$(RELEASE) && mkdir -p dist/$(RELEASE)/bin
-	cp bin/$(NAME) bin/$(NAME)d bin/$(NAME)-bridge bin/$(NAME)-matrix bin/$(NAME)-supervisor bin/$(NAME)-restrict bin/$(NAME)-ssh dist/$(RELEASE)/bin/
+	cp bin/$(NAME) bin/$(NAME)d bin/$(NAME)-bridge bin/$(NAME)-judge bin/$(NAME)-matrix bin/$(NAME)-supervisor bin/$(NAME)-restrict bin/$(NAME)-ssh dist/$(RELEASE)/bin/
 	cp scripts/install.sh scripts/uninstall.sh README.md LICENSE docs/GUIDE.md docs/SECURITY-MODEL.md docs/CONFIGURATION.md docs/TROUBLESHOOTING.md dist/$(RELEASE)/
 	sed 's/@VERSION@/$(VERSION)/' packaging/guix/guix.scm > dist/$(RELEASE)/guix.scm
 	tar -C dist --owner=0 --group=0 -czf dist/$(RELEASE).tar.gz $(RELEASE)

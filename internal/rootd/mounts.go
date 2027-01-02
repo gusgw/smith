@@ -210,10 +210,13 @@ func (s *Server) anchorLive(ctx context.Context, a Agent, all []grants.Grant, g 
 // folder with another grant inside it is not changed while the box runs:
 // for a moment, what is hidden there would be open, and what is read-only
 // there could be written.
-func (s *Server) applyFolderLive(ctx context.Context, a Agent, all []grants.Grant, g grants.Grant, add, replaced bool) error {
+func (s *Server) applyFolderLive(ctx context.Context, d *deeds, a Agent, all []grants.Grant, g grants.Grant, add, replaced bool) error {
 	path := g.Folder()
 	if in, ok := inside(all, path); ok {
 		return fmt.Errorf("%s lies inside %s", in, path)
+	}
+	if d.looking() {
+		return nil
 	}
 	if !add || replaced {
 		if err := s.Engine.Unbind(ctx, name.Machine(a.Name), path); err != nil {

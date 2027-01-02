@@ -36,8 +36,11 @@ func (g Grant) String() string { return g.Kind + "=" + g.Value }
 // it. gpu=true, wayland=true and perf=true give the host's NVIDIA card, the
 // owner's Wayland socket and the system call perf needs. claude-login=true
 // lets an agent that runs Claude Code keep, in its record, the login that
-// its owner makes inside its box.
-var Kinds = []string{"bind", "token", "env", "ssh-key", "room", "allow", "aws", "gcp", "gh", "glab", "memory", "cpus", "sign", "hide",
+// its owner makes inside its box. shared-room=!ID is a room that the agent
+// shares with other agents of its owner's on this machine, each of which
+// holds the same grant: there, and nowhere else, it is passed what they
+// say, under the rules of such a room.
+var Kinds = []string{"bind", "token", "env", "ssh-key", "room", "shared-room", "allow", "aws", "gcp", "gh", "glab", "memory", "cpus", "sign", "hide",
 	"gpu", "wayland", "perf", "claude-login"}
 
 // Single are the kinds an agent holds at most one of.
@@ -56,8 +59,14 @@ var (
 	zeroRe   = regexp.MustCompile(`^0+(\.0+)?$`)
 )
 
+// kindRe is what a kind looks like, so that a word that is not one can be
+// repeated without fear that it is a secret.
+var kindRe = regexp.MustCompile(`^[a-z][a-z-]{0,15}$`)
+
 // Parse checks a grant and returns it in its one written form, so that the
-// same grant written two ways is one grant.
+// same grant written two ways is one grant. Where a grant has to do with a
+// secret, which its owner may have written in place of the name of the file
+// that holds it, the error does not repeat what was written.
 func Parse(kind, value string) (Grant, error) {
 	if strings.ContainsAny(value, "\n\r\x00") {
 		return Grant{}, errors.New("a grant must be on one line")
@@ -91,17 +100,18 @@ func Parse(kind, value string) (Grant, error) {
 			return Grant{}, errors.New("the whole machine cannot be hidden")
 		}
 		return Grant{"hide", value}, nil
-	case "room":
+	case "room", "shared-room":
 		if !roomRe.MatchString(value) {
 			return Grant{}, fmt.Errorf("%q is not a room id such as !abc:example.org", value)
 		}
 	case "token", "ssh-key", "aws", "gcp":
 		if !nameRe.MatchString(value) {
-			return Grant{}, fmt.Errorf("%q is not a name for %s: use letters, digits, dots, dashes and underscores", value, kind)
+			return Grant{}, fmt.Errorf("what was given is not a name for %s: use letters, digits, dots, dashes and underscores; "+
+				"the grant names what holds the secret, and is never the secret itself", kind)
 		}
 	case "env":
 		if !envRe.MatchString(value) {
-			return Grant{}, fmt.Errorf("env takes VAR=token:NAME, not %q", value)
+			return Grant{}, errors.New("env takes VAR=token:NAME, where NAME is the file that holds the value, and never the value itself")
 		}
 	case "allow":
 		if !allowRe.MatchString(value) {
@@ -109,7 +119,7 @@ func Parse(kind, value string) (Grant, error) {
 		}
 	case "gh", "glab", "gpu", "wayland", "perf", "claude-login":
 		if value != "true" {
-			return Grant{}, fmt.Errorf("%s takes the value true, not %q", kind, value)
+			return Grant{}, fmt.Errorf("%s takes the value true, and nothing else", kind)
 		}
 	case "memory":
 		if !memoryRe.MatchString(value) {
@@ -124,7 +134,11 @@ func Parse(kind, value string) (Grant, error) {
 			return Grant{}, fmt.Errorf("sign takes yes (a key of its own; git signs when asked) or always (git signs every commit), not %q", value)
 		}
 	default:
-		return Grant{}, fmt.Errorf("unknown kind %q; the kinds are %s", kind, strings.Join(Kinds, ", "))
+		what := "what was given is not a kind"
+		if kindRe.MatchString(kind) {
+			what = fmt.Sprintf("unknown kind %q", kind)
+		}
+		return Grant{}, fmt.Errorf("%s; the kinds are %s", what, strings.Join(Kinds, ", "))
 	}
 	return Grant{kind, value}, nil
 }
@@ -177,6 +191,29 @@ func (r *Record) Read() ([]Grant, error) {
 	return out, sc.Err()
 }
 
+// With is what a list of grants becomes when one is added or removed, and
+// whether that changes anything. It is a list of its own, and the one it was
+// given stays as it is.
+func With(all []Grant, add bool, g Grant) ([]Grant, bool) {
+	all = slices.Clone(all)
+	has := slices.Contains(all, g)
+	sameFolder := slices.IndexFunc(all, func(x Grant) bool { return SameFolder(x, g) })
+	switch {
+	case add && has:
+		return all, false
+	case add && sameFolder >= 0:
+		// The same folder with the other mode: the new mode replaces it.
+		all[sameFolder] = g
+	case add:
+		all = append(all, g)
+	case sameFolder < 0 && !has:
+		return all, false
+	default:
+		all = slices.DeleteFunc(all, func(x Grant) bool { return x == g || SameFolder(x, g) })
+	}
+	return all, true
+}
+
 // Change adds or removes one grant, under the record's lock. It reports
 // whether anything changed: adding a grant already there, or removing one
 // that is not, changes nothing. command names what asked for it.
@@ -198,20 +235,9 @@ func (r *Record) Change(add bool, g Grant, command string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	has := slices.Contains(all, g)
-	sameFolder := slices.IndexFunc(all, func(x Grant) bool { return SameFolder(x, g) })
-	switch {
-	case add && has:
+	all, changed := With(all, add, g)
+	if !changed {
 		return false, nil
-	case add && sameFolder >= 0:
-		// The same folder with the other mode: the new mode replaces it.
-		all[sameFolder] = g
-	case add:
-		all = append(all, g)
-	case sameFolder < 0 && !has:
-		return false, nil
-	default:
-		all = slices.DeleteFunc(all, func(x Grant) bool { return x == g || SameFolder(x, g) })
 	}
 	var b strings.Builder
 	b.WriteString("# One grant per line, written only by the root service.\n")
@@ -336,4 +362,22 @@ func writeAtomic(path, content string, mode os.FileMode, gid int) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// tokenForm is how the tokens of GitHub, GitLab, Hugging Face, Slack, Amazon
+// and Matrix begin, and the keys of many a model's provider.
+var tokenForm = regexp.MustCompile(`^(gh[oprsu]_|github_pat_|gl[a-z]{2,6}-|hf_|sk-|xox[a-z]-|AKIA|syt_)[A-Za-z0-9_.-]{16,}$`)
+
+// Secret reports whether the name that a grant gives, of what holds a
+// secret, is in the form of a well-known kind of secret: its owner has then
+// most likely given the secret itself.
+func Secret(kind, value string) bool {
+	switch kind {
+	case "env":
+		_, value, _ = strings.Cut(value, "=token:")
+	case "token", "ssh-key", "aws", "gcp":
+	default:
+		return false
+	}
+	return tokenForm.MatchString(value)
 }

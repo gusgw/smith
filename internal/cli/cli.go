@@ -21,6 +21,7 @@ import (
 	"smith/internal/config"
 	"smith/internal/creds"
 	"smith/internal/doctor"
+	grantrec "smith/internal/grants"
 	"smith/internal/name"
 	"smith/internal/rootd"
 	"smith/internal/sshfilter"
@@ -44,6 +45,12 @@ type Env struct {
 	UserCtl func(args ...string) ([]byte, error)
 	// Machine checks the machine; nil checks this one.
 	Machine func() []doctor.Finding
+	// Group says whether the machine has a group, and which accounts are in
+	// it; nil asks this machine.
+	Group func(group string) (there bool, accounts []string)
+	// StateDir is where set-up puts OpenCode and looks for Claude Code;
+	// empty is its place on this machine.
+	StateDir string
 	// Get fetches a web address and returns its status code; nil fetches it.
 	Get func(url string) (int, error)
 	// SigningDir is the folder of an agent's own signing key; nil is its
@@ -62,6 +69,12 @@ type Env struct {
 	// by an export and written by an import; nil is its place on this
 	// machine.
 	AgentDir func(agent string) string
+
+	// look, if set, has the command only say what it would do (look.go);
+	// said counts the things said, and margin goes before each.
+	look   *rootd.Look
+	said   int
+	margin string
 }
 
 func (e *Env) attachSocket(agent string) string {
@@ -133,6 +146,15 @@ func sshFilter(e *Env, agent string, args ...string) {
 	if e.Root() {
 		return
 	}
+	if e.looking() {
+		words := map[string]string{"start": "start the ssh filter of %s, a service of your own account", "stop": "stop the ssh filter of %s",
+			"enable": "have the ssh filter of %s start when you log in", "disable": "no longer have the ssh filter of %s start when you log in"}[args[0]]
+		if slices.Contains(args, "--now") {
+			words += ", and stop it now"
+		}
+		e.would(fmt.Sprintf(words, agent))
+		return
+	}
 	// setup may have rewritten the unit file since the owner's service
 	// manager last read it.
 	if args[0] == "start" || args[0] == "enable" {
@@ -161,11 +183,15 @@ func fail(what, fix string) error { return &Fail{What: what, Fix: fix} }
 
 // Run runs one command and returns the exit code.
 func Run(args []string, e *Env) int {
+	args, e, err := onlyLook(args, e)
+	if err != nil {
+		fmt.Fprintf(e.Err, "%s: %v\n", name.Command(), err)
+		return 1
+	}
 	if len(args) == 0 {
 		usage(e.Err)
 		return 2
 	}
-	var err error
 	switch args[0] {
 	case "--version", "version":
 		fmt.Fprintf(e.Out, "%s %s\n", name.Command(), version.Version)
@@ -185,6 +211,8 @@ func Run(args []string, e *Env) int {
 		}
 	case "status":
 		err = status(e)
+	case "requests":
+		err = requests(args[1:], e)
 	case "grant", "revoke":
 		err = grant(args[0], args[1:], e)
 	case "grants":
@@ -197,6 +225,8 @@ func Run(args []string, e *Env) int {
 		err = modelCmd(args[1:], e)
 	case "pin":
 		err = pinCmd(args[1:], e)
+	case "judge":
+		err = judgeCmd(args[1:], e)
 	case "doctor":
 		err = doctorCmd(e)
 	case "profile":
@@ -213,6 +243,8 @@ func Run(args []string, e *Env) int {
 		err = verify(args[1:], e)
 	case "accept":
 		err = acceptChanges(args[1:], e)
+	case "share":
+		err = share(args[1:], e)
 	case "help", "--help", "-h":
 		usage(e.Out)
 	default:
@@ -225,8 +257,10 @@ func Run(args []string, e *Env) int {
 	}
 	if err != nil {
 		fmt.Fprintf(e.Err, "%s: %v\n", name.Command(), err)
+		e.lookEnded(err)
 		return 1
 	}
+	e.lookEnded(nil)
 	return 0
 }
 
@@ -246,7 +280,11 @@ func usage(w io.Writer) {
   %[1]s pin AGENT [off | SERVICE HOST[,HOST...] [PRECISION]]
                                           keep the agent's model to these hosts behind openrouter or
                                           vercel (alpha), from its next start; or show or end the pin
+  %[1]s judge AGENT [record | off]        have a judge record what it would have decided about the agent's
+                                          requests, from its next start, while you answer them all as
+                                          before; or end that; or show how its verdicts compare with yours
   %[1]s start AGENT | stop AGENT | restart AGENT | status | logs AGENT
+  %[1]s requests [AGENT]                  how often an agent asked you for leave, against the work it did
   %[1]s attach AGENT                      OpenCode's own interface on the agent's session, or the terminal
                                           of an agent's own program, left with Ctrl-] pressed three times
   %[1]s shell AGENT [-- COMMAND [ARGS]]   a shell in the agent's box, restricted as its commands are,
@@ -255,6 +293,8 @@ func usage(w io.Writer) {
                                           your other agents here then trust it too
   %[1]s verify --from AGENT               your other agents here take your identity from AGENT, without emoji
   %[1]s accept AGENT                      accept a change to the agent's room, which stops it acting there
+  %[1]s share AGENT AGENT...              share a room between these agents: the one that you have invited
+                                          them all to in Element
   %[1]s enable AGENT | disable AGENT     start an agent at boot, or stop doing so
   %[1]s grant AGENT KIND VALUE | revoke AGENT KIND VALUE | grants AGENT
   %[1]s grant AGENT bundle WORD | revoke AGENT bundle WORD | bundles
@@ -273,9 +313,15 @@ func usage(w io.Writer) {
   %[1]s import FILE [--folder PATH] [--owner @you:server] [--model NAME] [--model-token NAME]
                                           make the agent of such a file on this machine, asking first
 
+  Any command that changes something says what it would do, and does nothing, if you add --dry-run to
+  it, before any --
+
 grants (KIND VALUE):
   bind PATH[:ro]            a folder, at the same place in the box
   room !ID:SERVER           a Matrix room
+  shared-room !ID:SERVER    a Matrix room that the agent shares with your other agents here that
+                            hold the same grant: each takes what you address to it there, and
+                            they write to each other only after that, within a budget
   allow ACTION:PATTERN      a standing permission, such as 'shell:make *'
   ssh-key NAME              a key in your ssh agent, named by ~/.ssh/id_ed25519-NAME.pub
                             (or id_rsa-NAME, id_NAME, NAME); the private half never enters the box
@@ -302,7 +348,7 @@ grants (KIND VALUE):
 
 // call sends one request to the root service.
 func call(e *Env, r rootd.Request) (rootd.Response, error) {
-	r.Version = version.Version
+	r.Version, r.Look = version.Version, e.look
 	resp, err := rootd.Call(e.Socket, r)
 	if err != nil {
 		return resp, unreachable(e, err)
@@ -312,6 +358,9 @@ func call(e *Env, r rootd.Request) (rootd.Response, error) {
 	}
 	for _, w := range resp.Warnings {
 		fmt.Fprintf(e.Err, "warning: %s\n", w)
+	}
+	for _, w := range resp.Would {
+		e.would(w)
 	}
 	return resp, nil
 }
@@ -373,6 +422,14 @@ func simple(op string, args []string, e *Env) error {
 		sshFilter(e, args[0], op)
 	case "stop":
 		sshFilter(e, args[0], "stop")
+	}
+	if e.looking() {
+		if op == "stop" && !resp.Changed {
+			fmt.Fprintf(e.Out, "%s is not running.\n", args[0])
+		}
+		// What the command goes on to, it finds the agent stopped.
+		e.look.Stopped = e.look.Stopped || op == "stop"
+		return nil
 	}
 	switch {
 	case op == "start" && resp.Changed:
@@ -455,6 +512,7 @@ func status(e *Env) error {
 			parts += fmt.Sprintf(", your identity has changed: run %s verify %s", name.Command(), a.Name)
 		}
 		parts += selfCheckText(a)
+		parts += judgeText(a)
 		if a.Running {
 			if old := olderParts(a); old != "" {
 				parts += ", runs " + old + ": restart it"
@@ -556,15 +614,23 @@ func grant(op string, args []string, e *Env) error {
 	if err != nil {
 		return err
 	}
+	if !resp.Changed && grantrec.Secret(args[1], value) {
+		fmt.Fprintf(e.Out, "%s does not have that grant; nothing changed.\n", args[0])
+		return nil
+	}
 	switch {
 	case !resp.Changed && op == "grant":
 		fmt.Fprintf(e.Out, "%s already has %s=%s; nothing changed.\n", args[0], args[1], value)
 	case !resp.Changed:
 		fmt.Fprintf(e.Out, "%s does not have %s=%s; nothing changed.\n", args[0], args[1], value)
+	case e.looking():
 	case resp.Live:
 		fmt.Fprintf(e.Out, "Done; it applies now.\n")
 	default:
 		fmt.Fprintf(e.Out, "Done; it applies from the agent's next start.\n")
+	}
+	for _, n := range resp.Notes {
+		fmt.Fprintf(e.Out, "%s.\n", n)
 	}
 	return nil
 }
@@ -589,7 +655,7 @@ func logs(args []string, e *Env) error {
 	}
 	a := args[0]
 	cmd := exec.Command("journalctl", "--no-pager", "-n", "200", "-o", "short-iso",
-		"-u", name.KeyHolder()+"@"+a+".service", "-u", name.Bridge()+"@"+a+".service", "-u", name.BoxUnit(a))
+		"-u", name.KeyHolder()+"@"+a+".service", "-u", name.Bridge()+"@"+a+".service", "-u", name.BoxUnit(a), "-u", units.JudgeUnit(a))
 	cmd.Stdout, cmd.Stderr = e.Out, e.Err
 	if err := cmd.Run(); err != nil {
 		return fail("reading the logs failed: "+err.Error(), "join the group systemd-journal to read system logs, or run it with sudo")
@@ -613,7 +679,7 @@ func keyholder(e *Env, agent string, args []string, input string, onLine func(ma
 		return 0, unreachable(e, err)
 	}
 	defer conn.Close()
-	req, _ := json.Marshal(rootd.Request{Op: "keyholder", Agent: agent, Args: args, Version: version.Version})
+	req, _ := json.Marshal(rootd.Request{Op: "keyholder", Agent: agent, Args: args, Version: version.Version, Look: e.look})
 	if _, err := conn.Write(append(req, '\n')); err != nil {
 		return 0, err
 	}
@@ -649,6 +715,9 @@ func keyholder(e *Env, agent string, args []string, input string, onLine func(ma
 }
 
 func ask(e *Env, prompt string) string {
+	if e.looking() {
+		return "" // a look asks nothing
+	}
 	fmt.Fprint(e.Out, prompt)
 	line, _ := e.In.ReadString('\n')
 	return strings.TrimSpace(line)
@@ -698,6 +767,13 @@ func acceptChanges(args []string, e *Env) error {
 	for _, c := range resp.Changes {
 		fmt.Fprintf(e.Out, "The room %s has changed: %s.\n", plain(c.Room), plain(c.Changes))
 		fmt.Fprintf(e.Out, "%s holds your messages there and sends nothing there until you accept this.\n", agent)
+		if e.looking() {
+			e.would("ask you whether to accept it; the next line is what follows if you do")
+			if _, err := call(e, rootd.Request{Op: "accept", Agent: agent, Value: c.Digest}); err != nil {
+				return err
+			}
+			continue
+		}
 		if !strings.HasPrefix(strings.ToLower(ask(e, "Accept it? [y/N] ")), "y") {
 			fmt.Fprintln(e.Out, "Not accepted. To leave the room instead, revoke it: "+name.Command()+" revoke "+agent+" room "+plain(c.Room))
 			continue
@@ -727,6 +803,7 @@ func modelCmd(args []string, e *Env) error {
 	switch {
 	case !resp.Changed:
 		fmt.Fprintf(e.Out, "%s uses %s.\n", args[0], resp.Model)
+	case e.looking():
 	default:
 		fmt.Fprintf(e.Out, "%s will use %s from its next start: %s restart %s.\n",
 			args[0], resp.Model, name.Command(), args[0])
@@ -757,6 +834,7 @@ func pinCmd(args []string, e *Env) error {
 	}
 	agent, restart := args[0], name.Command()+" restart "+args[0]
 	switch {
+	case resp.Changed && e.looking():
 	case resp.Changed && resp.Pin == nil:
 		fmt.Fprintf(e.Out, "%s's model will no longer be pinned from its next start: %s.\n", agent, restart)
 	case resp.Changed:
@@ -801,6 +879,16 @@ func removeDevice(e *Env, agent string) (signedOut, moved bool, err error) {
 			return false, false, fail(agent+" is running", "stop it first: "+name.Command()+" stop "+agent)
 		}
 		moved = moved || a.Name == agent && a.Moved != nil
+	}
+	if e.looking() {
+		if !slices.ContainsFunc(st.Agents, func(a rootd.AgentStatus) bool { return a.Name == agent }) {
+			return false, false, nil // and so there is none to remove
+		}
+		who, err := whoami(e, agent)
+		if err == nil && who.LoggedIn {
+			e.would(fmt.Sprintf("sign the device of %s out of Matrix", agent))
+		}
+		return false, moved, err
 	}
 	var logged []string
 	out := false

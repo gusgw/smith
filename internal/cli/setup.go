@@ -14,6 +14,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"smith/internal/config"
@@ -49,28 +50,43 @@ func setup(args []string, e *Env) error {
 	if err := setupAnswers(e, old, *keep, hs, owner, endpoint, model, token); err != nil {
 		return err
 	}
-	if g, err := user.LookupGroup(name.Group()); err == nil && old == nil {
+	if *token != "" {
+		if err := tokenGiven(token, old); err != nil {
+			return err
+		}
+	}
+	group := e.Group
+	if group == nil {
+		group = groupHere
+	}
+	there, in := group(name.Group())
+	if there && old == nil {
 		// Not made by set-up, or by one that did not finish: whoever is in
 		// it would have full use of the root service.
-		if in := groupAccounts(g.Gid, os.Getenv("SUDO_USER")); len(in) > 0 {
+		in = slices.DeleteFunc(in, func(a string) bool { return a == os.Getenv("SUDO_USER") })
+		if len(in) > 0 {
 			return fail(fmt.Sprintf("this machine has a group %s already, and its members would have full use of %[1]s's root service: %s",
 				name.Group(), strings.Join(in, ", ")),
 				fmt.Sprintf("take each account out of it, with sudo gpasswd -d ACCOUNT %s, or, for an account whose own group it is, sudo usermod -g OTHERGROUP ACCOUNT; then run setup again", name.Group()))
 		}
-	} else if err != nil {
-		if out, err := exec.Command("groupadd", "--system", name.Group()).CombinedOutput(); err != nil {
-			return fail(fmt.Sprintf("creating the group %s failed: %s", name.Group(), strings.TrimSpace(string(out))), "check that groupadd works")
+	} else if !there {
+		if err := e.do("create the group "+name.Group(), func() error {
+			if out, err := exec.Command("groupadd", "--system", name.Group()).CombinedOutput(); err != nil {
+				return fail(fmt.Sprintf("creating the group %s failed: %s", name.Group(), strings.TrimSpace(string(out))), "check that groupadd works")
+			}
+			fmt.Fprintf(e.Out, "Created the group %s.\n", name.Group())
+			return nil
+		}); err != nil {
+			return err
 		}
-		fmt.Fprintf(e.Out, "Created the group %s.\n", name.Group())
 	}
-	bin, err := installOpenCode(e, filepath.Join(name.StateDir(), "opencode", pin.OpenCode.Version), pin.OpenCode)
+	state := e.StateDir
+	if state == "" {
+		state = name.StateDir()
+	}
+	bin, err := installOpenCode(e, filepath.Join(state, "opencode", pin.OpenCode.Version), pin.OpenCode)
 	if err != nil {
 		return err
-	}
-	if *token != "" {
-		if abs, err := filepath.Abs(*token); err == nil {
-			*token = abs
-		}
 	}
 	text := fmt.Sprintf(`# Written by %[1]s setup; edit it, then run %[1]s setup again to check it.
 owner = %[2]q
@@ -89,14 +105,20 @@ binary = %[8]q
 	if old != nil {
 		text += old.Optional()
 	}
-	if err := os.MkdirAll(name.ConfigDir(), 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(e.Config, []byte(text), 0o644); err != nil {
-		return err
-	}
-	if _, err := config.Load(e.Config); err != nil {
-		return fail(err.Error(), fmt.Sprintf("run sudo %s setup again with corrected values", name.Command()))
+	if e.looking() {
+		if err := wouldConfigure(e, text, *hs != "" && *owner != "" && *endpoint != ""); err != nil {
+			return err
+		}
+	} else {
+		if err := os.MkdirAll(name.ConfigDir(), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(e.Config, []byte(text), 0o644); err != nil {
+			return err
+		}
+		if _, err := config.Load(e.Config); err != nil {
+			return correctValues(err)
+		}
 	}
 	if err := installUnits(e); err != nil {
 		return err
@@ -104,8 +126,11 @@ binary = %[8]q
 	// Last, since it needs another network than the rest: if it fails, the
 	// configuration and the services are up to date all the same, for the
 	// agents that need no Claude Code.
-	if err := keepClaudeCode(e, name.StateDir(), pin.ClaudeCode); err != nil {
+	if err := keepClaudeCode(e, state, pin.ClaudeCode); err != nil {
 		return err
+	}
+	if e.looking() {
+		return nil
 	}
 	who := os.Getenv("SUDO_USER")
 	fmt.Fprintf(e.Out, "All checks passed. The configuration is in %s.\n", e.Config)
@@ -119,9 +144,65 @@ binary = %[8]q
 	return nil
 }
 
+// tokenGiven makes the path of the file that holds the endpoint's token
+// whole, and refuses one that is not there: it may be the token itself,
+// typed or pasted where the file's path belongs, and would be written to the
+// configuration, which every account can read. So it is not repeated. What
+// an earlier set-up wrote is checked with the rest of the configuration.
+func tokenGiven(token *string, old *config.Config) error {
+	if old != nil && *token == old.Model.TokenFile {
+		return nil
+	}
+	abs, err := filepath.Abs(*token)
+	if err == nil {
+		_, err = os.Stat(abs)
+	}
+	if err != nil {
+		return fail("there is no file where the endpoint's token was said to be; what was given is not repeated here, in case it is the token",
+			"put the token in a file that only root can read, and give the path of that file, never the token itself")
+	}
+	*token = abs
+	return nil
+}
+
+// correctValues says that the configuration set-up wrote is not in order.
+func correctValues(err error) error {
+	return fail(err.Error(), fmt.Sprintf("run sudo %s setup again with corrected values", name.Command()))
+}
+
+// wouldConfigure shows the configuration that set-up would write, and
+// fails if it would not be in order. Where a question that needs an answer
+// has none yet, what it would write is not known.
+func wouldConfigure(e *Env, text string, answered bool) error {
+	if !answered {
+		e.would("write your answers to " + e.Config + ", and check them")
+		return nil
+	}
+	// What is not in order may be a secret out of its place, and is not
+	// shown. OpenCode, if it is not here yet, would have been by now.
+	if err := config.CheckText(e.Config, text, true); err != nil {
+		return correctValues(err)
+	}
+	if now, err := os.ReadFile(e.Config); err == nil && string(now) == text {
+		fmt.Fprintf(e.Out, "%s is as set-up would write it.\n", e.Config)
+	} else {
+		e.would("write this to " + e.Config)
+		for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+			if key, value, ok := strings.Cut(line, " = "); ok {
+				if address, err := strconv.Unquote(value); err == nil {
+					line = key + " = " + strconv.Quote(config.Shown(address))
+				}
+			}
+			fmt.Fprintln(e.Out, strings.TrimRight("    "+line, " "))
+		}
+	}
+	return nil
+}
+
 // setupAnswers fills in each answer not given on the command line. With
 // keep, it is taken from the existing configuration; otherwise it is asked
-// for, and Enter keeps the existing answer, shown in brackets.
+// for, and Enter keeps the existing answer, shown in brackets. A look asks
+// for nothing: it says what would be asked, and takes the existing answer.
 func setupAnswers(e *Env, old *config.Config, keep bool, hs, owner, endpoint, model, token *string) error {
 	if keep && old == nil {
 		return fail(e.Config+" does not exist, so there are no answers to keep", "run sudo "+name.Command()+" setup")
@@ -155,6 +236,9 @@ func setupAnswers(e *Env, old *config.Config, keep bool, hs, owner, endpoint, mo
 		}
 	}
 	if askToken {
+		if !keep && !filepath.IsAbs(was.Model.TokenFile) {
+			was.Model.TokenFile = "" // no file's path, and perhaps the token itself
+		}
 		prompt := "A file holding the endpoint's token (leave empty if it needs none)"
 		if was.Model.TokenFile != "" {
 			prompt = "A file holding the endpoint's token (none if it needs none)"
@@ -169,13 +253,19 @@ func setupAnswers(e *Env, old *config.Config, keep bool, hs, owner, endpoint, mo
 // answer asks one question of set-up. An empty answer keeps the existing
 // one; with keep, nothing is asked.
 func answer(e *Env, keep bool, prompt, was string) string {
-	if keep {
+	switch {
+	case keep:
 		return was
-	}
-	if was == "" {
+	case e.looking() && was != "":
+		e.would("ask: " + prompt + ", and offer " + config.Shown(was) + ", which is taken here")
+		return was
+	case e.looking():
+		e.would("ask: " + prompt)
+		return ""
+	case was == "":
 		return ask(e, prompt+": ")
 	}
-	if a := ask(e, prompt+" ["+was+"]: "); a != "" {
+	if a := ask(e, prompt+" ["+config.Shown(was)+"]: "); a != "" {
 		return a
 	}
 	return was
@@ -207,6 +297,10 @@ func checkMachine(e *Env) error {
 func installOpenCode(e *Env, dir string, release pin.Release) (string, error) {
 	bin := filepath.Join(dir, "opencode")
 	if _, err := os.Stat(bin); err == nil {
+		return bin, nil
+	}
+	if e.looking() {
+		e.would(fmt.Sprintf("download OpenCode %s, check it against its checksum and put it in %s", release.Version, dir))
 		return bin, nil
 	}
 	fmt.Fprintf(e.Out, "Downloading OpenCode %s …\n", release.Version)
@@ -272,48 +366,81 @@ func installUnits(e *Env) error {
 		self = real
 	}
 	lib := filepath.Dir(self)
-	if err := guixRoot(lib, "/var/guix/gcroots"); err != nil {
+	if strings.HasPrefix(lib, guixStore) && e.looking() {
+		e.would("keep the programs in " + lib + " from Guix's garbage collector")
+	} else if err := guixRoot(lib, "/var/guix/gcroots"); err != nil {
 		return fail("keeping the programs from Guix's garbage collector failed: "+err.Error(), "check that /var/guix/gcroots can be written")
 	}
-	for f, text := range units.Files(lib) {
-		if err := os.WriteFile(filepath.Join("/etc/systemd/system", f), []byte(text), 0o644); err != nil {
+	for _, w := range []struct {
+		dir   string
+		files map[string]string
+	}{{"/etc/systemd/system", units.Files(lib)}, {"/etc/systemd/user", units.UserFiles(lib)}} {
+		if e.looking() {
+			wouldWrite(e, w.dir, w.files)
+			continue
+		}
+		if err := os.MkdirAll(w.dir, 0o755); err != nil {
 			return err
 		}
-	}
-	if err := os.MkdirAll("/etc/systemd/user", 0o755); err != nil {
-		return err
-	}
-	for f, text := range units.UserFiles(lib) {
-		if err := os.WriteFile(filepath.Join("/etc/systemd/user", f), []byte(text), 0o644); err != nil {
-			return err
+		for f, text := range w.files {
+			if err := os.WriteFile(filepath.Join(w.dir, f), []byte(text), 0o644); err != nil {
+				return err
+			}
 		}
 	}
 	// try-restart: a running root service reads a changed configuration.
-	for _, args := range [][]string{{"daemon-reload"}, {"enable", "--now", name.RootService() + ".socket"},
-		{"try-restart", name.RootService() + ".service"}} {
-		if out, err := exec.Command("systemctl", args...).CombinedOutput(); err != nil {
-			return fail(fmt.Sprintf("systemctl %s failed: %s", strings.Join(args, " "), strings.TrimSpace(string(out))), "check systemctl status")
+	for _, x := range []struct {
+		words string
+		args  []string
+	}{
+		{"have systemd read its units again", []string{"daemon-reload"}},
+		{"start the root service's socket, now and at every boot", []string{"enable", "--now", name.RootService() + ".socket"}},
+		{"restart the root service if it runs, so that it reads the configuration", []string{"try-restart", name.RootService() + ".service"}},
+	} {
+		if err := e.do(x.words, func() error {
+			if out, err := exec.Command("systemctl", x.args...).CombinedOutput(); err != nil {
+				return fail(fmt.Sprintf("systemctl %s failed: %s", strings.Join(x.args, " "), strings.TrimSpace(string(out))), "check systemctl status")
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 	return nil
 }
+
+// wouldWrite names the files that would be written in a folder: those that
+// are not there, or are not as they would be.
+func wouldWrite(e *Env, dir string, files map[string]string) {
+	var differ []string
+	for f, text := range files {
+		if now, err := os.ReadFile(filepath.Join(dir, f)); err != nil || string(now) != text {
+			differ = append(differ, f)
+		}
+	}
+	if slices.Sort(differ); len(differ) > 0 {
+		e.would(fmt.Sprintf("write in %s: %s", dir, strings.Join(differ, ", ")))
+	}
+}
+
+// guixStore is where Guix keeps what it installs.
+const guixStore = "/gnu/store/"
 
 // guixRoot keeps programs that Guix installed from its garbage collector
 // while the services run them: a link to their store item among the
 // collector's roots, moved to the new item by each set-up. Programs outside
 // the store, or a machine without those roots, need nothing.
 func guixRoot(lib, roots string) error {
-	const store = "/gnu/store/"
-	if !strings.HasPrefix(lib, store) {
+	if !strings.HasPrefix(lib, guixStore) {
 		return nil
 	}
 	if fi, err := os.Stat(roots); err != nil || !fi.IsDir() {
 		return nil
 	}
-	item, _, _ := strings.Cut(strings.TrimPrefix(lib, store), "/")
+	item, _, _ := strings.Cut(strings.TrimPrefix(lib, guixStore), "/")
 	link := filepath.Join(roots, name.Command())
 	os.Remove(link + ".new")
-	if err := os.Symlink(store+item, link+".new"); err != nil {
+	if err := os.Symlink(guixStore+item, link+".new"); err != nil {
 		return err
 	}
 	return os.Rename(link+".new", link)
@@ -337,12 +464,16 @@ func inGroup(username string) bool {
 	return false
 }
 
-// groupAccounts lists the accounts in a group, whether it is their own group
-// or one they were added to, but for the one named.
-func groupAccounts(gid, but string) []string {
-	group, _ := exec.Command("getent", "group", gid).Output()
+// groupHere says whether this machine has a group, and lists the accounts in
+// it, whether it is their own group or one they were added to.
+func groupHere(group string) (there bool, accounts []string) {
+	g, err := user.LookupGroup(group)
+	if err != nil {
+		return false, nil
+	}
+	line, _ := exec.Command("getent", "group", g.Gid).Output()
 	passwd, _ := exec.Command("getent", "passwd").Output()
-	return slices.DeleteFunc(inGroupOf(string(group), string(passwd)), func(a string) bool { return a == but })
+	return true, inGroupOf(string(line), string(passwd))
 }
 
 // inGroupOf reads the accounts of a group from its line in the group

@@ -49,7 +49,8 @@ func (a claudeAsked) request() Request {
 		}
 	case a.Tool == "ExitPlanMode" && in.Plan != "":
 		r.Action, r.Resources = "plan", []string{in.Plan}
-	case a.Tool == "Bash" && in.Command != "":
+	case (a.Tool == "Bash" || a.Tool == "Monitor") && in.Command != "":
+		// Monitor runs a command too, and passes on what it prints.
 		r.Action, r.Resources, r.Command, r.Folder = "shell", []string{in.Command}, in.Command, a.Folder
 	case a.Tool == "Read" && file != "":
 		r.Action, r.Resources, r.Paths = "read", []string{file}, []string{file}
@@ -69,7 +70,7 @@ func (a claudeAsked) request() Request {
 	case a.Tool == "WebFetch" && in.URL != "":
 		r.Action, r.Resources = "webfetch", []string{in.URL}
 	default:
-		r.Resources = []string{string(a.Input)}
+		r.Resources, r.Opaque = []string{string(a.Input)}, true
 	}
 	return r
 }

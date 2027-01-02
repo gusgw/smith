@@ -5,6 +5,7 @@
 #![recursion_limit = "256"]
 
 mod common;
+mod shared_rooms;
 
 use common::*;
 use serde_json::json;

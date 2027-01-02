@@ -38,6 +38,9 @@
           "$ref": "#/$defs/message"
         },
         {
+          "$ref": "#/$defs/owner_left"
+        },
+        {
           "$ref": "#/$defs/held"
         },
         {
@@ -75,6 +78,10 @@
             "minimum": 1
           },
           "minItems": 1
+        },
+        "shared": {
+          "type": "boolean",
+          "description": "Whether the bridge handles rooms shared between agents. Only such a bridge is given another agent's message, or anything of such a room. Left out when it does not."
         }
       },
       "required": [
@@ -131,6 +138,17 @@
         "replaces": {
           "type": "string",
           "description": "The event id of an earlier message of the agent's that this one edits."
+        },
+        "mentions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The other agents the message addresses, by their Matrix ids, in a room shared between agents. The key holder writes the message's mentions from them, and refuses one that is not an agent sharing the room."
+        },
+        "exchange": {
+          "type": "string",
+          "description": "The event id of the owner's message that opened the exchange the message belongs to, in a room shared between agents."
         }
       },
       "required": [
@@ -325,6 +343,10 @@
         "owner": {
           "type": "string",
           "description": "The owner's Matrix id."
+        },
+        "shared": {
+          "type": "boolean",
+          "description": "Set in answer to a bridge that handles rooms shared between agents: this key holder does too."
         }
       },
       "required": [
@@ -338,7 +360,7 @@
     },
     "message": {
       "title": "message",
-      "description": "A message from the owner, decrypted and checked. The next one comes only after its ack.",
+      "description": "A message from the owner, or in a room shared between agents from another of the owner's agents, decrypted and checked. The next one comes only after its ack.",
       "type": "object",
       "properties": {
         "type": {
@@ -354,11 +376,11 @@
         },
         "sender": {
           "type": "string",
-          "description": "The sender's Matrix id: the owner."
+          "description": "The sender's Matrix id: the owner, or with peer another of the owner's agents."
         },
         "device": {
           "type": "string",
-          "description": "The sending device, cross-signed by the owner."
+          "description": "The sending device, cross-signed by the owner, or with peer by the other agent's recorded identity."
         },
         "trust": {
           "enum": [
@@ -406,6 +428,18 @@
           },
           "minItems": 1,
           "description": "When the message is a vote in a poll, the ids of the choices made, read from inside the encryption. The content is then the vote's, and its link to the poll, which is not encrypted, means nothing."
+        },
+        "peer": {
+          "type": "boolean",
+          "description": "Set when the message comes from another of the owner's agents, in a room shared between agents, and not from the owner. Never a command or an answer."
+        },
+        "shared": {
+          "type": "boolean",
+          "description": "Set on every message from a room shared between agents, the owner's too, by the key holder's list of such rooms. A bridge whose own list does not have the room passes the message over."
+        },
+        "exchange": {
+          "type": "string",
+          "description": "With peer, the event id of the owner's message that opened the exchange the message belongs to, as the sending agent's bridge named it."
         }
       },
       "required": [
@@ -417,6 +451,30 @@
         "trust",
         "ts",
         "content"
+      ],
+      "additionalProperties": true
+    },
+    "owner_left": {
+      "title": "owner_left",
+      "description": "The owner is no longer a joined member of a room shared between agents. It comes in the room's order, and the next message comes only after its ack.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "owner_left"
+        },
+        "room": {
+          "type": "string",
+          "description": "The room id, such as !abc:example.org."
+        },
+        "event_id": {
+          "type": "string",
+          "description": "The Matrix event id of the change of membership."
+        }
+      },
+      "required": [
+        "type",
+        "room",
+        "event_id"
       ],
       "additionalProperties": true
     },
@@ -439,6 +497,10 @@
         "reason": {
           "type": "string",
           "description": "Why, in plain words, without message text."
+        },
+        "sender": {
+          "type": "string",
+          "description": "Who sent the message, when it was another agent and not the owner."
         }
       },
       "required": [
@@ -468,6 +530,10 @@
         "reason": {
           "type": "string",
           "description": "Why, in plain words, without message text."
+        },
+        "sender": {
+          "type": "string",
+          "description": "Who sent the message, when it was another agent and not the owner."
         }
       },
       "required": [
@@ -497,6 +563,10 @@
         "reason": {
           "type": "string",
           "description": "Why, in plain words, without message text."
+        },
+        "sender": {
+          "type": "string",
+          "description": "Who sent the message, when it was another agent and not the owner."
         }
       },
       "required": [

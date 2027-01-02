@@ -44,6 +44,9 @@ contents:
   - src: dist/@RELEASE@/bin/@NAME@-bridge
     dst: @LIBDIR@/@NAME@-bridge
     file_info: {mode: 0755}
+  - src: dist/@RELEASE@/bin/@NAME@-judge
+    dst: @LIBDIR@/@NAME@-judge
+    file_info: {mode: 0755}
   - src: dist/@RELEASE@/bin/@NAME@-matrix
     dst: @LIBDIR@/@NAME@-matrix
     file_info: {mode: 0755}

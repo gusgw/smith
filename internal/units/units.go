@@ -16,6 +16,19 @@ import (
 func KeyHolderUser(agent string) string { return name.Name + "-k-" + agent }
 func BridgeUser(agent string) string    { return name.Name + "-b-" + agent }
 
+// JudgeUser is the account of an agent's judge, which only an agent whose
+// requests are judged has.
+func JudgeUser(agent string) string { return name.Name + "-j-" + agent }
+
+// JudgeUnit is the temporary service that runs an agent's judge while the
+// agent runs. The root service starts it, with limits made for that start,
+// so no unit file is written for it.
+func JudgeUnit(agent string) string { return name.Unit(name.Judge(), agent) }
+
+// JudgeSocketName is the socket of an agent's judge, in a folder of its own
+// that only the agent's bridge can enter.
+const JudgeSocketName = "judge.sock"
+
 // AgentDir is an agent's folder of records, readable by its key holder and
 // bridge only where they need.
 func AgentDir(agent string) string { return filepath.Join(name.StateDir(), "agents", agent) }
@@ -77,6 +90,15 @@ WantedBy=default.target
 // AgentUnit is the unit that starts an agent at boot, when enabled.
 func AgentUnit(agent string) string { return name.Unit(name.Name+"-agent", agent) }
 
+// Hardening is what every service of an agent's is kept from, whatever
+// else it may do.
+var Hardening = []string{
+	"NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes",
+	"PrivateDevices=yes", "ProtectKernelTunables=yes", "ProtectKernelModules=yes",
+	"ProtectControlGroups=yes", "RestrictSUIDSGID=yes", "LockPersonality=yes",
+	"RestrictNamespaces=yes", "SystemCallArchitectures=native",
+}
+
 // Files returns each unit file's name and contents. libDir is where the
 // programs are installed.
 func Files(libDir string) map[string]string {
@@ -84,12 +106,7 @@ func Files(libDir string) map[string]string {
 	st := name.StateDir() + "/agents/%i"
 	run := name.RuntimeDir() + "/agents/%i"
 	prog := func(p string) string { return filepath.Join(libDir, p) }
-	hardening := strings.Join([]string{
-		"NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes",
-		"PrivateDevices=yes", "ProtectKernelTunables=yes", "ProtectKernelModules=yes",
-		"ProtectControlGroups=yes", "RestrictSUIDSGID=yes", "LockPersonality=yes",
-		"RestrictNamespaces=yes", "SystemCallArchitectures=native",
-	}, "\n")
+	hardening := strings.Join(Hardening, "\n")
 	return map[string]string{
 		name.RootService() + ".socket": fmt.Sprintf(`[Unit]
 Description=%[1]s root service socket

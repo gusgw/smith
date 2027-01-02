@@ -51,7 +51,11 @@ func shortDir(t *testing.T) string {
 	return dir
 }
 
-func startE2E(t *testing.T) *e2e {
+func startE2E(t *testing.T) *e2e { return startE2EWith(t, nil) }
+
+// startE2EWith is startE2E with the bridge's settings changed before the
+// bridge is made.
+func startE2EWith(t *testing.T, configure func(*Config)) *e2e {
 	t.Helper()
 	bin := os.Getenv("OPENCODE_BIN")
 	if bin == "" {
@@ -90,7 +94,11 @@ func startE2E(t *testing.T) *e2e {
 	}
 	state, _ := LoadState(t.TempDir())
 	outbox, sendDir := dir("outbox"), dir("files-out")
-	b := New(Config{Agent: "alice", Command: "tool", Directory: work, OutboxDir: outbox, OutboxBox: outbox, SendDir: sendDir}, agent, state, nil)
+	cfg := Config{Agent: "alice", Command: "tool", Directory: work, OutboxDir: outbox, OutboxBox: outbox, SendDir: sendDir}
+	if configure != nil {
+		configure(&cfg)
+	}
+	b := New(cfg, agent, state, nil)
 	// No list of granted secrets is set, so none is looked for.
 	ready := make(chan struct{}, 1)
 	go oc.ServeTools(ctx, opencode.ToolServer{Name: "matrix", Directory: work, Tools: []opencode.Tool{b.ReplyTool(), b.FileTool()},
@@ -108,6 +116,7 @@ func startE2E(t *testing.T) *e2e {
 				return
 			}
 			b.SetOwner(k.Welcome.Owner)
+			b.SetKeyHolder(k.Welcome.UserID, k.Welcome.Shared)
 			b.SetRoom(k)
 			b.Serve(ctx, k, events)
 			b.SetRoom(nil)

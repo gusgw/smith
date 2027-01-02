@@ -234,7 +234,7 @@ func (m *machine) on(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := New(Config{Agent: "alice", Command: "tool", Directory: work}, m.agent, state, nil)
+	b := New(Config{Agent: "alice", Command: "tool", Directory: work}, m.agent, state, OpenRecords(m.state, time.Now))
 	m.b = b
 	go oc.ServeTools(ctx, opencode.ToolServer{Name: "matrix", Directory: work, Tools: []opencode.Tool{b.ReplyTool()}, OnConnect: b.ToolsConnected})
 	events := make(chan Event, 64)

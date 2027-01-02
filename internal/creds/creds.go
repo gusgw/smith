@@ -185,6 +185,8 @@ func Check(kind, value string, e Env) State {
 		present(path, path+", "+access, "make the folder, or revoke the grant")
 	case "room":
 		s.Detail = "a Matrix room; the key holder joins it when the owner invites the agent"
+	case "shared-room":
+		s.Detail = "a Matrix room shared with the owner's other agents on this machine that hold the same grant"
 	case "allow":
 		s.Detail = "a standing permission, applied within seconds"
 	case "gpu":

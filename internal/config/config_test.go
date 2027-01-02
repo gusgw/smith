@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"smith/internal/name"
 )
 
 func write(t *testing.T, text string) string {
@@ -120,6 +122,77 @@ func TestAModelEndpointOnAnAgentsPortIsRefused(t *testing.T) {
 		got := strings.Contains(c.Check().Error(), "which no agent can reach: ports 41000 to 41999 are kept for the agents")
 		if got != refused {
 			t.Errorf("%s: refused for its port: %v, want %v", endpoint, got, refused)
+		}
+	}
+}
+
+// The judge's settings are read, kept by a set-up that keeps its answers,
+// and fall back to the agents' endpoint; each thing wrong with them is said
+// with what to do, and the judge's key is never a key of the agents'.
+func TestTheJudgesSettings(t *testing.T) {
+	dir := t.TempDir()
+	bin, agents, own := filepath.Join(dir, "opencode"), filepath.Join(dir, "token"), filepath.Join(dir, "judge-token")
+	os.WriteFile(bin, nil, 0o755)
+	os.WriteFile(agents, []byte("x"), 0o600)
+	os.WriteFile(own, []byte("y"), 0o600)
+	head := `owner = "@alice:example.org"
+homeserver = "https://matrix.example.org"
+[model]
+endpoint = "https://models.example.org/v1"
+name = "some-model"
+token_file = "` + agents + `"
+[opencode]
+version = "2.2.6"
+binary = "` + bin + `"
+`
+	c, err := Load(write(t, head+"[judge]\nmodel = \"small\"\ntoken_file = \""+own+"\"\nbudget_tokens = 50000\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Judge.Model != "small" || c.JudgeEndpoint() != "https://models.example.org/v1" || c.Judge.BudgetTokens != 50000 {
+		t.Fatalf("%+v", c.Judge)
+	}
+	if got := c.Optional(); got != "\n[judge]\nmodel = \"small\"\ntoken_file = \""+own+"\"\nbudget_tokens = 50000\n" {
+		t.Fatalf("written again as %q", got)
+	}
+	c, err = Load(write(t, head+"[judge]\nendpoint = \"https://judge.example.org/v1\"\napi = \"anthropic\"\nmodel = \"small\"\ndeadline_seconds = 40\n"))
+	if err != nil || c.JudgeEndpoint() != "https://judge.example.org/v1" || c.Judge.API != "anthropic" || c.Judge.DeadlineSeconds != 40 {
+		t.Fatalf("%+v %v", c, err)
+	}
+	if c, err := Load(write(t, head)); err != nil || c.Judge != (Judge{}) || c.Optional() != "" {
+		t.Fatalf("without the section: %+v %v", c, err)
+	}
+	for section, want := range map[string]string{
+		"api = \"openai\"": "judge.model is empty",
+		"model = \"m\"\nendpoint = \"judge.example.org\"":                   "judge.endpoint \"judge.example.org\" is not an http or https address",
+		"model = \"m\"\nendpoint = \"https://j.example\"":                   "judge.endpoint \"https://j.example\" should end in /v1",
+		"model = \"m\"\napi = \"gemini\"":                                   "judge.api is \"gemini\"",
+		"model = \"m\"\ntoken_file = \"" + agents + "\"":                    "is a key of the agents'; give the judge a key of its own",
+		"model = \"m\"\ntoken_file = \"/etc/" + "x/none\"":                  "judge.token_file /etc/x/none cannot be read",
+		"model = \"m\"\ntoken_file = \"" + name.ConfigDir() + "/tokens/a\"": "is a key of the agents'; give the judge a key of its own",
+		"model = \"m\"\nbudget_tokens = -1":                                 "judge.budget_tokens is -1",
+		"model = \"m\"\ndeadline_seconds = 900":                             "judge.deadline_seconds is 900",
+		"model = \"m\"\nmode = \"decide\"":                                  "unknown setting \"judge.mode\"",
+	} {
+		if _, err := Load(write(t, head+"[judge]\n"+section+"\n")); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", section, err, want)
+		}
+	}
+}
+
+// An address is shown without a name or a password that it holds, and
+// otherwise as it is written, even one that cannot be read as an address.
+func TestAnAddressIsShownWithoutItsPassword(t *testing.T) {
+	for address, want := range map[string]string{
+		"https://matrix.example.org/":              "https://matrix.example.org/",
+		"https://me:secret@matrix.example.org/v1":  "https://hidden@matrix.example.org/v1",
+		"https://secret@matrix.example.org":        "https://hidden@matrix.example.org",
+		"https://me:sec ret@matrix.example.org/v1": "https://…@matrix.example.org/v1",
+		"not an address":                           "not an address",
+		"":                                         "",
+	} {
+		if got := Shown(address); got != want {
+			t.Errorf("%q is shown as %q, want %q", address, got, want)
 		}
 	}
 }

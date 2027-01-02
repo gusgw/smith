@@ -34,36 +34,50 @@ moment.
 
 | Type        | From   | Fields              | Meaning                         |
 |-------------|--------|---------------------|---------------------------------|
-| hello       | bridge | versions            | Opens the connection.           |
+| hello       | bridge | versions; shared if | Opens the connection.           |
+|             |        | it handles shared   |                                 |
+|             |        | rooms               |                                 |
 |             |        |                     |                                 |
 | welcome     | key    | version, user_id,   | The handshake succeeded.        |
-|             | holder | device_id, owner    |                                 |
+|             | holder | device_id, owner;   |                                 |
+|             |        | shared in answer    |                                 |
 |             |        |                     |                                 |
 | message     | key    | room, event_id,     | A message from the owner,       |
-|             | holder | sender, device,     | decrypted and checked.          |
-|             |        | trust, ts, content; | `content` is the event content  |
-|             |        | waiting if any      | as Matrix gives it.             |
-|             |        | wait; file if it    |                                 |
-|             |        | brings one; vote if |                                 |
-|             |        | it is a vote        |                                 |
+|             | holder | sender, device,     | decrypted and checked, or with  |
+|             |        | trust, ts, content; | `peer` from another of the      |
+|             |        | waiting if any      | owner's agents. `content` is    |
+|             |        | wait; file if it    | the event content as Matrix     |
+|             |        | brings one; vote if | gives it.                       |
+|             |        | it is a vote;       |                                 |
+|             |        | shared, and from    |                                 |
+|             |        | another agent peer  |                                 |
+|             |        | and exchange, in a  |                                 |
+|             |        | shared room         |                                 |
+|             |        |                     |                                 |
+| owner_left  | key    | room, event_id      | The owner is no longer a joined |
+|             | holder |                     | member of a shared room.        |
 |             |        |                     |                                 |
 | ack         | bridge | event_id            | The bridge has durably handed   |
 |             |        |                     | the message on.                 |
 |             |        |                     |                                 |
 | held        | key    | room, event_id,     | A message cannot be decrypted   |
-|             | holder | reason              | yet, or its device is not       |
-|             |        |                     | trusted yet. Sent once.         |
+|             | holder | reason; sender if   | yet, or its device is not       |
+|             |        | not the owner       | trusted yet. Sent once.         |
 |             |        |                     |                                 |
 | lost        | key    | room, event_id,     | A held message has been given   |
-|             | holder | reason              | up.                             |
+|             | holder | reason; sender if   | up.                             |
+|             |        | not the owner       |                                 |
 |             |        |                     |                                 |
 | refused     | key    | room, event_id,     | A message will never be         |
-|             | holder | reason              | delivered, for example a replay |
-|             |        |                     | or an unencrypted message.      |
+|             | holder | reason; sender if   | delivered, for example a replay |
+|             |        | not the owner       | or an unencrypted message.      |
 |             |        |                     |                                 |
 | send        | bridge | request, room,      | Post a message to a granted     |
 |             |        | body; html and      | room, or edit an earlier        |
-|             |        | replaces if wanted  | message of the agent's.         |
+|             |        | replaces if wanted; | message of the agent's.         |
+|             |        | mentions and        |                                 |
+|             |        | exchange in a       |                                 |
+|             |        | shared room         |                                 |
 |             |        |                     |                                 |
 | sent        | key    | request, event_id   | The send succeeded, now or      |
 |             | holder |                     | earlier under the same request  |
@@ -114,11 +128,13 @@ after newer ones. Messages that one key opens keep their order among
 themselves; only a message that waits for its file may come after them.
 `sent`, `send_failed`, `status` and `error` need no acknowledgement.
 
-`held`, `lost` and `refused` are for the owner. The bridge posts each as a
-notice in the room, with a `send` whose `request` is the kind, a hyphen and
-the event id, such as `refused-$abc:example.org`. The key holder keeps a
-notice until such a send has succeeded, and gives it again each time a bridge
-connects. A `held` is dropped when the message is delivered after all.
+`held`, `lost` and `refused` are for the owner; each carries `sender` when
+the message it is about was another agent's and not the owner's. The bridge
+posts each as a notice in the room, with a `send` whose `request` is the
+kind, a hyphen and the event id, such as `refused-$abc:example.org`. The key
+holder keeps a notice until such a send has succeeded, and gives it again
+each time a bridge connects. A `held` is dropped when the message is
+delivered after all.
 
 A `message` may carry `waiting`: how many more of the owner's messages the
 key holder has already fetched from the room and will examine after this
@@ -130,6 +146,47 @@ as after the machine was off.
 While a message waits for its acknowledgement, the bridge may still send
 `send` and `get_status`, and the key holder answers them at once. An `ack`
 that names no waiting message is ignored.
+
+## Rooms shared between agents
+
+A shared room holds the owner and several of the owner's agents on one
+machine. The root service lists, for each agent, the rooms it shares and the
+other agents that share each, every one with the public master key of its
+Matrix identity. The key holder reads that list and no other source: an
+account's name shows nothing.
+
+A bridge that handles shared rooms says so with `shared` in its `hello`, and
+the key holder answers with `shared` in its `welcome`. A bridge that does not
+say so is given nothing of a shared room, neither the owner's messages there
+nor anyone else's, because it would take every one of them for the owner's
+word to its own agent. The room waits, with its place kept, for a bridge that
+does.
+
+In a shared room the key holder passes on, besides the owner's messages, the
+text messages of each agent in the list, as a `message` with `peer` set and
+the agent as `sender`. It does so only if the message is encrypted, comes from
+a device that the agent's listed identity has signed, and the owner is a
+joined member of the room. Such a message is never a vote and never brings a
+file, and `waiting` is left out of every message in a shared room. `exchange`
+is what the sending agent's bridge named as the exchange, read from inside the
+encryption, as the mentions in `content` are. A message from anyone else is
+passed over, as in every room. Every message from such a room, the owner's
+too, has `shared` set: a bridge whose own list does not have the room passes
+it over, and does not take it for its agent's.
+
+To address other agents the bridge gives `mentions`, their Matrix ids, and
+`exchange`, the event id of the owner's message that opened the exchange. The
+key holder writes the message's mentions from them and never from the text. It
+refuses the send, with `retry` false, if the room is not a shared one, or a
+mention names someone who is not an agent in the list for that room, or one
+that has not joined it yet and so would never read the message. Every send to
+a shared room, with mentions or without, is refused while the owner is not a
+joined member, and while an agent that is a member does not have the identity
+in the list.
+
+When the owner leaves a shared room, or is removed from it, the key holder
+sends `owner_left` with the event that says so, in the room's order, and waits
+for its `ack` as for a message.
 
 ## Files
 

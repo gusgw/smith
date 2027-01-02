@@ -18,7 +18,19 @@ import (
 const (
 	ClaudeManaged     = "/etc/claude-code"
 	ClaudeManagedFile = ClaudeManaged + "/managed-settings.json"
+	// ClaudeWords holds instructions, which Claude Code gives its model at
+	// the start of every session, before any of its own or a project's
+	// (https://code.claude.com/docs/en/memory, "Deploy organization-wide
+	// CLAUDE.md"). No setting can leave this file out by its name.
+	ClaudeWords = ClaudeManaged + "/CLAUDE.md"
 )
+
+// ClaudeKeepsWords are the variables, each NAME=value, that have Claude Code
+// read its files of instructions whatever its other settings say, which the
+// agent's commands can write: with any of the three set there, release
+// 2.1.352 reads none of them, ClaudeWords among them. An owner who gives
+// Claude Code the option --bare or --safe-mode turns them off all the same.
+var ClaudeKeepsWords = []string{"CLAUDE_CODE_DISABLE_CLAUDE_MDS=0", "CLAUDE_CODE_SIMPLE=0", "CLAUDE_CODE_SAFE_MODE=0"}
 
 // claudeSecretRules keep Claude Code's file tools from a file called
 // secrets.txt and from anything in a folder called private/, wherever they

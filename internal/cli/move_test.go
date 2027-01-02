@@ -115,11 +115,17 @@ type machine struct {
 	// the request with that in the root service's place.
 	before func(rootd.Request)
 	refuse func(rootd.Request) string
+	// password and recovery are the account's.
+	password, recovery string
+	// newPassword lets a login in with whatever password the command chose.
+	newPassword bool
+	// service is the root service itself, for a test to add to.
+	service *rootd.Server
 }
 
 func newMachine(t *testing.T, hs *homeserver, owner string) *machine {
 	t.Helper()
-	m := &machine{t: t, hs: hs, state: t.TempDir(), home: t.TempDir(), out: &bytes.Buffer{}, errb: &bytes.Buffer{}}
+	m := &machine{t: t, hs: hs, password: movePassword, recovery: moveRecovery, state: t.TempDir(), home: t.TempDir(), out: &bytes.Buffer{}, errb: &bytes.Buffer{}}
 	// The sockets lie in a folder with a short name, whatever the test is
 	// called: a socket's path has at most 108 characters.
 	dir, err := os.MkdirTemp("", "mv-")
@@ -162,6 +168,7 @@ binary = "`+bin+`"
 			here.HomeDir = m.home
 			return &here, nil
 		}}
+	m.service = s
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go s.Serve(ctx, l)
@@ -224,7 +231,8 @@ func (m *machine) serve(conn net.Conn, real string) {
 			return
 		}
 	}
-	if r.Op != "keyholder" {
+	// What a look asks of a key holder, the root service answers itself.
+	if r.Op != "keyholder" || r.Look != nil {
 		up, err := net.Dial("unix", real)
 		if err != nil {
 			return
@@ -245,8 +253,18 @@ func (m *machine) serve(conn net.Conn, real string) {
 	switch r.Args[0] {
 	case "whoami":
 		say(map[string]any{"logged_in": m.device != "", "user_id": moveAccount, "device_id": m.device, "owner": "@owner:example.org"})
+	case "login":
+		if pw := read(); pw != m.password && !m.newPassword {
+			say(map[string]any{"type": "log", "text": "the homeserver did not accept the password"})
+			code = 1
+			break
+		}
+		m.device = m.hs.login()
+		say(map[string]any{"user_id": r.Args[1], "device_id": m.device, "recovery_key": m.recovery})
+	case "invites":
+		say(map[string]any{"from_owner": true, "room": "!new:example.org", "name": "a chat", "encrypted": "yes"})
 	case "recover":
-		if pw, key := read(), read(); pw != movePassword || key != moveRecovery {
+		if pw, key := read(), read(); pw != m.password || key != m.recovery {
 			say(map[string]any{"type": "log", "text": "restoring from the recovery key: the key is not this account's"})
 			code = 1
 			break
@@ -266,7 +284,7 @@ func (m *machine) serve(conn net.Conn, real string) {
 		m.adopted = read()
 		say(map[string]any{"adopted": []string{}})
 	case "others":
-		if pw := read(); pw != movePassword || m.noOthers {
+		if pw := read(); pw != m.password || m.noOthers {
 			say(map[string]any{"others": m.others(), "left": m.others(), "signed_out": false})
 			say(map[string]any{"type": "log", "text": "signing out the account's other devices: the homeserver did not accept the account's password for this"})
 			code = 1
@@ -742,7 +760,7 @@ func TestAnImportAsksBeforeItMakesAnything(t *testing.T) {
 		"a folder that is not empty":     {[]string{"--folder", full}, full + " is not empty"},
 		"a file in the folder's place":   {[]string{"--folder", filepath.Join(full, "mine.txt")}, "is not a folder"},
 		"a model that is no name":        {[]string{"--folder", into, "--model", "not a model"}, "is not a model's name"},
-		"a model token that is not here": {[]string{"--folder", into, "--model-token", "absent"}, "there is no model token absent"},
+		"a model token that is not here": {[]string{"--folder", into, "--model-token", "absent"}, "there is no model token of the name given"},
 	} {
 		code, out := to.run("yes\n", append([]string{"import", file}, c.args...)...)
 		if code == 0 || !strings.Contains(out, c.want) {

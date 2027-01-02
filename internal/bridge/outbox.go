@@ -226,6 +226,10 @@ func (b *Bridge) sendFile(ctx context.Context, path, caption, room string) (stri
 	}
 	name := safeName(filepath.Base(rel))
 	now := b.cfg.Now()
+	target := room
+	if target == "" {
+		target = b.roomNow(ctx)
+	}
 	b.mu.Lock()
 	recent := b.sends[:0]
 	for _, t := range b.sends {
@@ -235,10 +239,6 @@ func (b *Bridge) sendFile(ctx context.Context, path, caption, room string) (stri
 	}
 	b.sends = recent
 	tooMany := len(recent) >= MaxSendsPerHour
-	target := room
-	if target == "" {
-		target = b.state.LastRoom
-	}
 	b.mu.Unlock()
 	if tooMany {
 		return "", fmt.Errorf("%d files have been sent in the last hour, which is the limit; tell the owner in words instead", MaxSendsPerHour)
@@ -327,12 +327,12 @@ func fileKey(room string, sum hash.Hash) string {
 // does if it is restarting.
 func (b *Bridge) postFile(ctx context.Context, s khproto.SendFile) (string, error) {
 	var r Room
+	if s.Room == "" {
+		s.Room = b.roomNow(ctx)
+	}
 	for {
 		b.mu.Lock()
 		r = b.room
-		if s.Room == "" {
-			s.Room = b.state.LastRoom
-		}
 		b.mu.Unlock()
 		if r != nil {
 			break

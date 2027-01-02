@@ -747,6 +747,47 @@ def a_vote(m, owner, room, name, mport):
     ended = owner.cmd(cmd="wait_poll_end", poll=poll["event"], timeout=60)
     check("the poll is ended once the request is answered", ended.get("ended"), ended)
     post({"fallback": ANSWER})
+    time.sleep(5)
+    _, out = m.sh(f"{name} requests {AGENT}")
+    if "usage:" in out:
+        log("this release does not count requests")
+        return
+    check("the request is counted, and allowed, against the work done, without what was asked",
+          re.search(rf"{AGENT}: 1 permission request in ([2-9]|\d\d+) pieces of work since ", out) and "1 allowed" in out
+          and "push" not in out, out)
+
+
+def still(m, name, agent):
+    """What a look at a running agent in Matrix must leave as it is: when
+    each of its services last started, and the records that root writes."""
+    units = " ".join(f"{name}-{u}@{agent}.service" for u in ("box", "matrix", "bridge"))
+    _, out = m.sh(f"systemctl show -p Id,InvocationID,ActiveState,ActiveEnterTimestampMonotonic {units}; "
+                  f"systemctl is-enabled {name}-agent@{agent}.service; systemctl --user is-active {name}-ssh@{agent}.service; "
+                  f"sudo find /var/lib/{name}/agents/{agent} /etc/{name} /etc/systemd -maxdepth 1 -printf '%p %i %M %s %C@\\n' | sort; "
+                  f"getent passwd; getent group")
+    return out
+
+
+def a_look(m, name):
+    """With the option that only looks, each command that would change a
+    running agent in Matrix says so and leaves it running as it was: the
+    same services, started when they were. Nothing is checked where the
+    release has no such option."""
+    _, out = m.sh(f"{name} help")
+    if "--dry-run" not in out:
+        log("this release cannot only look")
+        return
+    before, asked = still(m, name, AGENT), ["stop", "restart", "enable", "disable", "verify"]
+    for command in [f"{c} {AGENT}" for c in asked] + [f"model {AGENT} another-model", f"grant {AGENT} memory 1400M", f"revoke {AGENT} bind ~/work",
+                                                     f"new {AGENT} --folder ~/work", f"export {AGENT} ~/not-written.tar.gz", f"shell {AGENT}"]:
+        ok, out = m.sh(f"{name} {command} --dry-run")
+        check(f"'{command}' only looked at says what it would do", ok and "Would " in out and "Nothing was changed." in out, out)
+    ok, out = m.sh(f"{name} remove {AGENT} --dry-run; test ! -e ~/not-written.tar.gz && echo none-written")
+    check("removing it is refused while it runs, as without the option, and no archive was written",
+          "stop it first" in out and "none-written" in out, out)
+    after = still(m, name, AGENT)
+    check("nothing was started, stopped, written or granted", before == after,
+          "\n".join(l for l in after.splitlines() if l not in before.splitlines()))
 
 
 def a_pin(m, owner, room, name, mport):
@@ -966,6 +1007,7 @@ def main():
             a_file(m, owner, room, name, mport)
         if room:
             a_vote(m, owner, room, name, mport)
+            a_look(m, name)
             a_pin(m, owner, room, name, mport)
             a_planted_plugin(m, owner, room, name, mport, a.keys)
             a_shell(m, name, a.keys)

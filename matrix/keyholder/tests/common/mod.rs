@@ -172,8 +172,14 @@ impl Owner {
     }
 
     pub async fn create_room(&self, invite: &OwnedUserId) -> Result<OwnedRoomId> {
+        self.create_room_for(std::slice::from_ref(invite)).await
+    }
+
+    /// Makes an encrypted room and invites each of these accounts to it, as
+    /// for a room shared between agents.
+    pub async fn create_room_for(&self, invite: &[OwnedUserId]) -> Result<OwnedRoomId> {
         let mut req = create_room::v3::Request::new();
-        req.invite = vec![invite.clone()];
+        req.invite = invite.to_vec();
         req.initial_state = vec![
             InitialStateEvent::with_empty_state_key(
                 RoomEncryptionEventContent::with_recommended_defaults(),
@@ -214,6 +220,27 @@ impl Owner {
             .await?
             .response
             .event_id)
+    }
+
+    /// Sends a message that mentions these accounts, as Element does when
+    /// the owner picks a name from its list.
+    pub async fn send_to(
+        &self,
+        room: &OwnedRoomId,
+        text: &str,
+        mentions: &[&OwnedUserId],
+    ) -> Result<OwnedEventId> {
+        self.send_content(
+            room,
+            json!({"msgtype": "m.text", "body": text, "m.mentions": {"user_ids": mentions}}),
+        )
+        .await
+    }
+
+    /// Leaves a room.
+    pub async fn leave(&self, room: &OwnedRoomId) -> Result<()> {
+        self.room(room).await?.leave().await?;
+        Ok(())
     }
 
     /// Marks another user's identity as verified, as the emoji comparison
@@ -524,6 +551,9 @@ pub struct KeyHolder {
     pub password: Option<String>,
     pub recovery_key: Option<String>,
     pub device: Option<String>,
+    /// Whether the bridge that connects says that it handles rooms shared
+    /// between agents.
+    pub shared: bool,
 }
 
 impl KeyHolder {
@@ -541,6 +571,7 @@ impl KeyHolder {
             password: None,
             recovery_key: None,
             device: None,
+            shared: false,
         })
     }
 
@@ -562,6 +593,7 @@ impl KeyHolder {
                 self.dir.path().join("passphrase"),
             )
             .env("KEYHOLDER_ROOMS_FILE", self.dir.path().join("rooms"))
+            .env("KEYHOLDER_SHARED_FILE", self.dir.path().join("shared"))
             .env("KEYHOLDER_SOCKET", self.socket())
             .envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .kill_on_drop(true);
@@ -653,6 +685,35 @@ impl KeyHolder {
         Ok(())
     }
 
+    /// Writes the list of rooms shared between agents, as the root service
+    /// does: each room with the agents that share it with this one, by
+    /// account and public master key.
+    pub fn share(&self, rooms: &[(&OwnedRoomId, &[(&OwnedUserId, &str)])]) -> Result<()> {
+        let mut text = String::new();
+        for (room, peers) in rooms {
+            text.push_str(&format!("{room}\n"));
+            for (user, key) in *peers {
+                text.push_str(&format!("{room} {user} {key}\n"));
+            }
+        }
+        let path = self.dir.path().join("shared");
+        let tmp = self.dir.path().join("shared.new");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    /// The public master key of the agent's own identity, as its key holder
+    /// recorded it for the root service.
+    pub async fn own_identity(&self) -> Result<String> {
+        let out = self.command_output(&["whoami"], &[]).await?;
+        let v: Value = serde_json::from_str(out.lines().last().unwrap_or("{}"))?;
+        v["self"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("the key holder has not recorded its own identity: {v}"))
+    }
+
     pub fn socket(&self) -> PathBuf {
         self.dir.path().join("keyholder.sock")
     }
@@ -666,10 +727,11 @@ impl KeyHolder {
             conn: None,
             socket: self.socket(),
             pid,
+            shared: self.shared,
         };
         let deadline = tokio::time::Instant::now() + WAIT;
         loop {
-            match Bridge::connect(&self.socket()).await {
+            match Bridge::connect(&self.socket(), self.shared).await {
                 Ok(b) => {
                     r.conn = Some(b);
                     return Ok(r);
@@ -758,14 +820,18 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    pub async fn connect(path: &std::path::Path) -> Result<Bridge> {
+    /// Connects as a bridge does. `shared` says whether it handles rooms
+    /// shared between agents, which a bridge from before them does not say.
+    pub async fn connect(path: &std::path::Path, shared: bool) -> Result<Bridge> {
         let stream = tokio::net::UnixStream::connect(path).await?;
         let (read, mut writer) = stream.into_split();
         // A key holder that refuses the connection, as when busy, may close
         // it before the hello is written; its answer is still there to read.
-        let wrote = writer
-            .write_all(b"{\"type\":\"hello\",\"versions\":[1]}\n")
-            .await;
+        let mut hello = json!({"type": "hello", "versions": [1]});
+        if shared {
+            hello["shared"] = json!(true);
+        }
+        let wrote = writer.write_all(format!("{hello}\n").as_bytes()).await;
         let mut lines = BufReader::new(read).lines();
         let first = tokio::time::timeout(WAIT, lines.next_line())
             .await
@@ -805,6 +871,8 @@ pub struct Running {
     conn: Option<Bridge>,
     socket: PathBuf,
     pub pid: u32,
+    /// Whether the bridge says that it handles rooms shared between agents.
+    pub shared: bool,
 }
 
 impl Running {
@@ -815,7 +883,7 @@ impl Running {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let deadline = tokio::time::Instant::now() + WAIT;
         loop {
-            match Bridge::connect(&self.socket).await {
+            match Bridge::connect(&self.socket, self.shared).await {
                 Ok(b) => {
                     self.conn = Some(b);
                     return Ok(());
@@ -828,6 +896,11 @@ impl Running {
 
     fn conn(&mut self) -> &mut Bridge {
         self.conn.as_mut().expect("connected")
+    }
+
+    /// The key holder's welcome to the bridge connected now.
+    pub fn welcome(&mut self) -> Value {
+        self.conn().welcome.clone()
     }
 
     /// The next line, or None after the wait.

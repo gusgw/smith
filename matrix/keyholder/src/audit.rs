@@ -58,6 +58,9 @@ pub(crate) struct Auditor {
     pub owner: OwnedUserId,
     pub me: OwnedUserId,
     pub rooms_file: std::path::PathBuf,
+    /// The rooms shared between agents, which are checked as the others
+    /// are, for the owner's messages alone.
+    pub shared_file: std::path::PathBuf,
     pub page: u32,
     pub pages: u32,
     pub every_secs: u64,
@@ -81,12 +84,20 @@ impl Auditor {
             stuck_after_secs: self.stuck_after_secs,
             ..Default::default()
         };
-        let granted: Vec<String> = std::fs::read_to_string(&self.rooms_file)
+        let mut granted: Vec<String> = std::fs::read_to_string(&self.rooms_file)
             .unwrap_or_default()
             .lines()
             .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .collect();
+        for room in crate::shared::Shared::read(&self.shared_file)
+            .unwrap_or_default()
+            .rooms()
+        {
+            if !granted.iter().any(|g| g == room.as_str()) {
+                granted.push(room.to_string());
+            }
+        }
         for room in granted {
             let Ok(room_id) = RoomId::parse(&room) else {
                 continue;

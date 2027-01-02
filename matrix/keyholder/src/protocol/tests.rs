@@ -226,6 +226,21 @@ async fn conversations_replay() {
                                 })
                                 .unwrap_or_else(|| panic!("{name}: no ack for {id}"));
                         }
+                        (_, Some("owner_left")) => {
+                            let id = line["event_id"].as_str().unwrap().to_string();
+                            session
+                                .deliver_left(&mut backend, line["room"].as_str().unwrap(), &id)
+                                .await
+                                .unwrap();
+                            i = (i..steps.len())
+                                .find(|&j| {
+                                    steps[j].from.as_deref() == Some("bridge")
+                                        && steps[j].line.as_ref().is_some_and(|l| {
+                                            l["type"] == "ack" && l["event_id"] == id.as_str()
+                                        })
+                                })
+                                .unwrap_or_else(|| panic!("{name}: no ack for {id}"));
+                        }
                         (_, Some("held" | "lost" | "refused")) => {
                             session
                                 .notify(&serde_json::from_value(line.clone()).unwrap())

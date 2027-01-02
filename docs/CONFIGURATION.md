@@ -46,11 +46,16 @@ problem in it is reported at once, by set-up and by `smith doctor`.
   the program that runs the agent inside its box, and where set-up
   downloaded it. Set-up writes both; leave them alone.
 
-Three more sections may be added by hand; set-up does not ask about them,
+Four more sections may be added by hand; set-up does not ask about them,
 and keeps them as they are:
 
     [backlog]
     messages = 5
+    minutes = 60
+
+    [shared]
+    messages = 12
+    pair = 6
     minutes = 60
 
     [files]
@@ -62,11 +67,25 @@ and keeps them as they are:
     model = "whisper-1"
     token_file = ""
 
+    [judge]
+    endpoint = "https://models.example.org/v1"
+    api = "openai"
+    model = "small-model"
+    token_file = "/etc/smith/judge-token"
+    budget_tokens = 1000000
+    deadline_seconds = 20
+
 - **backlog.messages** and **backlog.minutes:** when messages have waited
   while an agent was away, smith asks in the room before passing them on if
   more than this many have piled up, or any has waited longer than this
   many minutes. Left out, they are five messages and an hour. They apply
   from each agent's next start.
+- **shared.messages**, **shared.pair** and **shared.minutes:** in a room that
+  agents share, what the agents may say to each other after one message of
+  yours to an agent there: how many messages in all, how many between any two
+  agents, and for how many minutes. Left out, they are twelve messages, six,
+  and an hour. They apply from each agent's next start. See "A room shared
+  between agents" in [GUIDE.md](GUIDE.md).
 - **files.max_mb** and **files.keep_days:** the largest file an agent takes
   from you or sends you, in megabytes, and how many days a file you sent
   stays in its inbox. Left out, they are 25 MB and seven days. They apply
@@ -78,6 +97,47 @@ and keeps them as they are:
   The token file holds the service's key, if it needs one, readable only by
   root; each agent's bridge gets a copy. Without the section, voice messages
   are not transcribed. It applies from each agent's next start.
+- **judge.model**, with the other settings of `[judge]`: the model that an
+  agent's judge asks. A judge records what it would have decided about each of
+  the agent's permission requests, and decides none; section 4 of the guide
+  describes it. An agent has a judge only once you set it one with
+  `smith judge NAME record`, and that command is refused until `judge.model`
+  is set. The settings apply from each agent's next start.
+  - **judge.endpoint:** the endpoint's address, ending in `/v1`. Left out, it
+    is `model.endpoint`. The judge may connect to this endpoint's addresses
+    and to nothing else. If you give a name, its addresses are looked up each
+    time an agent starts; an address needs no looking up.
+  - **judge.api:** `openai`, for the common OpenAI-compatible form, which it
+    is if left out, or `anthropic`, for Anthropic's own: smith then posts to
+    the endpoint's `/messages` with the key as `x-api-key`.
+  - **judge.token_file:** the full path of a file holding the judge's own key,
+    readable only by root (`chmod 600`). Empty if the endpoint needs none. It
+    may not be `model.token_file` or a file in `/etc/smith/tokens`, which are
+    the agents': give the judge a key of its own, with a spending limit where
+    your provider offers one. Each agent's judge gets a copy that only it can
+    read.
+  - **judge.budget_tokens:** how many tokens each agent's judge may use in a
+    month, as the endpoint counts them. Left out, a million. When they are
+    used up the judge rests until the next month, by the calendar of
+    Coordinated Universal Time, and says so once in the agent's room. The
+    number is for each agent, so five agents with judges may use five times as
+    many.
+  - **judge.deadline_seconds:** how long the model has to answer, from 1 to
+    300. Left out, 20. A request that is not judged in time is recorded as one
+    that the judge would have asked you about.
+
+## Your standing instructions
+
+`/etc/smith/standing.md`, if you make it, is given to every agent that runs
+OpenCode or Claude Code at each of its starts; the guide says more. It is
+plain text in UTF-8, of at most 64 KiB, and a file itself and not a link. An
+OpenCode agent has it at the end of the instructions that smith writes for it.
+A Claude Code agent has it in its box as `/etc/claude-code/CLAUDE.md`, which
+is where Claude Code reads an organisation's instructions. Claude Code takes a
+whole path after an `@` there, as in `@/home/you/agents/coder/notes.md`, for
+the name of another file to read. If the file is in the agent's working
+folder, it does so without asking, and then the agent can write what is read.
+To name a path and have no file read, put it in backquotes.
 
 ## Each agent's settings
 
@@ -106,6 +166,12 @@ only root reads, and are changed with commands, never by hand.
   the guide describes. `smith grants NAME` lists them, `smith creds NAME`
   says whether each is in order, and the record keeps a log of every change
   in `grants.log`.
+- **Its judge:** `smith judge NAME record` gives the agent a judge, which
+  records what it would have decided about each permission request while you
+  answer them all as before, and `smith judge NAME off` ends that, each from
+  the agent's next start. There is no other setting: a judge decides nothing.
+  `smith judge NAME` shows how its verdicts compare with your answers, and
+  `smith status` marks an agent that has one.
 - **Start at boot:** `smith enable NAME` and `smith disable NAME`.
 - **Moved:** `smith export NAME FILE` marks the agent as moved to another
   machine, after which it is not started on this one; `smith export NAME
@@ -124,6 +190,10 @@ They win over a variable of the same name that you grant.
   commands with the shell that the box's restriction covers.
 - **`DISABLE_AUTOUPDATER`** and **`DISABLE_UPDATES`** are `1`: the release is
   the one smith installed, which the box cannot change.
+- **`CLAUDE_CODE_DISABLE_CLAUDE_MDS`**, **`CLAUDE_CODE_SIMPLE`** and
+  **`CLAUDE_CODE_SAFE_MODE`** are `0`, and only if you have standing
+  instructions: with any of them on, Claude Code would not read those. The
+  options `--bare` and `--safe-mode`, if you give them, still turn them off.
 - **`CLAUDE_CODE_NO_FLICKER`** is `1`: Claude Code draws its whole screen, and
   so draws it again for a terminal that attaches.
 
@@ -179,6 +249,13 @@ once if it is running, and keeps no copy in the agent's record.
   from the tarball; the `smith` command beside them in the matching `bin`.
 - **The services:** set-up writes them to `/etc/systemd/system`, and the ssh
   filter, which runs as you, to `/etc/systemd/user`.
+- **An agent's judge:** its record and its count of the month's tokens are in
+  the folder `judge` of the agent's record,
+  `/var/lib/smith/agents/NAME/judge`, which only the judge's own account and
+  root can read; its copy of its key is the file `judge-token` beside that. No
+  service file is written for a judge: the root service starts one with its
+  agent, as a temporary service named `smith-judge@NAME`, and only for an
+  agent that is set to have one.
 - **The agents' records:** `/var/lib/smith/agents`, with each agent's grants,
   its key holder's encrypted store and its conversation, readable only by
   root and by the agent's own service accounts. `smith remove` deletes an

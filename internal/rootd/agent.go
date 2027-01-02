@@ -166,6 +166,7 @@ func (s *Server) setUpServices(ctx context.Context, a Agent) error {
 		"KEYHOLDER_ROOMS_FILE=" + rooms,
 		"KEYHOLDER_ACCEPTED_FILE=" + filepath.Join(dir, "accepted"),
 		"KEYHOLDER_IDENTITY_FILE=" + filepath.Join(dir, "identity"),
+		"KEYHOLDER_SHARED_FILE=" + s.sharedKeysFile(a.Name),
 		"KEYHOLDER_BRIDGE_UID=" + strconv.Itoa(buid),
 		"KEYHOLDER_FILES_DIR=" + s.filesInDir(a.Name),
 		"KEYHOLDER_MAX_FILE_BYTES=" + strconv.Itoa(s.Config.Files.MaxBytes()),
@@ -200,6 +201,19 @@ func (s *Server) setUpServices(ctx context.Context, a Agent) error {
 	if a.Program != nil {
 		way = []string{"BRIDGE_CLAUDE_SOCKET=" + filepath.Join(s.serverDir(a.Name), units.ServerSocketName)}
 	}
+	// The agent's judge, if its owner has set it one. What goes wrong with
+	// it never keeps the agent from starting: the agent then has no judge
+	// for this run, and the start says why.
+	judged, err := s.setUpJudge(ctx, a, buid, bgid)
+	if err != nil {
+		log.Printf("%s: its judge cannot be set up: %v", a.Name, err)
+		s.judgeTrouble.Store(a.Name, err.Error())
+		os.Remove(s.judgeEnvFile(a.Name))
+		judged = nil
+	} else {
+		s.judgeTrouble.Delete(a.Name)
+	}
+	way = append(way, judged...)
 	bridgeEnv := strings.Join(append(append([]string{
 		"BRIDGE_AGENT=" + a.Name,
 		"BRIDGE_STATE_DIR=" + filepath.Join(dir, "bridge"),
@@ -210,6 +224,10 @@ func (s *Server) setUpServices(ctx context.Context, a Agent) error {
 		"BRIDGE_FOLDERS_FILE=" + rec.FoldersFile(),
 		"BRIDGE_BACKLOG_MESSAGES=" + strconv.Itoa(s.Config.Backlog.Messages),
 		"BRIDGE_BACKLOG_MINUTES=" + strconv.Itoa(s.Config.Backlog.Minutes),
+		"BRIDGE_SHARED_FILE=" + s.sharedNamesFile(a.Name),
+		"BRIDGE_SHARED_MESSAGES=" + strconv.Itoa(s.Config.Shared.Messages),
+		"BRIDGE_SHARED_PAIR=" + strconv.Itoa(s.Config.Shared.Pair),
+		"BRIDGE_SHARED_MINUTES=" + strconv.Itoa(s.Config.Shared.Minutes),
 		"BRIDGE_INBOX_DIR=" + s.inboxDir(a.Name),
 		"BRIDGE_INBOX_DAYS=" + strconv.Itoa(s.Config.Files.KeepDays),
 		"BRIDGE_OUTBOX_DIR=" + s.outboxDir(a.Name),
@@ -309,15 +327,30 @@ var masterKey = regexp.MustCompile(`^[A-Za-z0-9+/]{43}$`)
 // record to the other's by way of this service, so that no caller can name
 // one; and the agent that takes it accepts it only if the homeserver shows
 // the same (the key holder's settle_identity).
-func (s *Server) passOn(ctx context.Context, from, to string) (bool, error) {
+func (s *Server) passOn(ctx context.Context, d *deeds, from, to string) (bool, error) {
 	if from == to {
 		return false, errors.New("an agent cannot hand your identity to itself")
 	}
-	if _, err := s.readAgent(to); err != nil {
+	taker, err := s.readAgent(to)
+	if err != nil {
 		return false, err
 	}
-	if _, err := s.readAgent(from); err != nil {
+	giver, err := s.readAgent(from)
+	if err != nil {
 		return false, err
+	}
+	if d.looking() {
+		// Which identity each has, its key holder alone knows, and a look
+		// runs no key holder.
+		for _, a := range []*Agent{giver, taker} {
+			if login, _ := s.loginByRecord(a); !login {
+				return false, fmt.Errorf("%s is not logged in to Matrix yet; finish making it with %s new %s", a.Name, name.Command(), a.Name)
+			}
+		}
+		if s.OwnerOf(*giver) != s.OwnerOf(*taker) {
+			return false, fmt.Errorf("%s belongs to %s, and %s to %s", to, s.OwnerOf(*taker), from, s.OwnerOf(*giver))
+		}
+		return true, d.do(fmt.Sprintf("have %s take your identity from %s, unless it trusts that one already", to, from), nil)
 	}
 	src, err := s.whoami(ctx, from)
 	if err != nil {

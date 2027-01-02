@@ -24,6 +24,7 @@ import (
 
 	"smith/internal/khproto"
 	"smith/internal/opencode"
+	"smith/internal/tally"
 )
 
 // Room is where the bridge posts: the key holder, or a fake in tests.
@@ -71,6 +72,21 @@ type Config struct {
 	MaxFileBytes                  int64
 	SecretsFile                   string
 	Now                           func() time.Time
+	// JudgeSocket is the socket of the agent's judge, which is told of each
+	// permission request and records what it would have decided; empty if
+	// the agent has none. JudgeWait is how long the bridge waits for it to
+	// take a request, or JudgeWait's own default if zero.
+	JudgeSocket string
+	JudgeWait   time.Duration
+	// SharedFile lists the rooms that the agent shares with other agents
+	// of its owner's, and for each the agents that share it: a line ROOM,
+	// and a line ROOM NAME ACCOUNT for each of them. The root service
+	// writes it when such a grant changes. SharedMessages, SharedPair and
+	// SharedLife are the budgets of an exchange between agents there; zero
+	// means DefaultSharedMessages, DefaultSharedPair and DefaultSharedLife.
+	SharedFile                 string
+	SharedMessages, SharedPair int
+	SharedLife                 time.Duration
 	// Durable makes the agent's acceptance of a message last through a
 	// power cut before the message is acknowledged: OpenCode's database is
 	// safe from a crash, not from a cut. Nil does
@@ -91,19 +107,11 @@ var (
 	RunAllowance   = 12 * time.Hour
 )
 
-// Judge decides a permission request. Until auto mode it always
-// asks the owner; this is the one place a judge will be added.
-type Judge func(Request) string
-
-// AskOwner is the only judge for now.
-func AskOwner(Request) string { return "ask" }
-
 // Bridge serves one agent.
 type Bridge struct {
 	cfg     Config
 	agent   Agent
 	state   *State
-	judge   Judge
 	records *Records
 
 	// passing is held while the agent's answers are passed on, or the
@@ -111,8 +119,14 @@ type Bridge struct {
 	// start and its first connection to OpenCode. It comes before mu.
 	passing sync.Mutex
 
-	mu   sync.Mutex // guards state, room, noPolls, unacked, repeats and the rules' record
+	mu   sync.Mutex // guards state, room, noPolls, unacked, repeats, said and the rules' record
 	room Room
+	// said are the owner's newest messages to the agent, for the judge, and
+	// resting the month for which the room is being told that the judge
+	// rests. judging counts what is on its way to the judge.
+	said    []said
+	resting string
+	judging sync.WaitGroup
 	// noPolls is set when the key holder cannot post polls.
 	noPolls bool
 	// unacked is set from handing a message from a room to the agent until
@@ -148,6 +162,15 @@ type Bridge struct {
 		codes string
 		at    time.Time
 	}
+	// self is the agent's own Matrix id, and sharedKeys whether its key
+	// holder handles rooms shared between agents; shared is the record of
+	// the exchanges there, and sharedErr the last failure to read the list
+	// of such rooms, logged once (shared.go).
+	self       string
+	sharedKeys bool
+	giving     sync.Mutex // held while other agents' messages are given
+	shared     *sharedRecord
+	sharedErr  string
 }
 
 // New returns a bridge. The room is set when the key holder connects.
@@ -158,8 +181,8 @@ func New(cfg Config, agent Agent, state *State, records *Records) *Bridge {
 	if cfg.Program == "" {
 		cfg.Program = "OpenCode"
 	}
-	return &Bridge{cfg: cfg, agent: agent, state: state, judge: AskOwner, records: records, toolsUp: make(chan struct{}),
-		active: cfg.Now()}
+	return &Bridge{cfg: cfg, agent: agent, state: state, records: records, toolsUp: make(chan struct{}),
+		active: cfg.Now(), shared: loadShared(sharedDir(state))}
 }
 
 // SetOwner records the owner's Matrix id, which the key holder reports.
@@ -180,12 +203,12 @@ func (b *Bridge) send(ctx context.Context, s khproto.Send) (string, error) {
 	// The key holder may be restarting: wait for it while the caller's
 	// time allows, rather than fail at once.
 	var r Room
+	if s.Room == "" {
+		s.Room = b.roomNow(ctx)
+	}
 	for {
 		b.mu.Lock()
 		r = b.room
-		if s.Room == "" {
-			s.Room = b.state.LastRoom
-		}
 		b.mu.Unlock()
 		if r != nil {
 			break
@@ -272,6 +295,18 @@ func (b *Bridge) say(ctx context.Context, room, request, text string) {
 // message is fully handled, after which the caller acknowledges it; an
 // error means it was not, and it will come again.
 func (b *Bridge) HandleMessage(ctx context.Context, m *khproto.Message) error {
+	// A room shared between agents has rules of its own, and so has
+	// whatever another agent wrote (shared.go).
+	if room := b.sharedRoom(m.Room); room != nil || m.Peer || m.Shared {
+		return b.handleShared(ctx, m, room)
+	}
+	return b.handle(ctx, m, nil)
+}
+
+// handle takes a message of the owner's that is for this agent. In a room
+// shared between agents, address gives the message's text without the
+// names that it begins with.
+func (b *Bridge) handle(ctx context.Context, m *khproto.Message, address func(string) string) error {
 	msgtype, text := textOf(m)
 	b.mu.Lock()
 	b.state.LastRoom = m.Room
@@ -299,6 +334,9 @@ func (b *Bridge) HandleMessage(ctx context.Context, m *khproto.Message) error {
 	switch {
 	case slices.Contains([]string{"m.text", "m.notice", "m.emote"}, msgtype):
 		body = stripReplyFallback(text)
+		if address != nil {
+			body = address(body)
+		}
 		if strings.TrimSpace(body) == "" {
 			log.Printf("passed over %s: it is empty", m.EventID)
 			return nil
@@ -331,8 +369,12 @@ func (b *Bridge) pass(ctx context.Context, m *khproto.Message, body string, prom
 			return err
 		}
 	}
+	if !promptOnly {
+		b.noteSaid(m.EventID, body)
+	}
 	b.newPrompt(m.EventID)
 	b.setUnacked(true)
+	b.noteRoom(m.EventID, m.Room)
 	return b.agent.Prompt(ctx, m.EventID, b.header(m)+body, false)
 }
 
@@ -403,7 +445,7 @@ func (b *Bridge) newPrompt(turn string) {
 // shows it the prompt's details.
 func (b *Bridge) header(m *khproto.Message) string {
 	t := time.UnixMilli(m.TS).UTC().Format("2006-01-02 15:04 UTC")
-	return fmt.Sprintf("[Matrix message from %s in room %s, event %s, at %s]\n", m.Sender, m.Room, m.EventID, t)
+	return fmt.Sprintf("[Matrix message from %s in room %s, event %s, at %s]\n", m.Sender, m.Room, m.EventID, t) + b.sharedNote(m.Room)
 }
 
 // stripReplyFallback removes the quoted lines Matrix clients put at the top
@@ -432,7 +474,7 @@ func (b *Bridge) command(ctx context.Context, m *khproto.Message, body string) (
 	reply := func(s string) { b.say(ctx, m.Room, "re-"+m.EventID, s) }
 	switch {
 	case strings.EqualFold(text, "!status"):
-		reply(b.statusText(ctx))
+		reply(b.statusText(ctx) + b.sharedStatus(m.Room))
 		return true, nil
 	case strings.EqualFold(text, "!stop"):
 		if err := b.agent.Interrupt(ctx); err != nil {
@@ -445,8 +487,10 @@ func (b *Bridge) command(ctx context.Context, m *khproto.Message, body string) (
 		}
 		return true, nil
 	case len(text) > 5 && strings.EqualFold(text[:5], "!now "):
+		b.noteSaid(m.EventID, text[5:])
 		b.newPrompt(m.EventID)
 		b.setUnacked(true)
+		b.noteRoom(m.EventID, m.Room)
 		return true, b.agent.Prompt(ctx, m.EventID, b.header(m)+strings.TrimSpace(text[5:]), true)
 	}
 	if g := answerRe.FindStringSubmatch(text); g != nil {
@@ -552,6 +596,7 @@ func (b *Bridge) settle(ctx context.Context, p *Pending, outcome string, err err
 	b.active = b.cfg.Now()
 	b.mu.Unlock()
 	b.records.Add(p, outcome)
+	b.tellJudge(p, outcome)
 	b.update(ctx, p, outcome)
 }
 
@@ -709,16 +754,16 @@ func (b *Bridge) relist(ctx context.Context, before map[string]bool) {
 	}
 }
 
-// ask passes a new request to the judge, which for now always asks the
-// owner, and posts it.
+// ask puts a new request to the owner: every request, always. An agent's
+// judge, if it has one, is told of the request beside that, for its record
+// of what it would have decided. Nothing here waits for it, and it tells
+// the bridge no verdict, so that nothing it concludes can answer a request.
 func (b *Bridge) ask(ctx context.Context, r Request) {
-	if b.judge(r) != "ask" {
-		return
-	}
+	room := b.roomNow(ctx)
 	b.mu.Lock()
 	code := newCode(b.state.Used, b.state.Pending)
 	b.state.Used[code] = true
-	p := &Pending{Code: code, Kind: r.Kind, RequestID: r.ID, Room: b.state.LastRoom,
+	p := &Pending{Code: code, Kind: r.Kind, RequestID: r.ID, Room: room,
 		Summary: summary(code, r), Created: b.cfg.Now(), Questions: r.Questions}
 	b.state.Pending[code] = p
 	err := b.state.Save()
@@ -727,12 +772,17 @@ func (b *Bridge) ask(ctx context.Context, r Request) {
 		log.Printf("saving the request %s: %v", code, err)
 		return
 	}
-	b.records.Add(p, "asked")
+	b.records.Add(p, tally.Asked)
+	b.consult(p, r)
 	b.post(ctx, p, r)
 }
 
 func (b *Bridge) post(ctx context.Context, p *Pending, r Request) {
 	body, htmlBody := b.requestText(p, r)
+	if hint := b.sharedAnswer(p); hint != "" {
+		body += "\n" + hint
+		htmlBody += "<p>" + html.EscapeString(hint) + "</p>"
+	}
 	if len(body)+len(htmlBody) > maxMessage {
 		htmlBody = ""
 	}
@@ -937,6 +987,7 @@ func (b *Bridge) standing() []string {
 // four hours, drops held messages left for a day and expired "run"
 // allowances, and posts an alert if the agent seems stuck.
 func (b *Bridge) Tick(ctx context.Context) {
+	b.givePeers(ctx) // whatever event may have been missed
 	now := b.cfg.Now()
 	b.mu.Lock()
 	var due []*Pending
@@ -995,6 +1046,10 @@ func (b *Bridge) ToolsConnected() { b.toolsOnce.Do(func() { close(b.toolsUp) }) 
 func (b *Bridge) Notice(ctx context.Context, n any) {
 	switch m := n.(type) {
 	case *khproto.Held:
+		if m.Sender != "" {
+			b.say(ctx, m.Room, "held-"+m.EventID, fmt.Sprintf("A message from %s is held, and not passed on to this agent: %s.", b.agentName(m.Room, m.Sender), m.Reason))
+			return
+		}
 		text := fmt.Sprintf("A message of yours cannot be read yet (%s). I will pass it on when I can.", m.Reason)
 		if strings.Contains(m.Reason, "accept the change at the terminal") {
 			text = fmt.Sprintf("A message of yours is held: %s. At the terminal, run %s accept %s to see the change and accept it.",
@@ -1014,6 +1069,10 @@ func (b *Bridge) Notice(ctx context.Context, n any) {
 		}
 		b.say(ctx, m.Room, "held-"+m.EventID, text)
 	case *khproto.Lost:
+		if m.Sender != "" {
+			b.say(ctx, m.Room, "lost-"+m.EventID, fmt.Sprintf("A message from %s could not be read and has been given up (%s). It was never passed on to this agent.", b.agentName(m.Room, m.Sender), m.Reason))
+			return
+		}
 		b.say(ctx, m.Room, "lost-"+m.EventID, fmt.Sprintf("A message of yours could not be read and has been given up (%s). Please send it again.", m.Reason))
 	case *khproto.Refused:
 		b.say(ctx, m.Room, "refused-"+m.EventID, fmt.Sprintf("A message was refused and not passed on: %s.", m.Reason))
@@ -1062,17 +1121,22 @@ func (b *Bridge) ReplyTool() opencode.Tool {
 	return opencode.Tool{
 		Name: "reply",
 		Description: "Send a message to the owner in a Matrix room. This is the only way to reach the owner. " +
-			"room is the room id from the message you are answering; it defaults to the room of the latest message.",
+			"room is the room id from the message you are answering; it defaults to the room of the latest message. " +
+			"In a room that the owner shares with other agents of theirs, to names the agents that the message is also for.",
 		InputSchema: map[string]any{
 			"properties": map[string]any{
 				"text": map[string]any{"type": "string", "description": "The message, in plain text."},
 				"room": map[string]any{"type": "string", "description": "The room id, such as !abc:example.org."},
+				"to": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
+					"description": "Only in a room that the owner shares with other agents of theirs: the names of the agents that the message is also for, which wakes them. " +
+						"Leave it out to answer the owner alone."},
 			},
 			"required": []string{"text"},
 		},
 		Handler: func(ctx context.Context, args map[string]any, _ string) (string, error) {
 			text, _ := args["text"].(string)
 			room, _ := args["room"].(string)
+			to := toNames(args["to"])
 			if strings.TrimSpace(text) == "" {
 				return "", errors.New("text is empty")
 			}
@@ -1091,9 +1155,15 @@ func (b *Bridge) ReplyTool() opencode.Tool {
 			turn = b.standsFor(turn)
 			target := room
 			if target == "" {
-				target = b.state.LastRoom
+				target = b.roomOf(turn)
 			}
-			sum := sha256.Sum256([]byte(target + "\x00" + strings.TrimSpace(text)))
+			// A message to other agents is another message than the same
+			// words to the owner alone.
+			addressed := ""
+			if len(to) > 0 {
+				addressed = "\x00to " + strings.ToLower(strings.Join(to, " "))
+			}
+			sum := sha256.Sum256([]byte(target + "\x00" + strings.TrimSpace(text) + addressed))
 			req := sha256.Sum256([]byte(turn + "\x00" + hex.EncodeToString(sum[:])))
 			key := hex.EncodeToString(req[:20])
 			request := "reply-" + key
@@ -1116,7 +1186,17 @@ func (b *Bridge) ReplyTool() opencode.Tool {
 			b.mu.Unlock()
 			ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			defer cancel()
-			if _, err := b.send(ctx, khproto.Send{Request: request, Room: room, Body: text}); err != nil {
+			send, done := khproto.Send{Request: request, Room: target, Body: text}, "sent"
+			var giveBack func()
+			if len(to) > 0 {
+				if send, done, giveBack, err = b.toAgents(ctx, send, target, to); err != nil {
+					return "", err
+				}
+			}
+			if _, err := b.send(ctx, send); err != nil {
+				if giveBack != nil {
+					giveBack()
+				}
 				return "", err
 			}
 			b.mu.Lock()
@@ -1127,7 +1207,7 @@ func (b *Bridge) ReplyTool() opencode.Tool {
 			b.state.Sent[key]++
 			b.state.Save()
 			b.mu.Unlock()
-			return "sent", nil
+			return done, nil
 		},
 	}
 }

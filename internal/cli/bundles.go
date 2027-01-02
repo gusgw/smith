@@ -30,17 +30,26 @@ func profileDir(home string) string { return filepath.Join(creds.Config(home), "
 // written form.
 type grantLine struct{ grantrec.Grant }
 
+// fileLine is one line of a bundle or profile, and its number there. An
+// error names the line by its number and does not repeat it: it may hold a
+// secret that its owner wrote in place of a name, or be a line of another
+// file altogether.
+type fileLine struct {
+	text string
+	n    int
+}
+
 // readGrantFile reads KIND=VALUE lines, passing over comments and blank
 // lines, with %NAME% filled in and a bind's or a hide's ~/ made the owner's
 // home.
-func readGrantFile(path, agent, home string) (lines []string, err error) {
+func readGrantFile(path, agent, home string) (lines []fileLine, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
-	for sc.Scan() {
+	for n := 1; sc.Scan(); n++ {
 		l := strings.TrimSpace(sc.Text())
 		if l == "" || strings.HasPrefix(l, "#") {
 			continue
@@ -51,23 +60,24 @@ func readGrantFile(path, agent, home string) (lines []string, err error) {
 				l = kind + "=" + filepath.Join(home, rest)
 			}
 		}
-		lines = append(lines, l)
+		lines = append(lines, fileLine{l, n})
 	}
 	return lines, sc.Err()
 }
 
 // parseGrant checks one line, as the root service will.
-func parseGrant(where, l string) (grantLine, error) {
-	kind, value, ok := strings.Cut(l, "=")
+func parseGrant(where string, l fileLine) (grantLine, error) {
+	where = fmt.Sprintf("%s, line %d", where, l.n)
+	kind, value, ok := strings.Cut(l.text, "=")
 	if !ok {
-		return grantLine{}, fail(fmt.Sprintf("%s: bad line %q; nothing changed", where, l), "each line is KIND=VALUE")
+		return grantLine{}, fail(where+": a bad line; nothing changed", "each line is KIND=VALUE")
 	}
 	if kind == "admin" {
 		return grantLine{}, fail(fmt.Sprintf("%s: no privileged mode may be granted; nothing changed", where), "remove the admin line")
 	}
 	g, err := grantrec.Parse(kind, value)
 	if err != nil {
-		return grantLine{}, fail(fmt.Sprintf("%s: bad line %q: %v; nothing changed", where, l, err), "see "+name.Command()+" help")
+		return grantLine{}, fail(fmt.Sprintf("%s: a bad line: %v; nothing changed", where, err), "see "+name.Command()+" help")
 	}
 	return grantLine{g}, nil
 }
@@ -85,7 +95,7 @@ func bundle(word, agent, home string) ([]grantLine, string, error) {
 	var lines []grantLine
 	var how string
 	for _, l := range raw {
-		if m, ok := strings.CutPrefix(l, "make="); ok {
+		if m, ok := strings.CutPrefix(l.text, "make="); ok {
 			how = m
 			continue
 		}
@@ -132,14 +142,23 @@ func grantAll(agent string, lines []grantLine, e *Env) error {
 	for _, l := range lines {
 		resp, err := call(e, rootd.Request{Op: "grant", Agent: agent, Kind: l.Kind, Value: l.Value})
 		if err != nil {
+			what := l.String()
+			if grantrec.Secret(l.Kind, l.Value) {
+				what = "a line of the kind " + l.Kind
+			}
+			if e.looking() {
+				return fail(fmt.Sprintf("granting %s: %v; the lines granted before it would be taken back", what, err), "")
+			}
 			for _, d := range slices.Backward(done) {
 				call(e, rootd.Request{Op: "revoke", Agent: agent, Kind: d.Kind, Value: d.Value})
 			}
-			return fail(fmt.Sprintf("granting %s: %v; the lines granted before it were taken back", l, err), "")
+			return fail(fmt.Sprintf("granting %s: %v; the lines granted before it were taken back", what, err), "")
 		}
 		switch {
 		case !resp.Changed:
 			fmt.Fprintf(e.Out, "  already had %s\n", l)
+		case e.looking():
+			e.changedBy("+", l)
 		case resp.Live:
 			done = append(done, l)
 			fmt.Fprintf(e.Out, "  granted %s, now\n", l)
@@ -167,7 +186,9 @@ func grantBundle(op, agent, word string, e *Env) error {
 			if err != nil {
 				return err
 			}
-			if resp.Changed {
+			if resp.Changed && e.looking() {
+				e.changedBy("-", l)
+			} else if resp.Changed {
 				fmt.Fprintf(e.Out, "  revoked %s\n", l)
 			}
 		}
@@ -273,7 +294,7 @@ func profile(args []string, e *Env) error {
 	// 1. Every line checked before anything changes.
 	var lines []grantLine
 	for _, l := range raw {
-		if word, ok := strings.CutPrefix(l, "bundle="); ok {
+		if word, ok := strings.CutPrefix(l.text, "bundle="); ok {
 			b, _, err := bundle(word, agent, home)
 			if err != nil {
 				return err
@@ -326,15 +347,22 @@ func profile(args []string, e *Env) error {
 		}
 		for _, g := range resp.Grants {
 			kind, value, _ := strings.Cut(g, "=")
-			own := kind == "room" || kind == "claude-login" || (kind == "bind" && strings.TrimSuffix(value, ":ro") == folder)
+			own := kind == "room" || kind == "shared-room" || kind == "claude-login" || (kind == "bind" && strings.TrimSuffix(value, ":ro") == folder)
 			if want[g] || own {
 				continue
 			}
 			if _, err := call(e, rootd.Request{Op: "revoke", Agent: agent, Kind: kind, Value: value}); err != nil {
 				return err
 			}
-			fmt.Fprintf(e.Out, "  revoked %s\n", g)
+			if e.looking() {
+				e.changedBy("-", grantLine{grantrec.Grant{Kind: kind, Value: value}})
+			} else {
+				fmt.Fprintf(e.Out, "  revoked %s\n", g)
+			}
 		}
+	}
+	if e.looking() {
+		return nil
 	}
 	fmt.Fprintf(e.Out, "Profile installed for %s from %s.\n", agent, file)
 	return credsAgent(agent, e)

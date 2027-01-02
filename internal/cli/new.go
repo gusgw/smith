@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"strings"
 	"time"
@@ -71,6 +72,7 @@ func newAgent(args []string, e *Env) error {
 	}
 	n := 0
 	step := func(text string) { n++; fmt.Fprintf(e.Out, "\n%d. %s\n", n, text) }
+	e.margin = "   "
 
 	if own != nil {
 		if _, err := recordProgram(e, step, agent, abs, *ownerFlag, own); err != nil {
@@ -81,17 +83,22 @@ func newAgent(args []string, e *Env) error {
 	}
 	// The agent's owner: its own, as recorded, or the installation's.
 	owner := cfg.Owner
-	if st, err := call(e, rootd.Request{Op: "status"}); err == nil {
-		for _, a := range st.Agents {
-			if a.Name == agent && a.Owner != "" {
-				owner = a.Owner
-			}
-		}
+	a, made, err := known(e, agent)
+	if err == nil && a.Owner != "" {
+		owner = a.Owner
+	}
+	// In a look, a new agent is not there to be asked about, nor is one yet
+	// in Matrix that would be joined to it.
+	unmade := e.looking() && (!made || !inMatrix(a))
+	if unmade && *ownerFlag != "" {
+		owner = *ownerFlag
 	}
 
-	who, err := whoami(e, agent)
-	if err != nil {
-		return err
+	var who identity
+	if !unmade {
+		if who, err = whoami(e, agent); err != nil {
+			return err
+		}
 	}
 	step("Logging in to Matrix and setting up encryption.")
 	if who.LoggedIn {
@@ -99,13 +106,18 @@ func newAgent(args []string, e *Env) error {
 		if _, err := call(e, rootd.Request{Op: "account", Kind: "set", Agent: agent, Value: who.UserID}); err != nil {
 			return err
 		}
+	} else if e.looking() {
+		if err := wouldLogIn(e, agent, *account, *secretFile); err != nil {
+			return err
+		}
+		who.UserID = *account
 	} else {
 		if *account == "" {
 			*account = ask(e, "   The agent's Matrix account (@agent:server): ")
 		}
 		// Refused before logging in, so that no device is made.
-		if _, err := call(e, rootd.Request{Op: "account", Kind: "check", Agent: agent, Value: *account}); err != nil {
-			return fail(err.Error(), "make a new Matrix account for this agent, then run "+name.Command()+" new again with --account")
+		if err := accountFree(e, agent, *account); err != nil {
+			return err
 		}
 		pw := ""
 		if *secretFile != "" {
@@ -172,8 +184,15 @@ func newAgent(args []string, e *Env) error {
 		}
 		for _, a := range st.Agents {
 			if a.Name == agent && a.Running {
-				fmt.Fprintf(e.Out, "   Stopping %s to finish setting it up; it starts again at the end.\n", agent)
+				if e.looking() {
+					e.would(fmt.Sprintf("stop %s to finish setting it up, and start it again at the end", agent))
+				} else {
+					fmt.Fprintf(e.Out, "   Stopping %s to finish setting it up; it starts again at the end.\n", agent)
+				}
 				_, err := call(e, rootd.Request{Op: "stop", Agent: agent})
+				if e.looking() {
+					e.look.Stopped = true
+				}
 				return err
 			}
 		}
@@ -181,9 +200,11 @@ func newAgent(args []string, e *Env) error {
 	}
 
 	step("Granting the room you share with the agent.")
-	have, err := call(e, rootd.Request{Op: "grants", Agent: agent})
-	if err != nil {
-		return err
+	var have rootd.Response
+	if !unmade {
+		if have, err = call(e, rootd.Request{Op: "grants", Agent: agent}); err != nil {
+			return err
+		}
 	}
 	hasRoom := false
 	for _, g := range have.Grants {
@@ -191,6 +212,11 @@ func newAgent(args []string, e *Env) error {
 	}
 	if hasRoom {
 		fmt.Fprintln(e.Out, "   A room is already granted; carrying on.")
+	} else if e.looking() {
+		if err := pause(); err != nil {
+			return err
+		}
+		e.would("wait for you to start a direct chat with the agent in Element, and ask you whether to grant it that room")
 	} else {
 		if err := pause(); err != nil {
 			return err
@@ -239,11 +265,18 @@ func newAgent(args []string, e *Env) error {
 	}
 
 	step("Comparing emoji, so that you and the agent trust each other.")
-	if who, err = whoami(e, agent); err != nil {
-		return err
+	if !e.looking() {
+		if who, err = whoami(e, agent); err != nil {
+			return err
+		}
 	}
 	if who.Owner == owner {
 		fmt.Fprintln(e.Out, "   Already done; carrying on.")
+	} else if e.looking() {
+		if err := pause(); err != nil {
+			return err
+		}
+		e.would(fmt.Sprintf("have you compare emoji with %s in Element%s", agent, map[bool]string{true: "", false: ", unless you have done that"}[unmade]))
 	} else {
 		if err := pause(); err != nil {
 			return err
@@ -255,6 +288,9 @@ func newAgent(args []string, e *Env) error {
 	}
 
 	step("Starting the agent.")
+	if e.looking() {
+		return wouldStart(e, agent, unmade, true)
+	}
 	if _, err := call(e, rootd.Request{Op: "start", Agent: agent}); err != nil && !strings.Contains(err.Error(), "already running") {
 		return err
 	}
@@ -397,6 +433,9 @@ func verify(args []string, e *Env) error {
 	if err != nil {
 		return err
 	}
+	if e.looking() {
+		return wouldVerify(e, agent)
+	}
 	owner := cfg.Owner
 	running := false
 	if st, err := call(e, rootd.Request{Op: "status"}); err == nil {
@@ -404,8 +443,7 @@ func verify(args []string, e *Env) error {
 			if a.Name == agent {
 				// Said before anything is stopped for it.
 				if !inMatrix(a) {
-					return fail(agent+" runs a program of its own, and has no Matrix account of "+name.Command()+"'s to compare emoji with",
-						"if the program has its own messaging, verify it there")
+					return noEmoji(agent)
 				}
 				running = a.Running
 				if a.Owner != "" {
@@ -432,6 +470,12 @@ func verify(args []string, e *Env) error {
 		fmt.Fprintf(e.Out, "%s started again.\n", agent)
 	}
 	return passOn(e, agent)
+}
+
+// noEmoji says that an agent has no Matrix account to compare emoji with.
+func noEmoji(agent string) error {
+	return fail(agent+" runs a program of its own, and has no Matrix account of "+name.Command()+"'s to compare emoji with",
+		"if the program has its own messaging, verify it there")
 }
 
 // passOn has the owner's other agents on this machine take the owner's
@@ -471,6 +515,7 @@ func passOn(e *Env, from string) error {
 		switch {
 		case err != nil:
 			problems = append(problems, fmt.Sprintf("%s: %v", a.Name, err))
+		case e.looking():
 		case resp.Changed:
 			took++
 			when := "at its next start"
@@ -496,27 +541,51 @@ func passOn(e *Env, from string) error {
 const afterPassOn = "In its chat, Element may say that its digital identity was reset, because your own is new. " +
 	"Your messages reach it all the same; click Withdraw verification to be rid of the notice."
 
+// accountFree fails if another agent uses a Matrix account already.
+func accountFree(e *Env, agent, account string) error {
+	if _, err := call(e, rootd.Request{Op: "account", Kind: "check", Agent: agent, Value: account}); err != nil {
+		return fail(err.Error(), "make a new Matrix account for this agent, then run "+name.Command()+" new again with --account")
+	}
+	return nil
+}
+
+// accountToMake checks what makeAccount is given before the homeserver is
+// asked for anything, and returns the new account's name there and the
+// registration secret.
+func accountToMake(e *Env, secretFile, account string) (user, secret string, err error) {
+	user, err = register.Localpart(account)
+	if low := strings.ToLower(account); err != nil && low != account {
+		if _, lowErr := register.Localpart(low); lowErr == nil {
+			return "", "", fail("a new account's name can have no capital letters, and "+account+" has some", "give --account "+low)
+		}
+	}
+	if err != nil {
+		return "", "", fail(err.Error(), "give --account as @agent:server")
+	}
+	secret, warning, err := register.ReadSecret(secretFile)
+	if err != nil {
+		// The secret itself may have been given in place of its file's path.
+		var at *fs.PathError
+		if errors.As(err, &at) {
+			err = at.Err
+		}
+		return "", "", fail("reading the file given for the registration secret: "+err.Error(),
+			"give a file holding the homeserver's registration_shared_secret, readable by you")
+	}
+	if warning != "" {
+		fmt.Fprintf(e.Err, "warning: %s\n", warning)
+	}
+	return user, secret, nil
+}
+
 // makeAccount makes the agent's Matrix account with the homeserver's
 // registration secret, and returns the password it chose, which it shows
 // once. If the account exists already, it returns no password, so that
 // the owner is asked for it.
 func makeAccount(e *Env, homeserver, secretFile, account string) (string, error) {
-	user, err := register.Localpart(account)
-	if low := strings.ToLower(account); err != nil && low != account {
-		if _, lowErr := register.Localpart(low); lowErr == nil {
-			return "", fail("a new account's name can have no capital letters, and "+account+" has some", "give --account "+low)
-		}
-	}
+	user, secret, err := accountToMake(e, secretFile, account)
 	if err != nil {
-		return "", fail(err.Error(), "give --account as @agent:server")
-	}
-	secret, warning, err := register.ReadSecret(secretFile)
-	if err != nil {
-		return "", fail("reading the registration secret: "+err.Error(),
-			"give a file holding the homeserver's registration_shared_secret, readable by you")
-	}
-	if warning != "" {
-		fmt.Fprintf(e.Err, "warning: %s\n", warning)
+		return "", err
 	}
 	pw := register.NewPassword()
 	id, err := register.Account(context.Background(), homeserver, secret, user, pw)

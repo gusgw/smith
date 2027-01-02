@@ -36,7 +36,7 @@
 //! Settings come from the environment, which the service unit sets:
 //! KEYHOLDER_STATE_DIR, KEYHOLDER_HOMESERVER, KEYHOLDER_SOCKET (unless
 //! systemd passes the socket), KEYHOLDER_BRIDGE_UID, KEYHOLDER_ROOMS_FILE,
-//! KEYHOLDER_ACCEPTED_FILE, KEYHOLDER_IDENTITY_FILE,
+//! KEYHOLDER_ACCEPTED_FILE, KEYHOLDER_IDENTITY_FILE, KEYHOLDER_SHARED_FILE,
 //! KEYHOLDER_PASSPHRASE_FILE (or the systemd credential "passphrase"), and the
 //! tuning values read in `Config::from_env`.
 
@@ -51,6 +51,7 @@ mod holder;
 mod moving;
 mod serve;
 mod setup;
+mod shared;
 mod watch;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -145,6 +146,9 @@ pub(crate) struct Config {
     /// The owner's identity as another agent on this machine confirmed it by
     /// emoji, written by the root service (Holder::settle_identity).
     pub identity_file: PathBuf,
+    /// The rooms shared between agents, and the agents that share each,
+    /// written by the root service (shared.rs).
+    pub shared_file: PathBuf,
     pub socket: Option<PathBuf>,
     pub bridge_uid: Option<u32>,
     pub trust: TrustMode,
@@ -228,6 +232,9 @@ impl Config {
             identity_file: env::var("KEYHOLDER_IDENTITY_FILE")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| state_dir.join("identity")),
+            shared_file: env::var("KEYHOLDER_SHARED_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| state_dir.join("shared")),
             socket: env::var("KEYHOLDER_SOCKET").ok().map(PathBuf::from),
             bridge_uid: match env::var("KEYHOLDER_BRIDGE_UID") {
                 Ok(v) => Some(v.parse().map_err(|_| {
@@ -434,6 +441,7 @@ async fn show_recovery_key(store: &Store, client: &Client) -> Result<()> {
     let meta = client
         .session_meta()
         .ok_or_else(|| anyhow!("no session after login"))?;
+    record_own_identity(client, store).await?;
     println!(
         "{}",
         json!({"user_id": meta.user_id, "device_id": meta.device_id, "recovery_key": key})
@@ -477,7 +485,10 @@ async fn recover(cfg: &Config, user: &str, device_name: &str, owner: &str) -> Re
         .initial_device_display_name(device_name)
         .await?;
     match recovered(&client, &recovery_key).await {
-        Ok(session) => finish_recovery(&store, owner, &session),
+        Ok(session) => {
+            record_own_identity(&client, &store).await?;
+            finish_recovery(&store, owner, &session)
+        }
         Err(e) => {
             undo_login(cfg, &store, Some(client)).await?;
             Err(e)
@@ -658,6 +669,25 @@ async fn sign_out_others(cfg: &Config) -> Result<()> {
 /// this agent has confirmed.
 pub(crate) const CONFIRMED: &str = "owner identity";
 
+/// Where the store keeps the public master key of the agent's own identity,
+/// which the root service hands to the agents it shares a room with.
+pub(crate) const OWN: &str = "own identity";
+
+/// Records the agent's own identity, as this device holds it, so that
+/// `whoami` can tell it without reaching the homeserver.
+pub(crate) async fn record_own_identity(client: &Client, store: &Store) -> Result<()> {
+    let Some(me) = client.user_id() else {
+        return Ok(());
+    };
+    let identity = client.encryption().get_user_identity(me).await?;
+    if let Some(key) = identity.as_ref().and_then(holder::master)
+        && store.get(OWN)?.as_deref() != Some(&key)
+    {
+        store.set(OWN, &key)?;
+    }
+    Ok(())
+}
+
 fn whoami(cfg: &Config) -> Result<()> {
     let store = open_store(cfg)?;
     let session: Option<MatrixSession> = store
@@ -675,6 +705,9 @@ fn whoami(cfg: &Config) -> Result<()> {
             // The public key of the owner's identity that this agent has
             // confirmed, for the root service to hand to other agents.
             "identity": store.get(CONFIRMED)?,
+            // The public key of the agent's own identity, for the root
+            // service to hand to the agents it shares a room with.
+            "self": store.get(OWN)?,
         })
     );
     Ok(())

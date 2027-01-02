@@ -150,16 +150,7 @@ func (s *Server) alive(ctx context.Context, agent string) bool {
 	if running, _ := s.Engine.Running(ctx, name.Machine(agent)); running {
 		return true
 	}
-	if s.Units == nil {
-		return false
-	}
-	for _, unit := range []string{name.KeyHolder(), name.Bridge()} {
-		out, _ := s.Units.Run(ctx, "systemctl", "is-active", unit+"@"+agent+".service")
-		if slices.Contains([]string{"active", "activating", "reloading", "deactivating"}, strings.TrimSpace(string(out))) {
-			return true
-		}
-	}
-	return false
+	return s.servicesUp(ctx, agent)
 }
 
 // held says why an agent can be neither started nor made again: it has
@@ -196,7 +187,7 @@ func readLimited(path string, limit int64) ([]byte, error) {
 }
 
 // export answers the op "export": its beginning, its end, and its undoing.
-func (s *Server) export(ctx context.Context, r Request) Response {
+func (s *Server) export(ctx context.Context, d *deeds, r Request) Response {
 	fail := func(f string, a ...any) Response { return Response{Error: fmt.Sprintf(f, a...)} }
 	a, err := s.readAgent(r.Agent)
 	if err != nil {
@@ -208,7 +199,7 @@ func (s *Server) export(ctx context.Context, r Request) Response {
 	}
 	switch r.Kind {
 	case "begin":
-		return s.exportBegin(ctx, a, m)
+		return s.exportBegin(ctx, d, a, m)
 
 	case "finish":
 		// The agent was stopped when the export began, and has not been
@@ -229,10 +220,13 @@ func (s *Server) export(ctx context.Context, r Request) Response {
 			now = s.Now
 		}
 		a.Moved = &Moved{At: now().UTC().Truncate(time.Second), File: m.File, SHA256: m.Sum}
-		if err := s.writeAgent(*a); err != nil {
+		if err := d.do(fmt.Sprintf("mark %s as moved", a.Name), func() error { return s.writeAgent(*a) }); err != nil {
 			return fail("%v", err)
 		}
-		os.Remove(s.passFile(a.Name))
+		if !d.looking() {
+			os.Remove(s.passFile(a.Name))
+		}
+		s.sharedAgain(ctx, d, a.Name)
 		return Response{OK: true, Changed: true}
 
 	case "undo":
@@ -240,9 +234,10 @@ func (s *Server) export(ctx context.Context, r Request) Response {
 			return Response{OK: true}
 		}
 		a.Moved = nil
-		if err := s.writeAgent(*a); err != nil {
+		if err := d.do(fmt.Sprintf("take away the mark that %s has moved, so that it can be started here again", a.Name), func() error { return s.writeAgent(*a) }); err != nil {
 			return fail("%v", err)
 		}
+		s.sharedAgain(ctx, d, a.Name)
 		return Response{OK: true, Changed: true}
 	}
 	return fail("an export begins, finishes or is undone, and %q is none of these", r.Kind)
@@ -268,7 +263,10 @@ func notExported(a *Agent) string {
 
 // exportBegin gives an export what it needs of a stopped agent, and a word
 // to end with.
-func (s *Server) exportBegin(ctx context.Context, a *Agent, m *Move) Response {
+//
+// In a look there is no word, since nothing is to end; and the agent need
+// not be stopped, though the command says that it would be.
+func (s *Server) exportBegin(ctx context.Context, d *deeds, a *Agent, m *Move) Response {
 	fail := func(f string, a ...any) Response { return Response{Error: fmt.Sprintf(f, a...)} }
 	if why := notExported(a); why != "" {
 		return fail("%s", why)
@@ -318,7 +316,7 @@ func (s *Server) exportBegin(ctx context.Context, a *Agent, m *Move) Response {
 		return fail("%v", err)
 	}
 	// Asked last, so that an export that cannot be made stops no agent.
-	if s.alive(ctx, a.Name) {
+	if s.alive(ctx, a.Name) && !d.stopped() {
 		return fail("%s is running; stop it first", a.Name)
 	}
 	all, err := s.record(a.Name).Read()
@@ -345,6 +343,9 @@ func (s *Server) exportBegin(ctx context.Context, a *Agent, m *Move) Response {
 	if s.Units != nil {
 		o, _ := s.Units.Run(ctx, "systemctl", "is-enabled", units.AgentUnit(a.Name))
 		ex.StartsAtBoot = strings.TrimSpace(string(o)) == "enabled"
+	}
+	if d.looking() {
+		return Response{OK: true, Export: ex, Warnings: warnings}
 	}
 	word := make([]byte, 16)
 	if _, err := rand.Read(word); err != nil {
@@ -379,7 +380,7 @@ func (s *Server) agentNames() []string {
 // importAgent answers the op "import": its beginning, which makes the
 // agent's record from what an archive said, and its end, after which the
 // agent can be started.
-func (s *Server) importAgent(ctx context.Context, c Caller, r Request) Response {
+func (s *Server) importAgent(ctx context.Context, d *deeds, c Caller, r Request) Response {
 	fail := func(f string, a ...any) Response { return Response{Error: fmt.Sprintf(f, a...)} }
 	m := r.Move
 	if m == nil || !sha256Hex.MatchString(m.Sum) {
@@ -387,7 +388,7 @@ func (s *Server) importAgent(ctx context.Context, c Caller, r Request) Response 
 	}
 	switch r.Kind {
 	case "begin":
-		return s.importBegin(ctx, c, r, m)
+		return s.importBegin(ctx, d, c, r, m)
 
 	case "finish":
 		a, err := s.readAgent(r.Agent)
@@ -401,9 +402,10 @@ func (s *Server) importAgent(ctx context.Context, c Caller, r Request) Response 
 			return fail("%s is being imported from another archive", a.Name)
 		}
 		a.Importing = ""
-		if err := s.writeAgent(*a); err != nil {
+		if err := d.do(fmt.Sprintf("mark the import of %s as finished, so that it can be started", a.Name), func() error { return s.writeAgent(*a) }); err != nil {
 			return fail("%v", err)
 		}
+		s.sharedAgain(ctx, d, a.Name)
 		return Response{OK: true, Changed: true}
 	}
 	return fail("an import begins or finishes, and %q is neither", r.Kind)
@@ -415,7 +417,7 @@ func (s *Server) importAgent(ctx context.Context, c Caller, r Request) Response 
 // something that is not on this machine is taken, and remembered, so that
 // the owner is told of it until it is there. Nothing is written at any
 // path that the archive named: the folder is the one the owner chose.
-func (s *Server) importBegin(ctx context.Context, c Caller, r Request, m *Move) Response {
+func (s *Server) importBegin(ctx context.Context, d *deeds, c Caller, r Request, m *Move) Response {
 	fail := func(f string, a ...any) Response { return Response{Error: fmt.Sprintf(f, a...)} }
 	if p := nameProblem(r.Agent); p != "" {
 		return fail("%s", p)
@@ -428,10 +430,14 @@ func (s *Server) importBegin(ctx context.Context, c Caller, r Request, m *Move) 
 		return fail("cannot find the caller's account: %v", err)
 	}
 	folder := filepath.Clean(r.Folder)
-	if fi, err := os.Stat(folder); err != nil || !fi.IsDir() || !filepath.IsAbs(folder) {
+	fi, err := os.Stat(folder)
+	// The command makes the folder first, which a look has not done.
+	unmade := d.looking() && errors.Is(err, os.ErrNotExist)
+	if !unmade && (err != nil || !fi.IsDir()) || !filepath.IsAbs(folder) {
 		return fail("the folder %q is not an absolute path to a folder", r.Folder)
 	}
-	if err := s.dropUnfinished(r.Agent); err != nil {
+	dropped, err := s.dropUnfinished(d, r.Agent)
+	if err != nil {
 		return fail("%v", err)
 	}
 	// An import that was cut short is taken up again, if it is the same
@@ -452,12 +458,12 @@ func (s *Server) importBegin(ctx context.Context, c Caller, r Request, m *Move) 
 					a.Name, orInstallation(d.was), d.what, orInstallation(d.now), name.Command(), a.Name)
 			}
 		}
-		if err := s.setUpServices(ctx, *a); err != nil {
+		if err := d.do(newAccounts(a.Name)+", if they are not there", func() error { return s.setUpServices(ctx, *a) }); err != nil {
 			return fail("%v", err)
 		}
 		return Response{OK: true}
 	}
-	if _, err := os.Stat(s.agentDir(r.Agent)); err == nil {
+	if _, err := os.Stat(s.agentDir(r.Agent)); err == nil && !dropped {
 		return fail("there is already an agent called %s", r.Agent)
 	}
 	if r.Owner != "" && !matrixID.MatchString(r.Owner) {
@@ -474,7 +480,7 @@ func (s *Server) importBegin(ctx context.Context, c Caller, r Request, m *Move) 
 			return fail("%v", err)
 		}
 		if _, err := os.Stat(filepath.Join(s.TokensDir, r.Token)); err != nil {
-			return fail("there is no model token %s in %s; put it there first, as root", r.Token, s.TokensDir)
+			return fail("there is no model token of the name given in %s; put it there first, as root", s.TokensDir)
 		}
 	}
 	var pin *Pin
@@ -522,12 +528,15 @@ func (s *Server) importBegin(ctx context.Context, c Caller, r Request, m *Move) 
 		}
 	}
 
-	dir := s.agentDir(r.Agent)
-	made, err := s.makeImported(ctx, c, Agent{Name: r.Agent, User: u.Username, Folder: folder, Owner: r.Owner,
-		ModelToken: r.Token, Model: r.Model, Pin: pin, Importing: m.Sum}, all, m)
-	if err != nil {
+	made := true
+	if err := d.do(fmt.Sprintf("make the record of %s, which works in %s and holds %d grants, and the accounts on this machine that its key holder and its bridge run as",
+		r.Agent, folder, len(all)), func() error {
+		made, err = s.makeImported(ctx, c, Agent{Name: r.Agent, User: u.Username, Folder: folder, Owner: r.Owner,
+			ModelToken: r.Token, Model: r.Model, Pin: pin, Importing: m.Sum}, all, m)
+		return err
+	}); err != nil {
 		// Nothing of an import that could not begin is left.
-		os.RemoveAll(dir)
+		os.RemoveAll(s.agentDir(r.Agent))
 		return fail("%v", err)
 	}
 	var warnings []string
@@ -548,15 +557,20 @@ const beingMade = "being-made"
 // to make when it was cut short, as by a power cut: a part of it would pass
 // for the whole, with a grant missing, or the bridge's record. Nothing of
 // anyone's is in it yet.
-func (s *Server) dropUnfinished(agent string) error {
+//
+// It reports whether the record is gone, or in a look would be.
+func (s *Server) dropUnfinished(d *deeds, agent string) (bool, error) {
 	dir := s.agentDir(agent)
 	if _, err := os.Lstat(filepath.Join(dir, beingMade)); err != nil {
-		return nil
+		return false, nil
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "agent.json")); err == nil {
-		return os.Remove(filepath.Join(dir, beingMade))
+		if d.looking() {
+			return false, nil // the file says nothing by itself
+		}
+		return false, os.Remove(filepath.Join(dir, beingMade))
 	}
-	return os.RemoveAll(dir)
+	return true, d.do(fmt.Sprintf("clear away what an import of %s that was cut short has left", agent), func() error { return os.RemoveAll(dir) })
 }
 
 // settled has what was written beneath a folder reach the disk.

@@ -37,6 +37,8 @@ pub struct Notice {
     pub room: String,
     pub event_id: String,
     pub reason: String,
+    /// Who sent the message, when it was another agent and not the owner.
+    pub sender: Option<String>,
 }
 
 pub enum Replay {
@@ -64,6 +66,15 @@ impl Store {
              CREATE TABLE IF NOT EXISTS notices (kind TEXT NOT NULL, event_id TEXT NOT NULL,
                  room TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY (kind, event_id));",
         )?;
+        // Notices say who sent a message that was not the owner's, since
+        // there are rooms shared between agents. A store from before them
+        // gets the column here, once.
+        let has_sender = db
+            .prepare("SELECT 1 FROM pragma_table_info('notices') WHERE name = 'sender'")?
+            .exists([])?;
+        if !has_sender {
+            db.execute("ALTER TABLE notices ADD COLUMN sender TEXT", [])?;
+        }
         Ok(Store { db })
     }
 
@@ -91,9 +102,10 @@ impl Store {
     /// Keeps a notice for the owner until notice_posted.
     pub fn add_notice(&self, n: &Notice) -> Result<()> {
         self.db.execute(
-            "INSERT INTO notices (kind, event_id, room, reason) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (kind, event_id) DO UPDATE SET reason = excluded.reason",
-            params![n.kind, n.event_id, n.room, n.reason],
+            "INSERT INTO notices (kind, event_id, room, reason, sender) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (kind, event_id) DO UPDATE SET reason = excluded.reason,
+                 sender = excluded.sender",
+            params![n.kind, n.event_id, n.room, n.reason, n.sender],
         )?;
         Ok(())
     }
@@ -102,13 +114,14 @@ impl Store {
     pub fn notices(&self) -> Result<Vec<Notice>> {
         let mut st = self
             .db
-            .prepare("SELECT kind, room, event_id, reason FROM notices ORDER BY rowid")?;
+            .prepare("SELECT kind, room, event_id, reason, sender FROM notices ORDER BY rowid")?;
         let rows = st.query_map([], |r| {
             Ok(Notice {
                 kind: r.get(0)?,
                 room: r.get(1)?,
                 event_id: r.get(2)?,
                 reason: r.get(3)?,
+                sender: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -321,6 +334,7 @@ mod tests {
             room: "!r".into(),
             event_id: "$b".into(),
             reason: "why".into(),
+            sender: None,
         };
         s.hold("!r", "$b", "no key", 10).unwrap();
         for kind in ["held", "refused", "refused"] {

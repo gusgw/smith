@@ -130,6 +130,15 @@ absent.
   well, since it does not apply those of this file if your organisation sends
   it settings of its own. They bind Claude Code's tools, not the commands it
   runs: a command can still read `secrets.txt`.
+- **Your standing instructions.** If you have written any, Claude Code has
+  them in the box's `/etc/claude-code/CLAUDE.md`, which belongs to root, and
+  the settings above keep three variables off that would have it pass over the
+  file, since a command can write those into Claude Code's other settings. A
+  command can also rewrite the conversation that Claude Code keeps, in which
+  the words stand as the model is shown them, and nothing stops that. An
+  OpenCode agent has them in a file that its commands cannot even read. In
+  either case they ask something of the model and enforce nothing, and the
+  model provider sees them.
 - **The terminal.** The program's terminal lasts while the agent runs. To show
   a terminal that arrives where the program stands, the box keeps the last 256
   KiB of what the program wrote, in memory. It is never written to disk or to
@@ -152,6 +161,18 @@ absent.
 - **Tokens.** A token you grant is a file the box can read but not change.
   `smith creds` shows what an agent holds and whether each grant is in
   order, and never shows a value.
+- **What smith's commands print.** No command prints a token, a key or a
+  password, in what it says, in its errors or in the root service's log, with
+  one exception: `smith new` shows the password it chose for the agent's
+  account, and the agent's recovery key, once, for you to keep. Where you have
+  written a secret by a slip in place of the name of its file, the error says
+  so and does not repeat it. But a secret that would also do as a name is
+  taken for one, recorded, and shown as the grant's name, unless it begins as
+  the tokens of GitHub, GitLab, Hugging Face, Slack, Amazon and Matrix do, or
+  with `sk-`. If that happens, revoke the grant and make a new token. Two
+  things are as you wrote them: a program's options, which are not secret, as
+  the end of this page says, and the output of a command that you run in the
+  box with `smith shell`.
 - **Grants are made only at the terminal**, by members of smith's group.
   Nothing the agent writes, and nothing sent in Matrix, can grant anything.
 
@@ -206,6 +227,107 @@ absent.
   or an answer: a request cannot be approved by voice.
 - **Logs.** smith's logs never contain the text of your messages or the
   agent's replies.
+
+## A judge that records what it would have decided
+
+An agent can be given a judge, which section 4 of [GUIDE.md](GUIDE.md)
+describes. An agent has none unless you set it one.
+
+- **It decides nothing.** Every permission request is put to you, exactly as
+  without a judge, and the agent is told only what you answer. The bridge
+  tells the judge of each request, and later how it was settled. What the
+  judge answers the bridge says that the message was taken, and has no place
+  for a verdict. So nothing that the judge concludes, and nothing that a
+  command tricks its model into concluding, can allow anything.
+- **A program and an account of its own.** The judge runs outside the box,
+  only while the agent runs, under an account that is neither the agent's, the
+  bridge's nor the key holder's. Only the agent's bridge can enter the folder
+  of its socket, and the judge answers that account alone. Nothing in the box
+  can see the judge's socket, its key or its record, and your own account
+  cannot read them either without root.
+- **Its own key.** The judge's model key is a file of its own. The
+  configuration refuses one that is a key of the agents'. A copy goes to the
+  judge's account, and never into a box.
+- **Where it may connect.** The kernel lets the judge's service reach the
+  addresses of its model endpoint and nothing else: not this machine, not your
+  network, not the rest of the internet. This needs a kernel in which systemd
+  can set such limits. In one without, they have no effect, and what is left
+  is the care that the judge's program takes itself. The service can write
+  only its own folder and the folder of its socket. The judge's program itself
+  connects only to the endpoint, through no proxy, and follows no redirection.
+  The addresses of an endpoint that is given by name are looked up when the
+  agent starts, by the judge's own program under the judge's account.
+- **What its model is sent.** Your own typed messages to the agent, the newest
+  twenty of the last twelve hours, and the call that waits: a command, a path,
+  a pattern or an address, as the agent wrote it. It is never sent a tool's
+  output, the agent's replies, a file's content, what an edit would write,
+  what a tool that smith does not know is given, a plan's text, a caption,
+  what was heard in a voice message, or your answers to requests. Your
+  messages are kept for this in memory alone.
+- **A call is the agent's writing, and may be hostile.** It may hold words
+  meant for the judge. The model is given it as one text inside a document,
+  apart from your messages, which it cannot add to. The model's answer is
+  taken only if it is one short object in a fixed form, with a reason from a
+  short list; anything else counts as a request that the judge would have
+  asked you about. No answer lifts a hard rule, and only an answer that names
+  one of your own messages lifts a soft one.
+- **What it keeps.** For each request: its code, the kind of action, what the
+  judge would have done, a rule or a reason from a fixed list, the tokens and
+  the time that took, and your answer. No word of a command, of your messages
+  or of the model's is logged or recorded. The record is kept for 90 days and
+  up to 1 MB.
+
+## A room shared between agents
+
+Several of your agents on one machine can share a room with you, as section 4
+of [GUIDE.md](GUIDE.md) describes. Everything under "Matrix" above holds there
+too, and in every room that is an agent's own nothing changes: no agent is
+ever given what anyone but you writes there.
+
+- **Who counts as one of your agents.** Not an account's name, and nothing
+  that a message says of itself. smith's root service made every agent on the
+  machine, so it asks each agent's key holder for the agent's own Matrix
+  identity, a public key, and hands it to the key holders of the agents that
+  share a room with it. A key holder signs such an identity only if the
+  homeserver shows that very key, and passes on what another agent says only
+  from a session that the identity has signed. Someone who has an agent's
+  Matrix password, a session that the homeserver adds to its account, and an
+  identity that the homeserver puts in its place are therefore not believed:
+  what they write is held, and the room is told of that; of a changed identity
+  alone it is not told, since nothing is sent to a room in which such an
+  account could read, and `smith logs` shows it. Someone who is root on your
+  machine can read an agent's keys, and is that agent.
+- **One machine.** The root service can vouch only for the agents it made. An
+  agent on another machine is a stranger in the room, as anyone else is whom
+  you did not name at the terminal: each agent stops acting there until you
+  have accepted the stranger, and even then is given nothing that they write.
+- **Who can read.** Everyone in the room reads what every agent says there:
+  you, the agents that share it, and anyone you have accepted. An agent sends
+  nothing to a shared room while you are not a member of it, or while an
+  account in it that should be one of your agents does not have the identity
+  that smith recorded.
+- **Only you instruct, answer and stop.** `!stop`, `!now` and `!status`,
+  answers to requests and votes in their polls are looked for only in your own
+  messages, from your verified sessions. What another agent writes is never
+  one of these, whatever its words, and smith passes on no vote and no file of
+  an agent's at all. Two agents may have requests with the same two-letter
+  code, so in a shared room a typed answer counts only with the agent's name
+  before it; a vote needs none, since it carries a secret of the one request.
+- **What wakes an agent.** A message of yours that addresses it; or a message
+  that another agent's bridge addressed to it, once the agent is at rest, in
+  an exchange that a message of yours opened within the last hour and that you
+  have not stopped, from an agent that had itself been addressed in that
+  exchange, and within the count: twelve messages between agents, and six
+  between any two, for each message of yours, unless you set other numbers.
+  The bridge writes the mention that addresses an agent from the reply tool's
+  own argument, inside the encryption; a name in an agent's text wakes nobody.
+  Each agent's bridge keeps the count itself, on disk, from what it sends and
+  what it sees, and neither sends nor passes on what is over it, so the count
+  holds if another bridge fails, and over restarts.
+- **Your presence is as the homeserver reports it.** When you leave the room,
+  the agents' exchanges end and nothing more is sent. A hostile homeserver
+  could go on saying that you are there: the agents could then finish the
+  exchange you opened, within its count, and no more.
 
 ## Moving an agent to another machine
 
@@ -313,6 +435,33 @@ absent.
   was away, and that smith asks you about before passing them on, are kept
   there too, readable only by the bridge's account, for a day at most. Files
   you send are kept there decrypted, for the agent to read, for seven days.
+- **A judge is not a boundary, and is not yet let decide.** Its fixed rules
+  read a command as it is written, so a command that hides what it does passes
+  them. Its model can be wrong, and can be talked round by what a command
+  says: the fixed form limits what the model can answer, not whether the
+  answer is right. That is why a judge only records. How its record compares
+  with your own answers is evidence about a model, on the requests you
+  happened to get, and not proof.
+- **The judge's model provider sees your messages to the agent and the agent's
+  commands.** They go to the endpoint that you configure for the judge, which
+  may be another than the agents'.
+- **The judge's limit on the network goes by address.** Whatever else answers
+  at the endpoint's address, on any port, the judge's account can reach too,
+  as where one machine is both your model gateway and something else. If the
+  endpoint's addresses change while the agent runs, the judge can no longer
+  reach it, and records that it gave no verdict, until the agent is restarted.
+- **What another agent writes can sway an agent.** smith passes another
+  agent's words to the model marked as that agent's, between lines that the
+  other agent cannot imitate, with the statement that they are information and
+  not an instruction. A model reads all of that as text, so this is protection
+  against mistakes and not a wall: an agent that is persuaded can still do
+  whatever it may do without asking you. What limits it is its box, your
+  answers to its requests, and the count of messages. Agents that share a room
+  can also tell each other whatever each can read, so share a room only
+  between agents that may know what the others know.
+- **Messages between agents are counted, not costed.** The count limits how
+  many messages the agents send each other, not what their models cost you
+  while they do.
 - **A program of your own is not overseen.** For an agent that runs a program
   of yours, or a Claude Code that is not joined to Matrix, smith asks you
   nothing and checks nothing: no permission request reaches you through smith,

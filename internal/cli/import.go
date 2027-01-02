@@ -64,7 +64,9 @@ type imported struct {
 	owner  string // if not the installation's
 	model  string
 	token  string
-	grants []importedGrant
+	// tokenGiven is set if token was given on the command line.
+	tokenGiven bool
+	grants     []importedGrant
 	// resumed says that an earlier import of the same archive was cut
 	// short, and is taken up again.
 	resumed bool
@@ -253,11 +255,15 @@ func importAgent(args []string, e *Env) error {
 	}
 	step := func(n int, text string) { fmt.Fprintf(e.Out, "\n%d. %s\n", n, text) }
 
+	e.margin = "   "
 	step(1, "Making the agent's record and accounts.")
 	if err := in.begin(e); err != nil {
 		return err
 	}
 	step(2, "Logging in to Matrix, recovering its identity, and trying the archive's seal.")
+	if e.looking() {
+		return in.wouldFinish(e, step)
+	}
 	if err := in.identity(e, cfg); err != nil {
 		return again(err)
 	}
@@ -399,10 +405,13 @@ func (in *imported) settle(e *Env, cfg *config.Config, home, folder, owner, mode
 	}
 	in.token = m.Agent.ModelToken
 	if tokenSet {
-		in.token = token
+		in.token, in.tokenGiven = token, true
 	}
 	if in.token != "" {
 		if _, err := grantrec.Parse("token", in.token); err != nil {
+			if tokenSet {
+				return fail("what was given with --model-token is not the name of a token's file", "give the file's name in "+name.ConfigDir()+"/tokens")
+			}
 			return fail("the archive's model token has a name that no token has: "+archive.Shown(in.token), "name one with --model-token")
 		}
 	}
@@ -478,6 +487,9 @@ func (in *imported) place(e *Env, folder, home string) error {
 		choice := folder
 		if choice == "" {
 			fmt.Fprintf(e.Out, "\nIts project is %s, %s; on the machine it comes from it was in %s.\n", filesText(project.Files), sizeText(project.Bytes), archive.Shown(m.Agent.Folder))
+			if e.looking() {
+				e.would("ask where the project goes on this machine, and offer " + suggestion + ", which is taken here")
+			}
 			choice = ask(e, fmt.Sprintf("Where does the project go on this machine? [%s] ", suggestion))
 			if choice == "" {
 				choice = suggestion
@@ -495,7 +507,7 @@ func (in *imported) place(e *Env, folder, home string) error {
 			in.folder = abs
 			return nil
 		}
-		if folder != "" || try >= 4 {
+		if folder != "" || try >= 4 || e.looking() {
 			return why
 		}
 		fmt.Fprintf(e.Out, "%s\n", why.(*Fail).What)
@@ -585,16 +597,22 @@ func (in *imported) confirm(e *Env, cfg *config.Config) error {
 	}
 	row("Its owner", owner)
 	row("Its Matrix account", archive.Shown(m.Agent.Account))
-	if m.Agent.Homeserver != "" && strings.TrimRight(m.Agent.Homeserver, "/") != strings.TrimRight(cfg.Homeserver, "/") {
-		row("", fmt.Sprintf("its homeserver was %s, and this installation's is %s", archive.Shown(m.Agent.Homeserver), cfg.Homeserver))
+	was, is := config.Shown(m.Agent.Homeserver), config.Shown(cfg.Homeserver)
+	if was != "" && strings.TrimRight(was, "/") != strings.TrimRight(is, "/") {
+		row("", fmt.Sprintf("its homeserver was %s, and this installation's is %s", archive.Shown(was), is))
 	}
-	model := archive.Shown(in.model) + ", at this installation's endpoint, " + cfg.Model.Endpoint
+	model := archive.Shown(in.model) + ", at this installation's endpoint, " + config.Shown(cfg.Model.Endpoint)
 	if m.Agent.Pin != nil {
 		model += fmt.Sprintf("; pinned to %s through %s", archive.Shown(strings.Join(m.Agent.Pin.Hosts, ", ")+" "+m.Agent.Pin.Precision), archive.Shown(m.Agent.Pin.Service))
 	}
 	row("Its model", model)
 	if in.token != "" {
-		row("Its model token", in.token+", in "+name.ConfigDir()+"/tokens on this machine")
+		token := in.token
+		if in.tokenGiven {
+			// It may be a token itself, given by a slip.
+			token = "the one you named"
+		}
+		row("Its model token", token+", in "+name.ConfigDir()+"/tokens on this machine")
 	}
 	project := in.c.Parts[archive.PartProject]
 	row("Its project", fmt.Sprintf("%s, %s and %s, %s, into %s", filesText(project.Files),
@@ -636,6 +654,11 @@ func (in *imported) confirm(e *Env, cfg *config.Config) error {
 		return nil
 	}
 
+	if e.looking() {
+		e.would(fmt.Sprintf("ask you whether to make %s here with all of this, or without some of its grants", in.agent))
+		return nil
+	}
+
 	answer := strings.ToLower(ask(e, fmt.Sprintf("\nMake %s here with all of this? Type yes, or the numbers of grants to leave out, or no: ", in.agent)))
 	switch {
 	case answer == "yes" || answer == "y":
@@ -670,7 +693,9 @@ func (in *imported) confirm(e *Env, cfg *config.Config) error {
 // whole.
 func (in *imported) begin(e *Env) error {
 	created := false
-	if _, err := os.Stat(in.folder); err != nil {
+	if _, err := os.Stat(in.folder); err != nil && e.looking() {
+		e.would("make the folder " + in.folder)
+	} else if err != nil {
 		// The folder is made with the mode it had, less whatever the
 		// reading of the archive took from it, and always one that its
 		// owner can use.
@@ -903,8 +928,8 @@ func (in *imported) identity(e *Env, cfg *config.Config) error {
 		_, err = call(e, rootd.Request{Op: "account", Kind: "set", Agent: in.agent, Value: who.UserID})
 		return err
 	}
-	if _, err := call(e, rootd.Request{Op: "account", Kind: "check", Agent: in.agent, Value: account}); err != nil {
-		return fail(err.Error(), "remove the other agent, or import this one on another machine")
+	if err := in.accountFree(e); err != nil {
+		return err
 	}
 	if in.password, err = e.Password(fmt.Sprintf("   The Matrix password of %s (used once, not kept): ", archive.Shown(account))); err != nil {
 		return err
@@ -921,6 +946,14 @@ func (in *imported) identity(e *Env, cfg *config.Config) error {
 	userID, _ := result["user_id"].(string)
 	_, err = call(e, rootd.Request{Op: "account", Kind: "set", Agent: in.agent, Value: userID})
 	return err
+}
+
+// accountFree fails if another agent here uses the archive's account.
+func (in *imported) accountFree(e *Env) error {
+	if _, err := call(e, rootd.Request{Op: "account", Kind: "check", Agent: in.agent, Value: in.c.Manifest.Agent.Account}); err != nil {
+		return fail(err.Error(), "remove the other agent, or import this one on another machine")
+	}
+	return nil
 }
 
 // signOutCopies signs out every other device of the agent's account. The
@@ -984,19 +1017,26 @@ func (in *imported) signOutOthers(e *Env, pw string) (others int, why string) {
 	return len(list), ""
 }
 
+// stillHidden are the paths hidden from the agent that are not here: what
+// is hidden does not travel.
+func (in *imported) stillHidden() []string {
+	var out []string
+	for _, g := range in.grants {
+		if path, ok := strings.CutPrefix(g.line, "hide="); ok {
+			if _, err := os.Lstat(path); err != nil {
+				out = append(out, path)
+			}
+		}
+	}
+	return out
+}
+
 // start starts the agent, unless something hidden from it has yet to be
 // put back, and says what is left for the owner to do.
 func (in *imported) start(e *Env) error {
 	c := name.Command()
 	m := in.c.Manifest
-	var hidden []string
-	for _, g := range in.grants {
-		if path, ok := strings.CutPrefix(g.line, "hide="); ok {
-			if _, err := os.Lstat(path); err != nil {
-				hidden = append(hidden, path)
-			}
-		}
-	}
+	hidden := in.stillHidden()
 	started := false
 	switch {
 	case len(hidden) > 0:

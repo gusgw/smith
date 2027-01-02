@@ -91,6 +91,9 @@ type State struct {
 	Announced int           `json:"announced,omitempty"`
 	// Overflow counts waiting messages dropped because Held was full.
 	Overflow int `json:"overflow,omitempty"`
+	// JudgeRested is the month, such as 2027-01, for which the room was
+	// told that the agent's judge has used up its tokens.
+	JudgeRested string `json:"judge_rested,omitempty"`
 
 	path string
 }

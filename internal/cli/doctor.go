@@ -1,11 +1,14 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
+	"smith/internal/config"
 	"smith/internal/creds"
 	"smith/internal/doctor"
 	"smith/internal/name"
@@ -128,25 +131,30 @@ func installation(e *Env, inUse bool) []doctor.Finding {
 	}
 	hs := strings.TrimRight(cfg.Homeserver, "/") + "/_matrix/client/versions"
 	if code, err := get(hs); err != nil || code != http.StatusOK {
-		out = append(out, trouble("the homeserver does not answer at "+cfg.Homeserver+": "+why(code, err),
+		out = append(out, trouble("the homeserver does not answer at "+config.Shown(cfg.Homeserver)+": "+why(code, err),
 			"check the address, and this machine's network; change it with sudo "+name.Command()+" setup"))
 	} else {
-		out = append(out, fine("the homeserver answers at "+cfg.Homeserver))
+		out = append(out, fine("the homeserver answers at "+config.Shown(cfg.Homeserver)))
 	}
 	// The endpoint may ask for a key, which only the boxes have: any answer
 	// at all shows it is there.
 	models := strings.TrimRight(cfg.Model.Endpoint, "/") + "/models"
 	if code, err := get(models); err != nil || code >= 500 {
-		out = append(out, trouble("the model endpoint does not answer at "+cfg.Model.Endpoint+": "+why(code, err),
+		out = append(out, trouble("the model endpoint does not answer at "+config.Shown(cfg.Model.Endpoint)+": "+why(code, err),
 			"check the address, and this machine's network; change it with sudo "+name.Command()+" setup"))
 	} else {
-		out = append(out, fine("the model endpoint answers at "+cfg.Model.Endpoint))
+		out = append(out, fine("the model endpoint answers at "+config.Shown(cfg.Model.Endpoint)))
 	}
 	return out
 }
 
 func why(code int, err error) string {
 	if err != nil {
+		// The address is said already, without a password that may be in it.
+		var asked *url.Error
+		if errors.As(err, &asked) {
+			err = asked.Err
+		}
 		return err.Error()
 	}
 	return fmt.Sprintf("it answered %d", code)
@@ -211,6 +219,10 @@ func agentFindings(e *Env, a rootd.AgentStatus) []doctor.Finding {
 		if s := sshProblem(e, a.Name); s != "" {
 			out = append(out, trouble(who+s, "start it, or load the key in your ssh agent"))
 		}
+	}
+	if a.Judge != "" && a.Running && a.JudgeRunning != "active" {
+		out = append(out, trouble(who+"its judge is not running, so nothing is recorded of what it would have decided",
+			"see "+name.Command()+" logs "+a.Name+" for why, then "+name.Command()+" restart "+a.Name))
 	}
 	if old := olderParts(a); a.Running && old != "" {
 		out = append(out, trouble(who+"runs "+old+", and this installation is "+version.Version+", as after an upgrade",

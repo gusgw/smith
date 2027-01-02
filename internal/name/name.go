@@ -46,6 +46,10 @@ func Restrict() string { return Name + "-restrict" }
 // KeyHolder is the per-agent Matrix key holder.
 func KeyHolder() string { return Name + "-matrix" }
 
+// Judge is the per-agent judge of permission requests, which records what
+// it would have decided.
+func Judge() string { return Name + "-judge" }
+
 // Group is the system group whose members may use the root service.
 func Group() string { return Name }
 

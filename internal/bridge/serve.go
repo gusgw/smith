@@ -63,6 +63,13 @@ func (b *Bridge) Serve(ctx context.Context, kh *KeyHolder, events <-chan Event) 
 				}
 			}
 		case ev := <-kh.Events:
+			if left, ok := ev.(*khproto.OwnerLeft); ok {
+				b.OwnerLeft(left.Room)
+				if kh.Ack(left.EventID) != nil {
+					return
+				}
+				continue
+			}
 			m, ok := ev.(*khproto.Message)
 			if !ok {
 				b.Notice(ctx, ev)

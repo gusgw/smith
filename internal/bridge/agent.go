@@ -60,6 +60,9 @@ type Request struct {
 	Kind      string // "permission" or "question"
 	Action    string // for a permission: shell, read, edit and so on
 	Resources []string
+	// Opaque is set if the tool is none that the bridge knows, and the one
+	// resource is all that the tool is given, whatever that holds.
+	Opaque bool
 	// Command is the whole of a shell command as the agent wrote it, if
 	// known. OpenCode divides it at pipes and the like, asks about the
 	// parts, which are the resources, and leaves some out, such as cd.
@@ -130,8 +133,11 @@ type Status struct {
 	// Turn is the message the running turn answers. Repeats is how many
 	// times in a row the turn's newest tool call has been made with the
 	// same arguments, and Repeated says what it is.
-	Turn     string
-	Repeats  int
+	Turn    string
+	Repeats int
+	// Queued is how many messages wait, by the bridge's own record, for an
+	// agent that keeps no queue of its own.
+	Queued   int
 	Repeated string
 }
 
