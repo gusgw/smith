@@ -77,8 +77,12 @@ func TestCheckALookAtSetUpAgainstSetUp(t *testing.T) {
 	}
 	b, _ := os.ReadFile(trace)
 	writes := regexp.MustCompile(`O_WRONLY|O_RDWR|O_CREAT|mkdir|rename|unlink|chmod|chown|symlink|link\(|connect\(|sendto|utimens|truncate`)
+	// The name of an account or a group may be looked up by a service of the
+	// machine's own, nscd or systemd's, through its socket: that is reading.
+	// What is sent without an address goes where an earlier line connected.
+	lookups := regexp.MustCompile(`connect\(\d+, \{sa_family=AF_UNIX, sun_path="(/var)?/run/(nscd/socket|systemd/userdb/[^"/]+)"|sendto\(.*, NULL, 0\)`)
 	for _, l := range strings.Split(string(b), "\n") {
-		if writes.MatchString(l) && !strings.Contains(l, "readlink") && !strings.Contains(l, `"/dev/`) && !strings.Contains(l, ran) {
+		if writes.MatchString(l) && !lookups.MatchString(l) && !strings.Contains(l, "readlink") && !strings.Contains(l, `"/dev/`) && !strings.Contains(l, ran) {
 			t.Errorf("seen from outside, the look did this: %s", l)
 		}
 	}
